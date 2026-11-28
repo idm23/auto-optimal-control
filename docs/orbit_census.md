@@ -36,13 +36,13 @@ estimate `dv / T`, and the costates in a box of half-width `1 / T`: a minimum-ti
 costate says how the arrival time moves with the elements, so it grows as the thrust
 falls. A minimum-fuel case's costates are in a box of half-width `1 / c`: its costate says
 how the propellant spent moves with the elements, and the thrust costs `T delta / c`.
-The rules are the arm census's of 2026-11-25 (before R90), with R91 on for minimum fuel,
+The rules are the arm census's, `rules.CENSUS_RULES` (one configuration of one solver),
 and a cap of 300 s a case.
 
 ## Results
 
 The census of 2026-11-28 on homebox-node-1 (six cores, `--parallel-routes`, a 300 s cap)
-solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 18.7 s. Every
+solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 19.4 s. Every
 answer ends on its target orbit to 1.2e-8 or better (2e-10 at minimum time). Each case
 starts from its neighbours' answers (`Homotopy.solve(start=)`, `neighbours` in the
 script): a J2 case from its two-body twin, every case from the one before it on its
@@ -55,11 +55,11 @@ twin either way, the ladder either side), and keeps the least extremal (the time
 the first pass's).
 
 - **Minimum time: all 36**, a mean of 14.9 s, 25 under 5 s, 33 from a neighbour.
-  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 83 s
-    (`raise8`), 92.8 with J2 in 6.1 s (`jraise8`, from its twin in one step; 242 s from
+  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 84 s
+    (`raise8`), 92.8 with J2 in 6.2 s (`jraise8`, from its twin in one step; 242 s from
     the draws). J2 lengthens the transfer by 0.1 to 0.3%. Edelbaum's estimate is within
     1% from 0.005 g down.
-  - **`incl`** down to 0.0003 g: 99 revolutions over 7.7 days (`incl4`, 268 s, in 7
+  - **`incl`** down to 0.0003 g: 99 revolutions over 7.7 days (`incl4`, 267 s, in 7
     steps from `incl3`). The draws solved none of the four cases from 30 revolutions
     down.
   - **`gto`** down to 0.0003 g: 11.3 revolutions over 8.5 days.
@@ -71,7 +71,7 @@ the first pass's).
   here). The sweep changed 7 cases to lesser extremals: `jgto1` from 94.32 to 91.13
   (3.4%), `incl3`, `jincl3` and `jgto3` by 0.3 to 0.4%, and `incl4`, `fuel5`, `fuel8`
   by under 0.03%. `gto3`'s 892.2 is out of its reach.
-- **Minimum fuel: 17 of 18**, a mean of 26.8 s, 12 under 5 s.
+- **Minimum fuel: 17 of 18**, a mean of 28.9 s, 12 under 5 s.
   - **Propellant.** Given time to spare, the raise spends 2.029 to 2.033% of the mass at
     every thrust, against 4.8% at minimum time at 0.05 g and 2.06 to 2.09% at the lower
     thrusts. The impulsive (Hohmann) transfer, a delta-v of 0.0763, spends 2.028%: the

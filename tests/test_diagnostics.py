@@ -77,6 +77,40 @@ def test_every_rule_can_be_switched(axis):
     assert enabled(h) == before
 
 
+def test_the_censuses_share_one_rule_configuration(axis):
+    """The arm census (``--census-rules``) and the orbit census turn on the same rules,
+    ``rules.CENSUS_RULES``: one configuration of one solver."""
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from auto_optimal_control.rules import CENSUS_RULES, RULES, enabled, set_rule
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import arm_census
+    import orbit_census
+
+    assert orbit_census.RULES == CENSUS_RULES
+    assert set(CENSUS_RULES) <= {r.name for r in RULES}
+    h, _ = axis
+    before = enabled(h)
+    kept = {k: getattr(h, k) for k in ("active_set_seconds", "solve_seconds", "snapshot_dir",
+                                       "parallel_routes")}
+    try:
+        arm_census._configure(h, SimpleNamespace(
+            seconds=kept["active_set_seconds"], cap=kept["solve_seconds"], solves=None,
+            snapshots=kept["snapshot_dir"], parallel_routes=kept["parallel_routes"], set=None,
+            rule=None, census_rules=True))
+        on = enabled(h)
+        assert all(on[name] for name in CENSUS_RULES)
+    finally:
+        for name, state in before.items():
+            set_rule(h, name, state)
+        for k, value in kept.items():
+            setattr(h, k, value)
+    assert enabled(h) == before
+
+
 def test_birth_fraction_is_the_secant_root():
     """Rule R16: the step to the birth is the secant root of the peak excess (Lemma N)."""
     import numpy as np

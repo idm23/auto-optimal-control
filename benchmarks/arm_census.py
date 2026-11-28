@@ -91,6 +91,8 @@ def _configure(h, args):
             setattr(shooting.MultiArcShooting, name.split(".", 1)[1], value)
         else:
             setattr(h, name, value)
+    if getattr(args, "census_rules", False):
+        rules.apply(h)                 # rules.CENSUS_RULES, the page's configuration
     for item in args.rule or []:
         name, state = item.split("=", 1)
         rules.set_rule(h, name, state.lower() in ("on", "1", "true"))
@@ -250,6 +252,8 @@ def main(argv=None):
     ap.add_argument("--snapshots", default=None)
     ap.add_argument("--cache", default=None)
     ap.add_argument("--set", action="append")
+    ap.add_argument("--census-rules", action="store_true",
+                    help="turn on rules.CENSUS_RULES, the page's configuration (--rule after it)")
     ap.add_argument("--rule", action="append")
     ap.add_argument("--export", default=None,
                     help="write each case's motion for the census page to this directory "
