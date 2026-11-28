@@ -42,21 +42,24 @@ and a cap of 300 s a case.
 ## Results
 
 The census of 2026-11-28 on homebox-node-1 (six cores, `--parallel-routes`, a 300 s cap)
-solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 18.9 s. Every
+solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 18.7 s. Every
 answer ends on its target orbit to 1.2e-8 or better (2e-10 at minimum time). Each case
 starts from its neighbours' answers (`Homotopy.solve(start=)`, `neighbours` in the
 script): a J2 case from its two-body twin, every case from the one before it on its
 ladder. The answer is continued in the parameters, a secant predicting each step, and
 switch pairs may be born or die on the way; where it fails, the case is solved from the
 costate draws. `--no-seed` solves every case from the draws, as the census of
-2026-11-26 did: 31 of the 36 minimum-time cases, in a mean of 51.7 s.
+2026-11-26 did: 31 of the 36 minimum-time cases, in a mean of 51.7 s. With `--sweeps 2`
+the census then takes every case again from all its solved neighbours, either way (the
+twin either way, the ladder either side), and keeps the least extremal (the times are
+the first pass's).
 
-- **Minimum time: all 36**, a mean of 15.1 s, 25 under 5 s, 33 from a neighbour.
-  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 84 s
-    (`raise8`), 92.8 with J2 in 6.2 s (`jraise8`, from its twin in one step; 242 s from
+- **Minimum time: all 36**, a mean of 14.9 s, 25 under 5 s, 33 from a neighbour.
+  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 83 s
+    (`raise8`), 92.8 with J2 in 6.1 s (`jraise8`, from its twin in one step; 242 s from
     the draws). J2 lengthens the transfer by 0.1 to 0.3%. Edelbaum's estimate is within
     1% from 0.005 g down.
-  - **`incl`** down to 0.0003 g: 98 revolutions over 7.7 days (`incl4`, 270 s, in 7
+  - **`incl`** down to 0.0003 g: 99 revolutions over 7.7 days (`incl4`, 268 s, in 7
     steps from `incl3`). The draws solved none of the four cases from 30 revolutions
     down.
   - **`gto`** down to 0.0003 g: 11.3 revolutions over 8.5 days.
@@ -64,9 +67,11 @@ costate draws. `--no-seed` solves every case from the draws, as the census of
   number of revolutions and more, and a case lands on the one its route reaches. From
   the draws, `gto1` took 125.7 time units and `gto2` 361.0. Seeded, they take 89.8 and
   263.9, and `gto3` 904.7 against 945.3. A seeded answer is not always the least either:
-  without the secant predictor, `gto3` reached 892.2, `jgto1` 91.1 (94.3 here) and
-  `incl2` 82.59 (82.83 here).
-- **Minimum fuel: 17 of 18**, a mean of 27.0 s, 12 under 5 s.
+  without the secant predictor, `gto3` reached 892.2 and `incl2` 82.59 (904.7 and 82.83
+  here). The sweep changed 7 cases to lesser extremals: `jgto1` from 94.32 to 91.13
+  (3.4%), `incl3`, `jincl3` and `jgto3` by 0.3 to 0.4%, and `incl4`, `fuel5`, `fuel8`
+  by under 0.03%. `gto3`'s 892.2 is out of its reach.
+- **Minimum fuel: 17 of 18**, a mean of 26.8 s, 12 under 5 s.
   - **Propellant.** Given time to spare, the raise spends 2.029 to 2.033% of the mass at
     every thrust, against 4.8% at minimum time at 0.05 g and 2.06 to 2.09% at the lower
     thrusts. The impulsive (Hohmann) transfer, a delta-v of 0.0763, spends 2.028%: the
@@ -120,10 +125,9 @@ The census found these bugs on its way:
 
 What comes next, in the order the results ask for it:
 
-- **Choosing among the extrema.** Seeding reaches better extrema than the draws, but which
-  one depends on the path (`gto3`: 892.2 or 904.7). Trying every neighbour and keeping
-  the least, or a second solve from one revolution fewer, would choose rather than
-  inherit.
+- **Choosing among the extrema.** The sweep chooses among the neighbours' extremals, but
+  only those a continuation reaches (`gto3`: 892.2 exists, 904.7 is chosen). A solve
+  from one revolution fewer or more would reach the others.
 - **Many switches born at once.** A continuation now crosses a switch pair's birth or
   death, but not eight (`fuel7`: 14 switches from 6). Seeding a fuel case from its rung's
   minimum-time answer (the fuel answer at `t_f = t_min`, every switch absent) would test
@@ -145,7 +149,7 @@ minimum fuel, the throttle. The page is drawn from the data in
 
 ```bash
 python benchmarks/orbit_census.py orbit_census.jsonl --cap 300 --parallel-routes \
-    --export docs/_static/orbit_census/data
+    --sweeps 2 --export docs/_static/orbit_census/data
 ```
 
 <iframe src="_static/orbit_census/index.html" title="Orbit transfer census" loading="lazy"

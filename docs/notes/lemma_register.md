@@ -2063,6 +2063,20 @@ twin and the case before it on its ladder. Node-1, six cores, a 300 s cap.
   3) in 5.9 s, and the fuel rungs from the rung above (`fuel3` in 0.6 s against 176 s).
   Minimum fuel: 17 of 18 in a mean of 27.0 s (51.0 s before), 13 from a neighbour.
   `fuel7` (14 switches, from 6 or 4) still comes from the draws.
+- **A sweep chooses among the neighbours' extremals (`--sweeps 2`).** Each case again
+  from all its solved neighbours, either way, keeping the least (`solve(start_least=True,
+  start_only=True)`): 7 of 53 changed, `jgto1` by 3.4% (to the least known, 91.13), four
+  more by 0.3 to 0.4%, three by under 0.03%. `gto3` stays at 904.7: its 892.2 is reached
+  by no continuation from its neighbours. The sweep took up to the cap on `incl3` and
+  `incl4`.
+- **On the arm the continuation does not carry over** (2026-11-28, node-1, the page's
+  configuration, each `@80` and `@70` case seeded from the same motion one limit looser).
+  The continuation converges (`goal0@90` to `goal0@80` in one step, a residual of
+  $5 \times 10^{-13}$), but the answer is rejected: tightening a torque limit makes it
+  active where the looser answer had no arc. 58 "limit violated off its arcs"
+  rejections, against none unseeded, 0 cases from a neighbour, 288 s more on the 47
+  cases. The arm needs the active-set route started from the neighbour, with offsets
+  that make the looser limits its start, not a continuation that holds the structure.
 - **The extremum reached depends on the route.** Every answer passes; which extremal it
   is varies. From the draws, `gto1` and `gto2` took 125.7 and 361.0 time units;
   continued, 89.8 and 263.9. With and without the secant, `gto3` reached 904.7 and

@@ -202,31 +202,90 @@ def run(name):
         r = h.solve(c["params"], c["costates"], c["final_time"], start=starts)
         if r.exact:
             SOLVED[name] = r
-        row = {"name": name, "exact": bool(r.exact), "sec": round(time.time() - t0, 3),
-               "tf": float(r.solution.tf) if r.exact else None, "msg": r.message[:80],
-               "tf_estimate": c["tf_estimate"], "diagnostics": r.diagnostics}
-        if row["exact"] and row["sec"] > ARGS.cap:
-            row.update(exact=False, tf=None, msg=f"over the {ARGS.cap:g} s cap (solved in {row['sec']} s)")
-        if row["exact"]:
-            tr = r.shooting.trajectory(r.solution.v, n_points=2000)
-            z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
-            row.update(revolutions=float((z[-1, 5] - z[0, 5]) / (2 * np.pi)),
-                       mass_final=float(z[-1, 6]),
-                       end_error=float(np.abs(z[-1, :5] - np.asarray(c["xf"])).max()),
-                       days=float(r.solution.tf) * UNITS.time / 86400)
-            if c["objective"] == "fuel":
-                on = u[:, 3] > 0.5
-                row.update(switches=int(np.count_nonzero(on[1:] != on[:-1])),
-                           mass_min_time=c["mass_min_time"])
+        row = _row(name, c, r, time.time() - t0)
     except Exception as exc:          # a case that raises is a result too
         row = {"name": name, "exact": False, "sec": 0.0, "tf": None, "msg": repr(exc)[:80],
                "diagnostics": {}}
+    _export(name, c, row, r)
+    return row
+
+
+def _row(name, c, r, sec):
+    """The census row of case ``name`` (``c``) from its result ``r`` in ``sec`` seconds."""
+    row = {"name": name, "exact": bool(r.exact), "sec": round(sec, 3),
+           "tf": float(r.solution.tf) if r.exact else None, "msg": r.message[:80],
+           "tf_estimate": c["tf_estimate"], "diagnostics": r.diagnostics}
+    if row["exact"] and row["sec"] > ARGS.cap:
+        row.update(exact=False, tf=None, msg=f"over the {ARGS.cap:g} s cap (solved in {row['sec']} s)")
+    if row["exact"]:
+        tr = r.shooting.trajectory(r.solution.v, n_points=2000)
+        z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
+        row.update(revolutions=float((z[-1, 5] - z[0, 5]) / (2 * np.pi)),
+                   mass_final=float(z[-1, 6]),
+                   end_error=float(np.abs(z[-1, :5] - np.asarray(c["xf"])).max()),
+                   days=float(r.solution.tf) * UNITS.time / 86400, objective=float(r.objective))
+        if c["objective"] == "fuel":
+            on = u[:, 3] > 0.5
+            row.update(switches=int(np.count_nonzero(on[1:] != on[:-1])),
+                       mass_min_time=c["mass_min_time"])
+    return row
+
+
+def _export(name, c, row, r):
     if ARGS.export and c is not None:
         try:
             export_case(ARGS.export, name, c, row, r if row["exact"] else None)
         except Exception as exc:      # the census result stands without the page's copy
             print(f"export of {name} failed: {exc!r}", flush=True)
-    return row
+
+
+def all_neighbours(name):
+    """Every solved case next to ``name``, either way: its twin (J2 or two-body) and the
+    cases beside it on its ladder (for minimum fuel: the next ``t_f`` at the same thrust,
+    and the same ``t_f`` factor at the next thrust)."""
+    case(name)
+    j = "j" if name.startswith("j") and name[1:].rstrip("0123456789") in (*FAMILIES, "fuel") \
+        else ""
+    base = name[len(j):]
+    fam = base.rstrip("0123456789")
+    i = int(base[len(fam):])
+    out = [base if j else "j" + base]
+    if fam == "fuel":
+        k = len(FUEL_FACTORS)
+        n = len(FUEL_RUNGS) * k
+        out += [f"{j}fuel{m}" for m in (i - 1, i + 1) if 0 <= m < n and m // k == i // k]
+        out += [f"{j}fuel{m}" for m in (i - k, i + k) if 0 <= m < n]
+    else:
+        out += [f"{j}{fam}{m}" for m in (i - 1, i + 1) if 0 <= m < len(FAMILIES[fam][1])]
+    return out
+
+
+def sweep(name, row):
+    """Case ``name`` again from every solved neighbour (:func:`all_neighbours`), keeping
+    the extremal of least objective: the census row, changed if one is less than the
+    answer it has (its time stays the first solve's; ``sweep_sec`` is the sweep's)."""
+    c = case(name)
+    h = _homotopy(c["objective"])
+    starts = [SOLVED[n] for n in all_neighbours(name) if n in SOLVED]
+    if not starts:
+        return row
+    t0 = time.time()
+    try:
+        r = h.solve(c["params"], c["costates"], c["final_time"], start=starts,
+                    start_least=True, start_only=True)
+    except Exception as exc:
+        print(f"sweep of {name} failed: {exc!r}", flush=True)
+        return row
+    old = SOLVED.get(name)
+    if not r.exact or (old is not None and not r.objective < old.objective * (1 - 1e-9)):
+        return row
+    SOLVED[name] = r
+    new = _row(name, c, r, row["sec"] if row["exact"] else time.time() - t0)
+    new.update(sweep_sec=round(time.time() - t0, 3),
+               objective_before=None if old is None else float(old.objective),
+               msg=("from the sweep: " + r.message)[:80])
+    _export(name, c, new, r)
+    return new
 
 
 def summary(rows):
@@ -267,6 +326,9 @@ def main(argv=None):
     ap.add_argument("--verbose", type=int, default=0, help="the solver's narration: 1 or 2")
     ap.add_argument("--no-seed", action="store_true",
                     help="solve every case from the costate draws, not from its neighbours")
+    ap.add_argument("--sweeps", type=int, default=1,
+                    help="passes over the cases: after the first, each case is continued from "
+                         "all its solved neighbours and keeps the least extremal")
     args = ap.parse_args(argv)
     setup(args)
     names = args.cases or case_names()
@@ -278,6 +340,23 @@ def main(argv=None):
             print(json.dumps({k: v for k, v in row.items() if k != "diagnostics"}), flush=True)
             fo.write(json.dumps(row) + "\n")
             fo.flush()
+    for k in range(1, args.sweeps):
+        # Each sweep takes every case again from all its solved neighbours, either way,
+        # and keeps the least extremal: a two-body answer may continue from its J2
+        # twin's better one, a rung from the rung below.
+        changed = 0
+        for i, n in enumerate(names):
+            new = sweep(n, rows[i])
+            if new is not rows[i]:
+                changed += 1
+                rows[i] = new
+                print(json.dumps({key: v for key, v in new.items() if key != "diagnostics"}),
+                      flush=True)
+        print(f"sweep {k}: {changed} cases changed", flush=True)
+        if args.sweeps > 1:
+            with open(args.out, "w") as fo:
+                for row in rows:
+                    fo.write(json.dumps(row) + "\n")
     summary(rows)
     if args.export:
         print(f"exported {write_manifest(args.export)} cases to {args.export}")
