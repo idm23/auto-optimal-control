@@ -52,8 +52,8 @@ torque limit on every joint. There are five families of cases:
     offsets of the limits fall from the rest answer's deepest point to zero), so it picks
     the side by geometry, not by cost. Its answer is a local optimum.
 
-The data shown is from the census of 2026-11-26, on the branch whose path solves try
-Newton with a line search before MINPACK (R90). Rules R1, R2, R15, R16, R20, R25, R26,
+The data shown is from the census of 2026-11-28 (the path solves try
+Newton with a line search before MINPACK, R90, since 2026-11-26). Rules R1, R2, R15, R16, R20, R25, R26,
 R28, R29, R32, R41, R43, R48, R50, R54, R55, R60, R61, R63, R64, R65, R66, R72, R74, R75,
 R78 and R90 are turned on (the release's configuration), with
 held-set events (R22) and closed-form free arcs (R23) on by default.
@@ -67,15 +67,15 @@ cases in its main process, so the routes are the only other processes. Each case
 included); a case that takes longer counts as unsolved.
 
 114 of the 117 cases solve, all under 60 s, and 94 of them under 5 s. The mean solve time
-of the solved cases is 4.507 s. Every one of the 27 position-limit cases solves, 18 of
+of the solved cases is 4.520 s. Every one of the 27 position-limit cases solves, 18 of
 them under 5 s; on the page of 2026-11-25, 26 solved, and every one touches the position
 limits it was given (Observation O8). Of the 90 older cases 87 solve, 76 under 5 s. Vgoal
 0 and vgoal 3 at 70% and vrest 4 are the three left (Observation O13). Times are
 wall-clock seconds per case, to the millisecond.
 
 The 45 obstacle cases, in the same configuration on the same machine: 41 solve, all under
-60 s, and 20 under 5 s, with a mean of 6.857 s. With them the page has 155 of 162 solved,
-114 under 5 s, with a mean of 5.129 s.
+60 s, and 20 under 5 s, with a mean of 6.923 s. With them the page has 155 of 162 solved,
+114 under 5 s, with a mean of 5.156 s.
 
 - **Walls:** 14 of 15, 6 under 5 s, with a mean of 9.1 s. **Blocks:** 14 of 15, 6 under
   5 s, with a mean of 6.6 s. **Grazes:** 13 of 15, 8 under 5 s, with a mean of 4.7 s.

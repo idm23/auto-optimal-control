@@ -3883,9 +3883,11 @@ class Homotopy:
         ``params`` are the values of the stated problem's parameters; the
         policy, if one applies, is handled here (see :class:`Homotopy`).
         ``start``, an exact result of this problem at other parameters (or a list of
-        them, tried in order), is continued to these first (:meth:`_from_neighbour`);
-        the rest of the options are those of
-        :meth:`_solve`. Returns a :class:`HomotopyResult`.
+        them, tried in order), is continued to these first (:meth:`_from_neighbour`); the
+        first that continues is the answer, or with ``start_least=True`` the one of least
+        objective among all that do (each may reach another extremal); with
+        ``start_only=True`` no costate draws follow when none continues. The rest of the
+        options are those of :meth:`_solve`. Returns a :class:`HomotopyResult`.
         """
         params = np.asarray(params, dtype=float).reshape(-1)
         if len(params) != len(self.stated.params):
@@ -3903,16 +3905,23 @@ class Homotopy:
             # cannot carry the solve far beyond it (a 300 s cap ran to 551 s).
             SingleShooting.deadline = self._solve_end
         start = options.pop("start", None)
+        least = options.pop("start_least", False)
+        only = options.pop("start_only", False)
         starts = [s for s in (start if isinstance(start, (list, tuple)) else [start])
                   if s is not None]
         try:
             r = None
             for s in starts if self._stages is None else ():
-                r = self._from_neighbour(s, params, options.get("tol", 1e-10))
-                if r is not None:
+                got = self._from_neighbour(s, params, options.get("tol", 1e-10))
+                if got is not None and (r is None or got.objective < r.objective):
+                    r = got
+                if r is not None and not least:
                     break
             if r is not None:
                 pass
+            elif only:
+                r = HomotopyResult(None, None, (), False, np.nan, None, [], 0,
+                                   "no neighbour continued")
             elif self._stages is None:
                 r = self._solve(params, costates, final_time, **options)
                 left = None if self._solve_end is None else self._solve_end - time.perf_counter()

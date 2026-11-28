@@ -130,7 +130,8 @@ def test_orbit_census_cases_ladder_down_in_thrust_between_fixed_orbits():
     import numpy as np
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-    from orbit_census import FAMILIES, FUEL_FACTORS, FUEL_RUNGS, case, case_names, neighbours
+    from orbit_census import (FAMILIES, FUEL_FACTORS, FUEL_RUNGS, all_neighbours, case,
+                              case_names, neighbours)
     from orbitprop import EARTH, equinoctial_to_keplerian
 
     names = case_names()
@@ -159,6 +160,12 @@ def test_orbit_census_cases_ladder_down_in_thrust_between_fixed_orbits():
     assert neighbours("jfuel4") == ["fuel4", "jfuel3", "jfuel1"]
     order = {n: k for k, n in enumerate(names)}
     assert all(order[m] < order[n] for n in names for m in neighbours(n))
+    # A sweep (--sweeps) looks both ways: the twin either way, the ladder either side.
+    assert all_neighbours("gto1") == ["jgto1", "gto0", "gto2"]
+    assert all_neighbours("gto0") == ["jgto0", "gto1"]
+    assert all_neighbours("fuel3") == ["jfuel3", "fuel4", "fuel0", "fuel6"]
+    assert all_neighbours("jfuel4") == ["fuel4", "jfuel3", "jfuel5", "jfuel1", "jfuel7"]
+    assert all(set(neighbours(n)) <= set(all_neighbours(n)) for n in names)
     for fam, ((start, target), ladder) in FAMILIES.items():
         assert list(ladder) == sorted(ladder, reverse=True)
         for i in range(len(ladder)):
