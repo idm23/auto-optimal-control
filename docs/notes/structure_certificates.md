@@ -3169,5 +3169,8 @@ converges to is an extremal however early it is tried; the verdict checks the ot
 before. A candidate tried too early costs its exact solve.
 
 *On the nine two-body raises of O14, with* $\varepsilon_0 = 0.25\,T/c$: 9 of 9 solve with
-R91, in 67 s on average, against 7 of 9 in 83 s without it. It is on in the orbit
-census's minimum-fuel cases (`FUEL_RULES`), and off by default.
+R91, in 67 s on average, against 7 of 9 in 83 s without it. It is on in the
+census rules (`rules.CENSUS_RULES`), arm and orbit alike, and off by default. On the arm
+it never acts: an arm whose limits are ridden at run time never takes the penalty route,
+and the arm census with it on (2026-11-28) solves the same 155 cases, with the same final
+times, in 801.5 s against 799.1 s.

@@ -1141,6 +1141,8 @@ class Homotopy:
                            if (a, b) not in subset)
                 if rest > (READY_EARLY if self.early_candidates else READY_RAMPS) * T:
                     continue
+                if rest > READY_RAMPS * T and getattr(self, "diagnostics", None) is not None:
+                    self.diagnostics.fired("R91")      # ready only by its threshold
                 items = sorted(list(limits) + [("singular", u, a, b) for u, subset in sing
                                                for a, b in subset], key=lambda it: it[2])
                 out.append(items)
