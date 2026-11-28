@@ -155,7 +155,8 @@ def test_orbit_census_cases_ladder_down_in_thrust_between_fixed_orbits():
     # Each case starts from its neighbours, which the census runs before it.
     assert neighbours("raise0") == [] and neighbours("raise3") == ["raise2"]
     assert neighbours("jincl2") == ["incl2", "jincl1"]
-    assert neighbours("fuel3") == [] and neighbours("jfuel4") == ["fuel4", "jfuel3"]
+    assert neighbours("fuel0") == [] and neighbours("fuel3") == ["fuel0"]
+    assert neighbours("jfuel4") == ["fuel4", "jfuel3", "jfuel1"]
     order = {n: k for k, n in enumerate(names)}
     assert all(order[m] < order[n] for n in names for m in neighbours(n))
     for fam, ((start, target), ladder) in FAMILIES.items():

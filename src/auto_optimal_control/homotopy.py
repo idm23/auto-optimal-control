@@ -116,6 +116,10 @@ FIRST_EPS_FRACTION = 0.06
 READY_RAMPS = 0.05
 READY_EARLY = 0.3
 
+#: The tolerance of a continuation's intermediate steps from a neighbour
+#: (:meth:`Homotopy._from_neighbour`); its last step is solved to the solve's own.
+NEIGHBOUR_PATH_TOL = 1e-8
+
 #: An exact answer with bang-bang controls is rejected when its residual, evaluated
 #: again without the STM, exceeds this (or a hundred times the solve's own).
 REPLAY_TOLERANCE = 1e-6
@@ -551,6 +555,9 @@ class Homotopy:
         #: Rule R91: exact candidates from readings whose ramps take up to READY_EARLY of
         #: the horizon, not READY_RAMPS (see :meth:`_candidates`).
         self.early_candidates = False
+        #: The shortest continuation step from a neighbour (:meth:`_from_neighbour`), as a
+        #: share of the way.
+        self.neighbour_min_step = 1.0 / 64
         self.bang_bang = bang_bang_controls(problem)
         # A numeric secondary weight is a runtime parameter of the kernels, after the
         # problem's own: rule R24 walks it down to its value along the route.
@@ -4372,7 +4379,7 @@ class Homotopy:
                 eps = min(eps, FIRST_EPS_FRACTION * scale)
         return eps
 
-    def _from_neighbour(self, start, params, tol, min_step=1.0 / 64):
+    def _from_neighbour(self, start, params, tol, min_step=None):
         """The exact extremal at ``params`` continued from ``start``, an exact
         :class:`HomotopyResult` of this problem at other parameters, or None.
 
@@ -4383,6 +4390,8 @@ class Homotopy:
         A neighbour on a ladder (a thrust above, the same transfer without J2) is
         within a few steps; one whose structure differs fails, and the solve goes on
         from the costate draws."""
+        if min_step is None:
+            min_step = self.neighbour_min_step
         if start is None or not getattr(start, "exact", False) or start.solution is None:
             return None
         n_own = len(self.problem.params)
@@ -4412,13 +4421,26 @@ class Homotopy:
                 # The secant through the last two answers predicts the next one: down a
                 # ladder of thrust the revolutions, and with them the final time and the
                 # costates, grow by much more than Newton's radius at one step.
-                guess = v if prev is None else v + (v - prev[1]) * (s - sigma) / (sigma - prev[0])
-                try:
-                    sh = shooting_at(s)
-                    sol = sh.solve(guess, method=method, tol=_scaled(tol, guess),
-                                   options=_budget(method, self.attempt_evaluations))
-                except _FAILURES:
-                    sol = None
+                guesses = [v] if prev is None else [
+                    v + (v - prev[1]) * (s - sigma) / (sigma - prev[0])]
+                if prev is not None and kx.N_SWITCHING:
+                    # A switch pair born or dying inside the step bends the path: the
+                    # secant through answers with other switching misleads, the last
+                    # answer does not (Observation O15).
+                    guesses.append(v)
+                # On the way, the route's tolerance: a nearly singular burn holds a fuel
+                # transfer's residual at a few 1e-9 (Observation O15); the end is exact.
+                step_tol = tol if s == 1.0 else max(tol, NEIGHBOUR_PATH_TOL)
+                sol = None
+                for guess in guesses:
+                    try:
+                        sh = shooting_at(s)
+                        sol = sh.solve(guess, method=method, tol=_scaled(step_tol, guess),
+                                       options=_budget(method, self.attempt_evaluations))
+                    except _FAILURES:
+                        sol = None
+                    if sol is not None and sol.success:
+                        break
                 if sol is not None and sol.success:
                     prev = (sigma, v)
                     sigma, v, steps = s, sol.v, steps + 1

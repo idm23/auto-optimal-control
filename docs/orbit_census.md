@@ -41,22 +41,22 @@ and a cap of 300 s a case.
 
 ## Results
 
-The census of 2026-11-27 on homebox-node-1 (six cores, `--parallel-routes`, a 300 s cap)
-solves 53 of the 54 cases, 46 within 60 s; the mean over the solved is 26.3 s. Every
+The census of 2026-11-28 on homebox-node-1 (six cores, `--parallel-routes`, a 300 s cap)
+solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 18.9 s. Every
 answer ends on its target orbit to 1.2e-8 or better (2e-10 at minimum time). Each case
 starts from its neighbours' answers (`Homotopy.solve(start=)`, `neighbours` in the
 script): a J2 case from its two-body twin, every case from the one before it on its
-ladder. The answer is continued in the parameters, a secant predicting each step; where
-that fails (the structure changes on the way), the case is solved from the costate
-draws. `--no-seed` solves every case from the draws, as the census of 2026-11-26 did:
-31 of the 36 minimum-time cases, in a mean of 51.7 s.
+ladder. The answer is continued in the parameters, a secant predicting each step, and
+switch pairs may be born or die on the way; where it fails, the case is solved from the
+costate draws. `--no-seed` solves every case from the draws, as the census of
+2026-11-26 did: 31 of the 36 minimum-time cases, in a mean of 51.7 s.
 
-- **Minimum time: all 36**, a mean of 14.7 s, 25 under 5 s.
-  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 82 s
-    (`raise8`), 92.8 with J2 in 6.7 s (`jraise8`, from its twin in one step; 242 s from
+- **Minimum time: all 36**, a mean of 15.1 s, 25 under 5 s, 33 from a neighbour.
+  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 84 s
+    (`raise8`), 92.8 with J2 in 6.2 s (`jraise8`, from its twin in one step; 242 s from
     the draws). J2 lengthens the transfer by 0.1 to 0.3%. Edelbaum's estimate is within
     1% from 0.005 g down.
-  - **`incl`** down to 0.0003 g: 98 revolutions over 7.7 days (`incl4`, 263 s, in 7
+  - **`incl`** down to 0.0003 g: 98 revolutions over 7.7 days (`incl4`, 270 s, in 7
     steps from `incl3`). The draws solved none of the four cases from 30 revolutions
     down.
   - **`gto`** down to 0.0003 g: 11.3 revolutions over 8.5 days.
@@ -66,7 +66,7 @@ draws. `--no-seed` solves every case from the draws, as the census of 2026-11-26
   263.9, and `gto3` 904.7 against 945.3. A seeded answer is not always the least either:
   without the secant predictor, `gto3` reached 892.2, `jgto1` 91.1 (94.3 here) and
   `incl2` 82.59 (82.83 here).
-- **Minimum fuel: 17 of 18**, a mean of 51.0 s.
+- **Minimum fuel: 17 of 18**, a mean of 27.0 s, 12 under 5 s.
   - **Propellant.** Given time to spare, the raise spends 2.029 to 2.033% of the mass at
     every thrust, against 4.8% at minimum time at 0.05 g and 2.06 to 2.09% at the lower
     thrusts. The impulsive (Hohmann) transfer, a delta-v of 0.0763, spends 2.028%: the
@@ -75,11 +75,11 @@ draws. `--no-seed` solves every case from the draws, as the census of 2026-11-26
   - **Switches.** The engine burns near the perigee and the apogee of each
     revolution: 2 switches at 0.05 g and 1.2 times, up to 18 at 0.002 g and 2 times
     (9.4 revolutions).
-  - **From the neighbours.** Eight of the seventeen come from a neighbour, in 0.01 to 6.3 s:
-    the longer `t_f`s from the shorter at the same thrust, and `jfuel7`, `jfuel8` (at the
-    cap from the draws) from their twins. The others' switching differs from their
-    neighbours' (3 switches against 4 at 0.01 g with J2), and they come from the draws,
-    in up to 215 s.
+  - **From the neighbours.** 13 of the 17 come from a neighbour, in 0.01 to 6.3 s, some
+    across a change of switching: `fuel1` from `fuel0` (2 switches to 4) in 1.4 s,
+    `jfuel1` from `fuel1` (4 to 3) in 5.9 s, `fuel3` from the thrust above in 0.6 s
+    (176 s from the draws). `fuel7`, `jfuel2` and `jfuel4` still come from the draws, in
+    77 to 218 s: `fuel7` has 14 switches where its neighbours have 6 and 4.
   - **Unsolved: `jfuel6`** (0.002 g, 1.2 times, 5.7 revolutions), at the cap. Its twin
     has 6 switches; with J2 the continuation from the draws reads 6 too, but none of its
     exact solves converges.
@@ -124,11 +124,10 @@ What comes next, in the order the results ask for it:
   one depends on the path (`gto3`: 892.2 or 904.7). Trying every neighbour and keeping
   the least, or a second solve from one revolution fewer, would choose rather than
   inherit.
-- **Switches born on the way.** A continuation from a neighbour holds its structure, so
-  a fuel case whose switches differ from its neighbour's goes back to the draws (up to
-  215 s). Following the switching function through a birth, as the active-set route
-  follows a limit's, would let every case start from its neighbour, and from its rung's
-  minimum-time answer (the fuel answer at `t_f = t_min`).
+- **Many switches born at once.** A continuation now crosses a switch pair's birth or
+  death, but not eight (`fuel7`: 14 switches from 6). Seeding a fuel case from its rung's
+  minimum-time answer (the fuel answer at `t_f = t_min`, every switch absent) would test
+  how many it can.
 - **Faster minimum fuel from the draws.** Below `eps = 1e-5` a continuation step takes
   10 to 75 s, in MINPACK solves of about 60 propagations each, and the exact structure
   comes near `eps = 1e-7`.
