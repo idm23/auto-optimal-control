@@ -22,9 +22,8 @@ Each case is two-body; ``j`` before its name (``jraise3``) adds the Earth's J2. 
 ``T`` is the initial thrust acceleration in units of surface gravity, and the exhaust
 speed is that of a 3000 s ion engine throughout. The final time is searched in [0.3, 4]
 times Edelbaum's estimate ``dv / T`` and the costates in a box of half-width ``1 / T``
-(a minimum-time costate is how the arrival time moves with the elements). The page's
-rule configuration (``RULES``) is the arm census's of 2026-11-25, before R90, with R91
-(``FUEL_RULES``) on for minimum fuel.
+(a minimum-time costate is how the arrival time moves with the elements). The rules are
+the arm census's, ``rules.CENSUS_RULES`` (``RULES``): one configuration of one solver.
 
 ``--cap`` is the wall-clock budget of a case (``Homotopy.solve_seconds``) and a case over
 it is a failure. ``--export`` writes each case for the census page
@@ -48,10 +47,8 @@ from orbitprop import EARTH, CanonicalUnits, keplerian_to_equinoctial
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
 from orbit_export import export_case, write_manifest  # noqa: E402
 
-RULES = tuple(("R1 R2 R15 R16 R20 R25 R26 R29 R32 R41 R43 R48 R50 R54 R55 R60 R61 R63 R64 R65 "
-               "R66 R28 R72 R74 R75 R78").split())
-# and for minimum fuel, the throttle's early candidates (R91, Observation O14)
-FUEL_RULES = ("R91",)
+# The censuses' one configuration (the arm census's too): rules.CENSUS_RULES.
+RULES = rules.CENSUS_RULES
 UNITS = CanonicalUnits.of(EARTH)
 C = 3000 * 9.80665 / 1000 / UNITS.speed          # Isp 3000 s
 R = EARTH.radius
@@ -168,7 +165,7 @@ def _homotopy(objective):
         args = ARGS
         h = Homotopy(low_thrust_transfer(objective=objective, zonal_degree=2),
                      cache_dir=args.cache)
-        for r in RULES + (FUEL_RULES if objective == "fuel" else ()):
+        for r in RULES:
             rules.set_rule(h, r, True)
         for item in args.rule or []:
             name, state = item.split("=", 1)
