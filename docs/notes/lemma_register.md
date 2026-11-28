@@ -2045,6 +2045,24 @@ twin and the case before it on its ladder. Node-1, six cores, a 300 s cap.
 - **A structure that changes on the way ends the continuation.** Minimum fuel at 0.01 g
   switches 4 times two-body and 3 times with J2: those continuations fail and the cases
   go to the draws.
+- **Switches born and dying on the way (2026-11-28).** Two things stopped a fuel
+  continuation where its switching changed:
+  - **The intermediate steps were held to the end's tolerance.** `fuel1`'s first burn is
+    nearly singular ($S$ within $4 \times 10^{-6}$ of zero along it), and a step $10^{-3}$
+    of the way to J2 converged to a residual of $2.5 \times 10^{-9}$ and no lower; at
+    $10^{-10}$ that counted as a failure, at every step length down to $1/1024$. The steps
+    on the way now stop at $10^{-8}$ (`NEIGHBOUR_PATH_TOL`); the last is solved to the
+    solve's own tolerance.
+  - **The secant misleads across a birth.** From `fuel0` to `fuel1` single solves at 0.53,
+    0.54 and 0.55 of the way each converge from the last answer, but the continuation
+    stalled at 0.544. With switching functions, a failed predicted step is retried from
+    the last answer before the step is halved. On the plane change (no switching) the
+    retry cost `incl4` its cap, so it is not made there.
+
+  `fuel1` now comes from `fuel0` (2 switches to 4) in 1.4 s, `jfuel1` from `fuel1` (4 to
+  3) in 5.9 s, and the fuel rungs from the rung above (`fuel3` in 0.6 s against 176 s).
+  Minimum fuel: 17 of 18 in a mean of 27.0 s (51.0 s before), 13 from a neighbour.
+  `fuel7` (14 switches, from 6 or 4) still comes from the draws.
 - **The extremum reached depends on the route.** Every answer passes; which extremal it
   is varies. From the draws, `gto1` and `gto2` took 125.7 and 361.0 time units;
   continued, 89.8 and 263.9. With and without the secant, `gto3` reached 904.7 and

@@ -121,7 +121,8 @@ def case(name):
 def neighbours(name):
     """The cases ``name`` starts from, nearest first: for a J2 case its two-body twin,
     then the case before it on its ladder (the thrust above; for minimum fuel the
-    shorter ``t_f`` at the same thrust). A census runs each family's ladder in order,
+    shorter ``t_f`` at the same thrust, then the same ``t_f`` factor at the thrust
+    above). A census runs each family's ladder in order,
     two-body first, so these come before ``name``."""
     case(name)                                   # a KeyError for no such case
     j = "j" if name.startswith("j") and name[1:].rstrip("0123456789") in (*FAMILIES, "fuel") \
@@ -132,7 +133,9 @@ def neighbours(name):
     out = [base] if j else []
     if fam == "fuel":
         if i % len(FUEL_FACTORS):
-            out.append(f"{j}fuel{i - 1}")
+            out.append(f"{j}fuel{i - 1}")                   # the shorter t_f
+        if i >= len(FUEL_FACTORS):
+            out.append(f"{j}fuel{i - len(FUEL_FACTORS)}")   # the thrust above
     elif i:
         out.append(f"{j}{fam}{i - 1}")
     return out
