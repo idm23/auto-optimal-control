@@ -514,6 +514,31 @@ class Homotopy:
         #: ``path_fallback``) tries Newton with fresh Jacobians and a line search before
         #: MINPACK.
         self.path_newton = False
+        #: R90 also tries its Newton on chords that fail with a residual below this
+        #: (MINPACK still only below ``path_fallback``).
+        self.path_newton_reach = 0.0
+        #: Rule R93: after a change of structure, the Euler predictor along the tangent.
+        self.tangent_predictor = False
+        #: Rule R94: a settle that reaches one structure a third time stops.
+        self.settle_cycles = False
+        #: Rule R95 (Lemma WS): the predictor from exact tangents dv/ds (Hermite through
+        #: the last two solutions of a structure, Euler after a change).
+        self.exact_tangents = False
+        #: Rule R96 (Kantorovich, with R95): R37's contraction steps with the order of
+        #: R95's predictor, steering down to ``contraction_floor``.
+        self.kantorovich_steps = False
+        #: Rule R97 (with R95): an accepted step's successor ends just past the first
+        #: junction coincidence, arc death or birth that the exact tangent puts inside it.
+        self.events_ahead = False
+        #: R97 also predicts births by the envelope theorem (an extra sampling per step;
+        #: R64's secant does without).
+        self.events_ahead_births = False
+        #: Rule R98: a settle whose rounds alternate two orders of adjacent junctions of
+        #: different limits ties them to one instant (R39's rows).
+        self.cycle_ties = False
+        #: Rule R99: a step whose guess converged and overshot an event is shortened
+        #: without trying its other guesses.
+        self.one_converged = False
         #: The exact solve starts with Newton steps (fresh Jacobians) from the path
         #: solution, and falls back to MINPACK only if they do not reach the tolerance.
         self.exact_newton = True
@@ -573,6 +598,13 @@ class Homotopy:
                                    params=[*self.stated.params, w],
                                    path_constraints=self.stated.path_constraints)
             self.weight_symbol, self.weight_value = w, float(self.policy.weight)
+        #: Lemma WS: the running cost is L0 + w L1 with L0 free of the states and the
+        #: controls (and w nowhere else), so with the costates and multipliers scaled by
+        #: 1/w the extremal field does not depend on w (rule R95's exact tangent in w).
+        primary = sp.sympify(self.stated.running_cost)
+        self.weight_scales = (self.weight_symbol is not None and not self.bang_bang
+                              and not (primary.free_symbols
+                                       & (set(self.stated.states) | set(self.stated.controls))))
         #: Rule R24: the active-set route brings the limits in with the secondary weight
         #: this many times its value, then walks it down to its value (Lemma W); None
         #: or 1: at its value throughout.
@@ -1395,7 +1427,8 @@ class Homotopy:
         shoot = MultiArcShooting(kernels, params, arcs, **options)
         if getattr(self, "held_interior", 0):
             shoot.held_interior = int(self.held_interior)     # rule R78 (Lemma HE)
-        if getattr(self, "handover_ties", False) and self._ties:
+        if ((getattr(self, "handover_ties", False) or getattr(self, "cycle_ties", False))
+                and self._ties):
             shoot.tied = self._tied_events(shoot)
         system = getattr(kernels, "system", None)
         if getattr(system, "riding", None) is not None and self.riding_nfev:
@@ -1424,6 +1457,99 @@ class Homotopy:
         shoot.natural_monotonicity = getattr(self, "natural_monotonicity", False)
         shoot.theta_abort = 12.0 if getattr(self, "hopeless_newton", False) else None
         return shoot
+
+    def _costate_mask(self, shoot):
+        """Lemma WS: 1 on the unknowns of ``shoot`` that scale with the secondary weight
+        (the costates, the boundary multipliers ``nu``, the entries' jumps ``pi``, the
+        touches' multipliers, the nodes' costates), 0 on the states and the times."""
+        k = shoot.kernels
+        n, m = k.N_STATES, shoot.n_free
+        mask = np.zeros(shoot.n_unknowns)
+        mask[m:m + n + k.N_MULTIPLIERS] = 1.0
+        if isinstance(shoot, MultiArcShooting):
+            for i, ((kind, _, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices)):
+                if kind == "boundary" and i not in shoot._started:
+                    mask[sl.stop - q:sl.stop] = 1.0
+                elif kind == "touch":
+                    mask[sl.start + 1] = 1.0
+            for j in range(shoot.n_nodes):
+                a = shoot.n_arcs_end + 2 * n * j
+                mask[a + n:a + 2 * n] = 1.0
+        return mask
+
+    def _moved(self, shoot, dle, doff):
+        """A copy of ``shoot`` with its weight moved by ``dle`` decades and its offsets by
+        ``doff`` (its parameters only: the evaluation at a ``v`` is otherwise the same)."""
+        import copy
+        p = np.array(shoot.params, dtype=float)
+        if dle:
+            p[len(self.params)] *= 10.0 ** dle
+        p[len(p) - self.nc:] += doff
+        out = copy.copy(shoot)
+        out.params = p
+        return out
+
+    def _exact_tangent(self, shoot, v, dle, doff, offset_step=1e-4):
+        """Rule R95: ``dv/ds`` at the solution ``v`` of ``shoot`` along a leg that moves
+        ``log10 w`` by ``dle`` and the offsets by ``doff``; None where it cannot.
+
+        ``dv/ds = -J^{-1} dR/ds`` (the implicit function theorem) with the exact ``J``.
+        The weight's part is exact by Lemma WS: every row of the residual is of degree 0
+        or 1 in the costates, the multipliers and ``w`` jointly, but for a constant
+        ``c`` (H(t_f)'s 1 of the minimum time), so at a solution ``w dR/dw = -(J P v + c)``
+        and ``dv/d log10 w = ln 10 (P v + J^{-1} c)``; ``c = 2 R_b(1) - R_b(2)`` of the
+        boundary kernel at the costates scaled by 1 and 2 (the flow of the states is the
+        same: no integration). The offsets move only the limits' values, not the flow
+        (the penalties are off, and riding follows ``g^(q)``), so their part is the
+        difference of two residuals at one ``v`` whose integrations agree step for
+        step: exact but for the held events' times, which move with them."""
+        k = shoot.kernels
+        v = np.asarray(v, dtype=float)
+        doff = np.asarray(doff, dtype=float)
+        n = k.N_STATES
+        if dle and not getattr(self, "weight_scales", False):
+            return None
+        try:
+            if isinstance(shoot, MultiArcShooting):
+                R, J, segs = shoot._evaluate(v, jac=True)
+                zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+            else:
+                R, J = shoot.residual_jacobian(v)
+                x0, lam0, _, tf = shoot.unpack(v)
+                zf = np.asarray(shoot._propagate(np.concatenate([x0, lam0]), tf, stm=False)["z"])
+            rhs = np.zeros(len(R))
+            if dle:
+                x0, lam0, nu, tf = shoot.unpack(v)
+                p = np.array(shoot.params, dtype=float)
+                iw = len(self.params)
+
+                def bound(a):
+                    pa = p.copy()
+                    pa[iw] *= a
+                    za = zf.copy()
+                    za[n:] *= a
+                    return np.asarray(k.residual(np.concatenate([x0, a * lam0]), za,
+                                                 a * np.asarray(nu), tf, pa),
+                                      dtype=float)[shoot._rows]
+                c = np.zeros(len(R))
+                cb = 2.0 * bound(1.0) - bound(2.0)
+                c[:len(cb)] = cb
+                mask = self._costate_mask(shoot)
+                # -dR/ds of the weight, per decade: ln 10 (J P v + c).
+                rhs += np.log(10.0) * dle * (J @ (mask * v) + c)
+            if np.any(doff != 0.0) and isinstance(shoot, MultiArcShooting):
+                # The Jacobian's own evaluation integrates with the sensitivities in its
+                # error control: its residual differs from a plain one by the tolerance,
+                # far below a step of offset_step in the offsets.
+                b = self._moved(shoot, 0.0, offset_step * doff).residual(v)
+                rhs -= (np.asarray(b) - np.asarray(R)) / offset_step
+            try:
+                t = np.linalg.solve(J, rhs)
+            except np.linalg.LinAlgError:
+                t = np.linalg.lstsq(J, rhs, rcond=None)[0]
+        except _FAILURES:
+            return None
+        return t if np.all(np.isfinite(t)) else None
 
     def _free_samples(self, shoot, v, n_points=801):
         """``[(t, g, active)]`` sampled on every segment of ``shoot`` at ``v``:
@@ -2299,6 +2425,29 @@ class Homotopy:
         """Each event of ``shoot`` as ``(kind, limit)``: ``("out", c)``, ``("in", c)``..."""
         return [(ev, shoot.arcs[i][1]) for ev, i in shoot.events]
 
+    def _swapped_pairs(self, orders):
+        """Rule R98: when the last three event orders of a settle alternate (the latest
+        equal to the one two rounds before, unlike the one between) and differ only by
+        adjacent events of different limits (neither a touch) trading places, those
+        pairs, not tied yet; else []."""
+        if len(orders) < 3:
+            return []
+        L, M = orders[-1], orders[-2]
+        if L != orders[-3] or L == M or len(L) != len(M):
+            return []
+        pairs, j = [], 0
+        while j < len(L):
+            if L[j] == M[j]:
+                j += 1
+                continue
+            if (j + 1 < len(L) and L[j] == M[j + 1] and L[j + 1] == M[j]
+                    and L[j][1] != L[j + 1][1] and "touch" not in (L[j][0], L[j + 1][0])):
+                pairs.append((L[j], L[j + 1]))
+                j += 2
+                continue
+            return []
+        return [p for p in pairs if p not in self._ties]
+
     def _tied_events(self, shoot):
         """Rule R39: the indices of ``shoot``'s events tied to the next one."""
         labels = self._event_labels(shoot)
@@ -2693,7 +2842,9 @@ class Homotopy:
                     guess = pulled
                     state["solves"] += 1
                     r = sh.solve_chord(guess, tol=path_tol)
-            if r.success or not r.residual_norm < self.path_fallback:
+            reach = max(self.path_fallback, float(getattr(self, "path_newton_reach", 0.0))
+                        if getattr(self, "path_newton", False) else 0.0)
+            if r.success or not r.residual_norm < reach:
                 return sh, r
             if getattr(self, "path_newton", False):
                 # Rule R90 (Lemma AC): the chord failed on its carried Jacobian's
@@ -2705,6 +2856,8 @@ class Homotopy:
                 if nr.success:
                     self.diagnostics.fired("R90")
                     return sh, nr
+            if not r.residual_norm < self.path_fallback:
+                return sh, r               # MINPACK only near the answer, as before
         r = sh.solve(guess, tol=path_tol, options=options)
         if (not r.success and r.residual_norm < 1e-2 and arcs and sh.tangent_junctions):
             # A control at its bound at a junction jumps there: H continuity, not tangency.
@@ -3419,7 +3572,43 @@ class Homotopy:
             if isinstance(verdict, Reject):
                 state["why"] = verdict.why
                 return None
+            visits = {}                    # Rule R94: structures this settle has reached
+            orders = []                    # Rule R98: the event orders of its rounds
             for _ in range(2 * self.nc + 4):
+                if getattr(self, "cycle_ties", False) and changed and isinstance(sh, MultiArcShooting):
+                    orders.append(self._event_labels(sh))
+                    pairs = self._swapped_pairs(orders)
+                    if pairs:
+                        # Rule R98: the rounds alternate two orders that differ by
+                        # adjacent junctions of different limits trading places: each
+                        # order's solution puts them the other way, so they are one
+                        # instant. Tie them (R39's rows) and solve this structure again.
+                        for a, b in pairs:
+                            self._ties.update({(a, b), (b, a)})
+                        self.diagnostics.fired("R98")
+                        N = self.kr.CONSTRAINT_NAMES
+                        self._detail("    R98: " + ", ".join(
+                            f"{a[0]}:{N[a[1]]} = {b[0]}:{N[b[1]]}" for a, b in pairs)
+                            + " (one instant)")
+                        arcs_t, values_t = self._arcs_of(sh, r.v)
+                        base_t = r.v[:sh.n_base]
+                        try:
+                            nsh, nr = solve_structure(arcs_t, values_t, base_t, le, off)
+                        except _FAILURES:
+                            nr = None
+                        if nr is not None and nr.success:
+                            sh, r = nsh, nr
+                            orders = []
+                if getattr(self, "settle_cycles", False) and changed:
+                    k_now = key(*self._arcs_of(sh, r.v))
+                    visits[k_now] = visits.get(k_now, 0) + 1
+                    if visits[k_now] > 2:
+                        # A structure reached a third time: the repairs cycle (the two
+                        # orders of crossed junctions, a birth and its merge), and the
+                        # rounds left would repeat them. The step is shortened instead.
+                        self.diagnostics.fired("R94")
+                        state["why"] = "structure changes did not settle"
+                        return None
                 ctx.sh, ctx.r, ctx.changed = sh, r, changed
                 verdict = self.pipelines[SETTLE].first(ctx)
                 if isinstance(verdict, Reject):
@@ -3496,18 +3685,26 @@ class Homotopy:
                 sh0, v0 = state["shoot"], state["v"]
                 arcs, values = self._arcs_of(sh0, v0)
                 ctx = StepContext(self, frac, f, ds, ds_min, v0, arcs, prev, prev2,
-                                  moves_weight=target_le != le0, memory=memory)
+                                  moves_weight=target_le != le0, memory=memory, sh0=sh0,
+                                  leg=(le0, off_start, target_le, target_off))
+                memory.pop("pred_order", None)
                 guesses = self.pipelines[PREDICT].collect(ctx)    # hook: predict
+                pred_order = memory.get("pred_order")           # R95's, on its guess
                 done = None
                 outcome, attempt = None, None
                 # Below the floor, and within three halvings of the leg's ds_min, a
                 # step is solved as without the rule (the fallback solver included).
-                floor = max(self.contraction_floor, 8 * ds_min) if getattr(
-                    self, "contraction_steps", False) else np.inf
+                # Rule R96 steers with R95's order down to three halvings of ds_min.
+                kantorovich = getattr(self, "kantorovich_steps", False) and pred_order
+                floor = (8 * ds_min if kantorovich
+                         else max(self.contraction_floor, 8 * ds_min)
+                         if getattr(self, "contraction_steps", False) else np.inf)
                 steered = f - frac > floor
                 theta_far, theta_done = None, None
                 for gi, g in enumerate(guesses):
                     order = 2 if len(guesses) > 1 and gi == 0 else 1
+                    if gi == 0 and pred_order:
+                        order = pred_order
                     base = g[:sh0.n_base] if isinstance(sh0, MultiArcShooting) else g
                     vals = self._arcs_of(sh0, g)[1] if arcs else values
                     attempt = (arcs, vals, base)
@@ -3587,6 +3784,14 @@ class Homotopy:
                         outcome = f"raised: {getattr(exc, 'failure', type(exc).__name__)}"
                     if done is not None or state["why"] == "density negative":
                         break              # solved, or the split is inside the step
+                    if (getattr(self, "one_converged", False)
+                            and outcome in ("settle failed: violation too large",
+                                            "settle failed: junctions crossed")):
+                        # Rule R99: a guess converged and the step overshoots an event.
+                        # The solution is isolated (J regular at it), so the other guesses
+                        # converge to it too or not at all: the step is shortened at once.
+                        self.diagnostics.fired("R99")
+                        break
                 self.diagnostics.step(outcome)
                 located = None
                 if (done is None and self.locate_births
@@ -3662,7 +3867,14 @@ class Homotopy:
                 ctx.steered = f - frac > floor
                 frac, ds = f, self.pipelines[STEP_ACCEPTED_SIZE].first(ctx)
                 ctx.ds, ctx.state = ds, state
-                cap = self.pipelines[STEP_ACCEPTED_CAP].first(ctx)    # hook: R64
+                caps = []                                           # hook: R64, R97
+                for rule in self.pipelines[STEP_ACCEPTED_CAP].active(self):
+                    got = rule.act(ctx)
+                    if got is not None:
+                        caps.append(got)
+                        if rule.name is not None and rule.fires:
+                            self.diagnostics.fired(rule.name)
+                cap = min(caps) if caps else None
                 if cap is not None:
                     ctx.memory["natural"] = ds         # R65: the step before the cap
                     ds = max(cap, ds_min)
