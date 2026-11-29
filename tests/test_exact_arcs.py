@@ -372,3 +372,31 @@ def test_a_segment_of_zero_width_is_the_identity_with_its_end_derivatives(bd):
     r1, D1 = shoot._segment(None, None, 0.3, dta, z, D, 0.3 + delta, dtb, True, flags={})
     np.testing.assert_allclose((r1["z"] - z) / delta, r["dz_dt1"], rtol=1e-5, atol=1e-8)
     np.testing.assert_allclose(D1, D0, atol=1e-5)
+
+
+@pytest.mark.parametrize("name, params, v", [
+    # A bang-bang switch inside the arc (its saltation carries dS/dp), a start that is
+    # the parameters (dx0/dp) and a free final time.
+    ("min_time", [1.3, 1.0, -0.2], [0.8, 1.1, 0.1, -0.1, 2.4]),
+    # A fixed final time that is a parameter (dtf/dp) and a terminal cost in one.
+    ("soft_terminal", [1.7, 2.0, 0.6], [0.3]),
+    # The parameters in the dynamics and in the target.
+    ("zermelo", [1.1, 0.4, 2.0, 1.0], [-0.6, -0.5, 0.3, 0.2, 2.1]),
+])
+def test_the_parameter_jacobian_is_exact(compiled, name, params, v):
+    """``SingleShooting.parameter_jacobian``: ``dR/dp`` from the generated sensitivities,
+    the boundary kernel's ``dR/dp`` and the symbolic start and final time agrees with a
+    central difference of the residual over shootings built at moved parameters."""
+    k = compiled[name][2]
+    shoot = SingleShooting(k, params)
+    v = np.asarray(v, dtype=float)
+    R, J, Rp = shoot.parameter_jacobian(v)
+    np.testing.assert_allclose(R, shoot.residual(v), atol=1e-12)
+    np.testing.assert_allclose(J, shoot.residual_jacobian(v)[1], atol=1e-9)
+    for j in range(len(params)):
+        h = 1e-6 * max(1.0, abs(params[j]))
+        up, down = list(params), list(params)
+        up[j] += h
+        down[j] -= h
+        fd = (SingleShooting(k, up).residual(v) - SingleShooting(k, down).residual(v)) / (2 * h)
+        np.testing.assert_allclose(Rp[:, j], fd, atol=1e-6 * max(1.0, np.abs(fd).max()))

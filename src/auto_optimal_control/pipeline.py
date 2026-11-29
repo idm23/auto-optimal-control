@@ -221,6 +221,21 @@ def exact_tangent_at(ctx, s, sh, v):
     return t
 
 
+def _exact_margins(ctx, sh, v, tangent):
+    """The margins at the solution ``v`` of ``sh`` and their exact rates along the leg
+    (Lemmas WS and OF, the envelope theorem: :meth:`Homotopy._margin_rates`), or None."""
+    from .homotopy import _FAILURES
+    if tangent is None or ctx.leg is None:
+        return None
+    h = ctx.homotopy
+    le0, off0, le1, off1 = ctx.leg
+    try:
+        return h._margin_rates(sh, v, h._arcs_of(sh, v)[0], tangent, le1 - le0,
+                               np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
+    except _FAILURES:                    # an evaluation that fails predicts nothing
+        return None
+
+
 class ExactTangentPredictor:
     """Rule R95 (Lemma WS, the implicit function theorem): the predictor from exact
     tangents. Through the last two solutions of one structure and their tangents, the
@@ -409,7 +424,11 @@ class BirthAhead:
     its scale). Between two accepted steps of one structure, the secant of a negative,
     rising margin predicts where it reaches zero; the step is capped to end there plus
     R16's target in the settle's window (0.2 ``locate_tol``), so the new limit is brought in
-    instead of overshot. A wrong prediction fails as an uncapped step would."""
+    instead of overshot. A wrong prediction fails as an uncapped step would.
+
+    With R95's exact tangent the margin's rate is exact too (the envelope theorem with
+    Lemmas WS and OF: :meth:`Homotopy._margin_rates`), at the step's own solution, in
+    place of the secant; it needs no earlier step of the structure."""
 
     name, hook, fires = "R64", STEP_ACCEPTED_CAP, True
 
@@ -420,6 +439,17 @@ class BirthAhead:
             return None
         sh, v = st["shoot"], st["v"]
         arcs = h._arcs_of(sh, v)[0]
+        if getattr(h, "exact_tangents", False) and ctx.leg is not None:
+            vv = np.asarray(v, dtype=float)
+            got = _exact_margins(ctx, sh, vv, exact_tangent_at(ctx, ctx.f, sh, vv))
+            if got is not None:
+                m, slope = got[0] / scale, got[1] / scale
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    ok = np.isfinite(m) & np.isfinite(slope) & (m < 0) & (slope > 0)
+                    if not ok.any():
+                        return None
+                    cap = float(np.min(-m[ok] / slope[ok] + 0.2 * h.locate_tol / slope[ok]))
+                return cap if cap < ctx.ds else None
         m = h._margins(sh, v, arcs) / scale
         last = mem.get("margins")
         mem["margins"] = (ctx.f, m, arcs)
@@ -477,19 +507,10 @@ class EventsAhead:
                     caps.append(g_ / -r_ + 1e-6 * T / -r_)
         scale = getattr(h, "_route_scale", None)
         if scale is not None and getattr(h, "events_ahead_births", False):
-            le0, off0, le1, off1 = ctx.leg
-            delta = 1e-3 * ctx.ds
-            arcs = h._arcs_of(sh, v)[0]
-            try:
-                m0 = h._margins(sh, v, arcs) / scale
-                ahead = h._moved(sh, delta * (le1 - le0),
-                                 delta * (np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float)))
-                m1 = h._margins(ahead, v + delta * t, arcs) / scale
-            except _FAILURES:              # an evaluation that fails predicts nothing
-                m0 = m1 = None
-            if m0 is not None:
+            got = _exact_margins(ctx, sh, v, t)
+            if got is not None:
+                m0, slope = got[0] / scale, got[1] / scale
                 with np.errstate(invalid="ignore", divide="ignore"):
-                    slope = (m1 - m0) / delta
                     ok = np.isfinite(m0) & np.isfinite(slope) & (m0 < 0) & (slope > 0)
                     caps.extend((-m0[ok] + 0.2 * h.locate_tol) / slope[ok])
         if not caps:

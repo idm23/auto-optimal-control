@@ -80,6 +80,74 @@ def test_lemma_ws_the_exact_tangent_is_the_paths(kernel_cache):
         assert errors[1] < 0.3 * errors[0] and errors[0] < 0.05, errors
 
 
+def test_the_route_derivative_is_exact(kernel_cache):
+    """Lemmas WS and OF: ``dR/ds`` along the weight (per decade) and the offsets, from
+    one evaluation with no integration (``_route_rows``, used by R95, Lemma X's rates
+    and R2's width step), agrees with a central difference of the residual."""
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
+    R, J, segs = sh._evaluate(v, jac=True)
+    zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+    for dle, doff in ((1.0, np.zeros(h.nc)), (0.0, np.full(h.nc, 0.05)), (0.5, np.full(h.nc, 0.02))):
+        exact = h._route_rows(sh, v, dle, doff, R, J, zf)
+        # The residual carries the integrator's noise (about 1e-10), which a difference
+        # divides by 2d: d = 1e-3 keeps it, and the truncation O(d^2), near 1e-6.
+        d = 1e-3
+        diff = (np.asarray(h._moved(sh, d * dle, d * doff).residual(v))
+                - np.asarray(h._moved(sh, -d * dle, -d * doff).residual(v))) / (2 * d)
+        assert np.max(np.abs(diff - exact)) < 1e-4 * max(1.0, np.max(np.abs(exact))), (dle, diff, exact)
+
+
+def test_the_margins_rates_are_exact(kernel_cache):
+    """R64 under R95: each limit's margin (its peak off its arcs) moves along the route
+    at the envelope theorem's rate, ``g_x dx*/ds`` at the peak with the weight's part by
+    Lemma WS and the offsets' by Lemma OF; a central difference along the tangent
+    agrees. The peaks are refined to their times (a vertex and one exact Newton step),
+    since a sampled maximum moves with its samples, which move with the events."""
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
+    arcs = h._arcs_of(sh, v)[0]
+    checked = 0
+    for dle, doff in ((1.0, np.zeros(h.nc)), (0.0, np.full(h.nc, 0.05))):
+        t = h._exact_tangent(sh, v, dle, doff)
+        m, rate = h._margin_rates(sh, v, arcs, t, dle, doff)
+        d = 1e-4
+        up = h._margin_rates(h._moved(sh, d * dle, d * doff), v + d * t, arcs, t, dle, doff)[0]
+        down = h._margin_rates(h._moved(sh, -d * dle, -d * doff), v - d * t, arcs, t, dle,
+                               doff)[0]
+        for c in np.flatnonzero(np.isfinite(m) & np.isfinite(rate)):
+            fd = (up[c] - down[c]) / (2 * d)
+            assert abs(rate[c] - fd) < 5e-3 * max(0.01, abs(fd)), (c, dle, rate[c], fd)
+            checked += 1
+    assert checked >= 2
+
+
+def test_lemma_of_the_offsets_move_only_the_limits_values(kernel_cache):
+    """Lemma OF: the residual's derivative in each limit's offset is -1 on the rows that
+    hold that limit's value (an entry's first tangency row) and the boundary kernel's
+    own, and zero elsewhere: the flow does not move. A central difference of the
+    residual agrees to its truncation."""
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
+    R, _, segs = sh._evaluate(v, jac=True)
+    zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+    assert sh.limit_rows
+    for c in range(h.nc):
+        doff = np.zeros(h.nc)
+        doff[c] = 1.0
+        exact = h._offset_rows(sh, v, zf, doff, len(R))
+        d = 1e-6
+        diff = (np.asarray(h._moved(sh, 0.0, d * doff).residual(v))
+                - np.asarray(h._moved(sh, 0.0, -d * doff).residual(v))) / (2 * d)
+        assert np.max(np.abs(diff - exact)) < 1e-5, (c, diff, exact)
+
+
 ARM = [1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0, 1.5, 0.4]      # m, l, q_f, j_max, tau_max
 LOOSE_RATES, LOOSE_ANGLES = [100.0, 100.0], [-100.0, -100.0, 100.0, 100.0]
 

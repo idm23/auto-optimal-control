@@ -1672,6 +1672,39 @@ def boundary_multiplier_batch(c, T, Z, params=None):
     return out[:, :(1 if k < NC else len(BOUNDARY_SETS[k - NC]))]
 
 
+def boundary_multiplier_rate_batch(c, T, Z, params=None):
+    """``dmu/dt`` along the riding flow at every sample, ``mu_t + mu_z . F_b`` from the
+    generated gradient: (len(T), m), ``m`` the limits ridden (``arc_constraints`` order)."""
+    cdef int k = _exact(c)
+    Tv, Zv = _points(T, Z)
+    cdef const double[::1] tv = Tv
+    cdef const double[:, ::1] zv = Zv
+    cdef double[::1] pv = _params(params)
+    cdef Py_ssize_t m = tv.shape[0], i, j, l
+    out = np.zeros((m, max(MSET, 1)))
+    cdef double[:, ::1] ov = out
+    cdef double[::1] Mt = np.zeros(max(MSET, 1))
+    cdef double[::1] Mz = np.zeros(max(MSET, 1) * NZ)
+    cdef double[::1] F = np.zeros(NZ)
+    cdef double s
+    cdef int rc = 0
+    with nogil:
+        for i in range(m):
+            rc = P_b_multiplier_grad(k, tv[i], &zv[i, 0], &pv[0], &Mt[0], &Mz[0])
+            if rc:
+                break
+            rc = P_b_rhs(k, tv[i], &zv[i, 0], &pv[0], &F[0])
+            if rc:
+                break
+            for j in range(MSET):
+                s = Mt[j]
+                for l in range(NZ):
+                    s = s + Mz[j * NZ + l] * F[l]
+                ov[i, j] = s
+    _check(rc, "boundary_multiplier_rate_batch")
+    return out[:, :(1 if k < NC else len(BOUNDARY_SETS[k - NC]))]
+
+
 def boundary_multiplier_gradient(c, double t, z, params=None):
     """``(dmu/dt, dmu/dz)`` on a boundary arc: shapes ``(m,)`` and ``(m, NZ)``, with ``m``
     the number of limits it rides (``arc_constraints`` order)."""
