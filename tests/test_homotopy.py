@@ -199,8 +199,10 @@ def test_jerk_limited_move_matches_the_s_curve(kernel_cache, J, A, V, D, arcs):
 def test_r95_s_tangent_follows_a_bang_bang_route(kernel_cache):
     """Where Lemma WS does not apply (a bang-bang problem's route lowers its smoothing
     weight eps), R95's tangent is ``-J^-1 dR/dp dq/ds`` from the exact parameter
-    Jacobian (Lemmas PS and RP). From a smoothed answer with the S-curve's arcs, the Euler
-    step ``v + d t`` along log10 eps is within O(d^2) of the solution at ``d``."""
+    Jacobian (Lemmas PS and RP). From a smoothed answer with the S-curve's arcs, it agrees
+    with a central difference of the path's solutions at +-d along log10 eps (d = 1e-2;
+    below it the path's solves carry noise from J's conditioning at small eps, of the
+    order of the difference's accuracy, so a smaller d is no sharper test)."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
     r = h.solve([1.0, 1.0, 2.0, 10.0], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
     assert r.exact, r.message
@@ -213,10 +215,12 @@ def test_r95_s_tangent_follows_a_bang_bang_route(kernel_cache):
     v0 = np.asarray(s0.v, dtype=float)
     t = h._exact_tangent(smoothed, v0, 1.0, off)
     assert t is not None
-    errors = []
-    for d in (1e-2, 1e-3):
-        s = h._smoothed(entries, 10.0 ** (le + d), off).solve_newton(v0 + d * t, tol=1e-12,
-                                                                    max_iterations=10)
+    d = 1e-2
+    sides = []
+    for sign in (1.0, -1.0):
+        s = h._smoothed(entries, 10.0 ** (le + sign * d), off).solve_newton(
+            v0 + sign * d * t, tol=1e-13, max_iterations=20)
         assert s.residual_norm < 1e-10
-        errors.append(np.linalg.norm(s.v - v0 - d * t) / np.linalg.norm(s.v - v0))
-    assert errors[1] < 0.3 * errors[0] and errors[0] < 0.05, errors
+        sides.append(np.asarray(s.v, dtype=float))
+    fd = (sides[0] - sides[1]) / (2 * d)
+    assert np.linalg.norm(fd - t) < 1e-3 * np.linalg.norm(t), np.linalg.norm(fd - t) / np.linalg.norm(t)
