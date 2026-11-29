@@ -42,7 +42,8 @@ and a cap of 300 s a case.
 ## Results
 
 The census of 2026-11-28 on homebox-node-1 (six cores, `--parallel-routes`, a 300 s cap)
-solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 19.4 s. Every
+solves 53 of the 54 cases, 48 within 60 s; the mean over the solved is 18.6 s (19.4 s before
+the exact path tangents, R95; every answer is the same). Every
 answer ends on its target orbit to 1.2e-8 or better (2e-10 at minimum time). Each case
 starts from its neighbours' answers (`Homotopy.solve(start=)`, `neighbours` in the
 script): a J2 case from its two-body twin, every case from the one before it on its
@@ -54,9 +55,9 @@ the census then takes every case again from all its solved neighbours, either wa
 twin either way, the ladder either side), and keeps the least extremal (the times are
 the first pass's).
 
-- **Minimum time: all 36**, a mean of 14.9 s, 25 under 5 s, 33 from a neighbour.
-  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 84 s
-    (`raise8`), 92.8 with J2 in 6.2 s (`jraise8`, from its twin in one step; 242 s from
+- **Minimum time: all 36**, a mean of 14.8 s, 25 under 5 s, 33 from a neighbour.
+  - **`raise`** down to 0.0001 g (0.98 mm/s²): 92.5 revolutions over 7.1 days in 83 s
+    (`raise8`), 92.8 with J2 in 6.0 s (`jraise8`, from its twin in one step; 242 s from
     the draws). J2 lengthens the transfer by 0.1 to 0.3%. Edelbaum's estimate is within
     1% from 0.005 g down.
   - **`incl`** down to 0.0003 g: 99 revolutions over 7.7 days (`incl4`, 267 s, in 7
@@ -71,7 +72,7 @@ the first pass's).
   here). The sweep changed 7 cases to lesser extremals: `jgto1` from 94.32 to 91.13
   (3.4%), `incl3`, `jincl3` and `jgto3` by 0.3 to 0.4%, and `incl4`, `fuel5`, `fuel8`
   by under 0.03%. `gto3`'s 892.2 is out of its reach.
-- **Minimum fuel: 17 of 18**, a mean of 28.9 s, 12 under 5 s.
+- **Minimum fuel: 17 of 18**, a mean of 26.9 s, 12 under 5 s.
   - **Propellant.** Given time to spare, the raise spends 2.029 to 2.033% of the mass at
     every thrust, against 4.8% at minimum time at 0.05 g and 2.06 to 2.09% at the lower
     thrusts. The impulsive (Hohmann) transfer, a delta-v of 0.0763, spends 2.028%: the
