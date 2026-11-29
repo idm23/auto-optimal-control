@@ -612,6 +612,13 @@ def generate_c(pmp, name=None):
             for k, u in enumerate(pmp.controls):
                 f.out(f"u[{k}]", _arc_smooth(arc.control[u]))
             functions.append(f)
+            # dF_b/dp: the parameter sensitivities on the arc (Psi' = A Psi + B).
+            f = _Function(f"int {tag}dfdp({tzp}, double* B)", ["t", "z", "p", "B"])
+            f.zero_fill("B", NZ * max(NP, 1))
+            for i, e in enumerate(Fb_c):
+                for j, pj in enumerate(p_c):
+                    f.out(f"B[{i * max(NP, 1) + j}]", sp.diff(e, pj))
+            functions.append(f)
             mults = arc.multipliers or (arc.multiplier,)
             f = _Function(f"int {tag}multiplier({tzp}, double* mu)", ["t", "z", "p"])
             for i, m in enumerate(mults):
@@ -768,6 +775,31 @@ def generate_c(pmp, name=None):
     return 0;
 }}
 """)
+        if group == "boundary":
+            # With the parameter sensitivities: y = [z, Phi, Psi], Psi' = A Psi + dF_b/dp.
+            p_sig = (f"int {P}{group}_stm_p_rhs(int c, double t, const double* y, const double* p, "
+                     "double* dy)")
+            sigs.append(p_sig)
+            out.append(f"""{p_sig} {{
+    double A[{NZ * NZ}];
+    double B[{NZ * max(NP, 1)}];
+    const double* Psi = y + {NZ + NZ * NZ};
+    double* dPsi = dy + {NZ + NZ * NZ};
+    int rc = {P}{group}_stm_rhs(c, t, y, p, dy);
+    if (rc) return rc;
+    rc = {P}{group}_jac(c, t, y, p, A);
+    if (rc) return rc;
+    rc = {P}{group}_dfdp(c, t, y, p, B);
+    if (rc) return rc;
+    for (int i = 0; i < {NZ}; ++i)
+        for (int j = 0; j < {NP}; ++j) {{
+            double s = B[i * {max(NP, 1)} + j];
+            for (int k = 0; k < {NZ}; ++k) s += A[i * {NZ} + k] * Psi[k * {max(NP, 1)} + j];
+            dPsi[i * {max(NP, 1)} + j] = s;
+        }}
+    return 0;
+}}
+""")
         return out, sigs
 
     common_specs = [
@@ -776,6 +808,7 @@ def generate_c(pmp, name=None):
     ]
     dispatch, dispatch_sigs = dispatchers("boundary", "b", arc_ids, common_specs + [
         ("hamiltonian_grad", "double* Ht, double* Hz", "Ht, Hz"),
+        ("dfdp", "double* B", "B"),
         ("multiplier", "double* mu", "mu"),
         ("multiplier_grad", "double* Mt, double* Mz", "Mt, Mz"),
     ])
@@ -784,9 +817,9 @@ def generate_c(pmp, name=None):
         ("tangency_grad", "double* Nt, double* Nx", "Nt, Nx"),
         ("tangency_hess", "double* Nxx, double* Nxt", "Nxx, Nxt"),
     ])
-    # The tangency group needs no STM right-hand side of its own.
-    dispatch += tang[:-1]
-    dispatch_sigs += tang_sigs[:-1]
+    # The tangency group needs no STM right-hand sides of its own.
+    dispatch += tang[:-2]
+    dispatch_sigs += tang_sigs[:-2]
     more, more_sigs = dispatchers("singular", "s", singular, common_specs + [
         ("legendre", "double* LC", "LC"), ("junction", "double* N", "N"),
         ("junction_grad", "double* Nt, double* Nz", "Nt, Nz"),
