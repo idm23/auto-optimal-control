@@ -544,6 +544,10 @@ class Homotopy:
         #: generated sensitivities), Hermite through the last two answers, before the
         #: secant.
         self.neighbour_tangents = False
+        #: Rule R101: two junctions the exact tangent brings together within the next step
+        #: are decided at their meeting, from first-order conditions: the swapped order
+        #: where its gap opens, else one instant (tied, R39's rows).
+        self.degenerate_points = False
         #: The exact solve starts with Newton steps (fresh Jacobians) from the path
         #: solution, and falls back to MINPACK only if they do not reach the tolerance.
         self.exact_newton = True
@@ -1434,8 +1438,8 @@ class Homotopy:
         shoot = MultiArcShooting(kernels, params, arcs, **options)
         if getattr(self, "held_interior", 0):
             shoot.held_interior = int(self.held_interior)     # rule R78 (Lemma HE)
-        if ((getattr(self, "handover_ties", False) or getattr(self, "cycle_ties", False))
-                and self._ties):
+        if ((getattr(self, "handover_ties", False) or getattr(self, "cycle_ties", False)
+             or getattr(self, "degenerate_points", False)) and self._ties):
             shoot.tied = self._tied_events(shoot)
         system = getattr(kernels, "system", None)
         if getattr(system, "riding", None) is not None and self.riding_nfev:
@@ -2719,6 +2723,225 @@ class Homotopy:
                      f"failed step: one junction")
         return True
 
+    def _event_time_gradient(self, shoot, j):
+        """The gradient of event ``j``'s time in ``shoot``'s unknowns: one unit entry (the
+        junction times are unknowns)."""
+        ev, i = shoot.events[j]
+        sl = shoot._arc_slices[i]
+        at = (0 if i in shoot._started else 1) if ev == "out" else 0
+        e = np.zeros(shoot.n_unknowns)
+        e[sl.start + at] = 1.0
+        return e
+
+    def _event_near(self, shoot, v, label, t_star):
+        """The index of the event of ``shoot`` labelled ``label`` nearest ``t_star`` (a
+        limit can have several arcs), or None."""
+        labels = self._event_labels(shoot)
+        times = shoot.event_times(v)
+        hits = [j for j, lab in enumerate(labels) if lab == label]
+        return min(hits, key=lambda j: abs(times[j] - t_star)) if hits else None
+
+    def _gap_rate(self, shoot, v, tangent, ia, ib):
+        """``(t(ib) - t(ia), its rate along tangent)``: the times are unknowns, so the rate
+        is the tangent's own difference."""
+        times = np.array(shoot.event_times(v))
+        moved = np.array(shoot.event_times(np.asarray(v, dtype=float) + tangent))
+        return (float(times[ib] - times[ia]),
+                float((moved[ib] - times[ib]) - (moved[ia] - times[ia])))
+
+    def _params_at(self, leg, s):
+        """The route's parameter vector at ``s`` on ``leg = (le0, off0, le1, off1)``."""
+        le0, off0, le1, off1 = leg
+        off = np.asarray(off0, dtype=float) + s * (np.asarray(off1, dtype=float) - off0)
+        return np.asarray(self.regularized_params(self._eps_at(le0 + s * (le1 - le0)),
+                                                  np.zeros(self.nc), off), dtype=float)
+
+    def _land_on_meeting(self, shoot, v, s, leg, ia, ib, tangent, ds, tol, iterations=8):
+        """Rule R101: the route's point where junctions ``ia`` and ``ib`` (adjacent, ``ia``
+        first) of ``shoot`` meet, ``(v*, s*)`` with ``t(ib) = t(ia)`` and ``R(v*; s*) = 0``:
+        Newton on ``[R; t(ib) - t(ia)]`` in ``(v, s)``, with ``J`` and ``dR/ds`` exact (Lemmas
+        WS, OF and PM), from the exact tangent's prediction of the meeting. None if it does
+        not converge within ``ds`` of ``s``."""
+        le0, off0, le1, off1 = leg
+        dle = le1 - le0
+        doff = np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float)
+        gap, rate = self._gap_rate(shoot, v, tangent, ia, ib)
+        if not (gap > 0 and rate < 0):
+            return None
+        x = np.append(np.asarray(v, dtype=float) + (gap / -rate) * tangent, s + gap / -rate)
+        n = len(v)
+        row = self._event_time_gradient(shoot, ib) - self._event_time_gradient(shoot, ia)
+        p_saved = shoot.params.copy()
+        try:
+            for _ in range(iterations):
+                shoot.params = self._params_at(leg, x[-1])
+                R, J, segs = shoot._evaluate(x[:-1], jac=True)
+                times = np.array(shoot.event_times(x[:-1]))
+                F = np.append(R, times[ib] - times[ia])
+                if float(np.linalg.norm(F)) < tol:
+                    break
+                col = self._route_rows(shoot, x[:-1], dle, doff, R, J,
+                                       np.asarray(segs[-1][-1]["z"], dtype=float))
+                A = np.zeros((n + 1, n + 1))
+                A[:n, :n], A[:n, n], A[n, :n] = J, col, row
+                x = x + np.linalg.solve(A, -F)
+            else:
+                return None
+        except _FAILURES:
+            return None
+        finally:
+            shoot.params = p_saved
+        if not (s < x[-1] <= s + ds):
+            return None
+        return x[:-1], float(x[-1])
+
+    def _tie_group(self, a, b):
+        """Rule R101: junctions ``a`` and ``b`` are one instant, and so is every junction
+        already tied to either (the group, both ways): R39's rows hold for each adjacent
+        pair of the group, whatever the order its members are listed in."""
+        group = {a, b}
+        for x, y in self._ties:
+            if x in group or y in group:
+                group.update((x, y))
+        for x in group:
+            for y in group:
+                if x != y:
+                    self._ties.add((x, y))
+
+    def _crossing_evidence(self, shoot, v):
+        """Rule R101: what a converged solve says about the order of its junctions.
+
+        A solution of a structure that lists ``a`` before ``b`` and puts ``b`` before ``a``
+        is evidence against that order; one of a structure listing ``b`` first and putting
+        it after ``a`` is evidence against the other. With both, neither order is
+        consistent: each order's solution puts the junctions the other way, so they are
+        one instant, and are tied (with the junctions already tied to either). The
+        evidence of every solve is kept, across the steps of a leg, so a junction crossing
+        a tied group back and forth is caught as one crossing a single junction is."""
+        if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
+            return
+        labels = self._event_labels(shoot)
+        times = shoot.event_times(np.asarray(v, dtype=float))
+        x0, lam0, nu, tf = shoot.unpack(np.asarray(v, dtype=float))
+        T = tf - shoot.t0
+        seen = self.__dict__.setdefault("_crossed", set())
+
+        def members(label):
+            return {label} | {y for x, y in self._ties if x == label}
+
+        for j in range(len(labels) - 1):
+            a, b = labels[j], labels[j + 1]
+            if a[1] == b[1] or "touch" in (a[0], b[0]) or (a, b) in self._ties:
+                continue
+            if not times[j + 1] < times[j] - 1e-9 * T:
+                continue
+            for x in members(a):
+                for y in members(b):
+                    seen.add((x, y))
+            against = [(x, y) for x in members(a) for y in members(b) if (y, x) in seen]
+            if against:
+                self._tie_group(a, b)
+                self.diagnostics.fired("R101")
+                N = self.kr.CONSTRAINT_NAMES
+                self._detail(f"    R101: {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]}: each order's "
+                             "solution puts them the other way: one instant (tied)")
+
+    def _degenerate_point(self, shoot, v, s, leg, ds, tol):
+        """Rule R101: at a meeting of two junctions, the structure beyond it from the
+        first-order conditions there, not from trial and repair.
+
+        Adjacent junctions of different limits (neither a touch, not tied) whose gap the
+        exact tangent closes within the next step meet at ``s*``, found exactly
+        (:meth:`_land_on_meeting`). There both orders are solutions (the gap has zero
+        width), and each has its own exact tangent. If the current order's gap opens again,
+        the junctions only touch in time: nothing is done. If the swapped order's opens,
+        it is the continuation (Lemma E5), and the step ends just past ``s*`` for the settle
+        to take it. If neither opens, each order's solution would put the junctions the
+        other way: they are one instant, and are tied (R39's rows). Returns ``(cap, what)``
+        with ``what`` in ("swap", "tie"), or None. A meeting is decided once."""
+        if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
+            return None
+        le0, off0, le1, off1 = leg
+        dle = le1 - le0
+        doff = np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float)
+        v = np.asarray(v, dtype=float)
+        t = self._exact_tangent(shoot, v, dle, doff)
+        if t is None:
+            return None
+        labels = self._event_labels(shoot)
+        x0, lam0, nu, tf = shoot.unpack(v)
+        T = tf - shoot.t0
+        done = self.__dict__.setdefault("_meetings_decided", set())
+        best = None
+        for j in range(len(labels) - 1):
+            a, b = labels[j], labels[j + 1]
+            if a[1] == b[1] or "touch" in (a[0], b[0]) or (a, b) in self._ties:
+                continue
+            gap, rate = self._gap_rate(shoot, v, t, j, j + 1)
+            if gap > 0 and rate < 0 and gap / -rate <= ds and (best is None or gap / -rate < best[0]):
+                best = (gap / -rate, j)
+        if best is None:
+            return None
+        j = best[1]
+        a, b = labels[j], labels[j + 1]
+        landed = self._land_on_meeting(shoot, v, s, leg, j, j + 1, t, ds, tol)
+        if landed is None:
+            return None
+        v_star, s_star = landed
+        key = (a, b, round(s_star, 6))
+        if key in done:
+            return None
+        done.add(key)
+        import copy
+        here = copy.copy(shoot)
+        here.params = self._params_at(leg, s_star)
+        t_here = self._exact_tangent(here, v_star, dle, doff)
+        if t_here is None:
+            return None
+        _, r_here = self._gap_rate(here, v_star, t_here, j, j + 1)
+        cap = (s_star - s) + 1e-6 * T / max(abs(r_here), 1e-12)
+        if r_here >= 0:
+            return None                    # the gap opens again: the junctions only touch
+        # The swapped order: the same arcs with the two junctions a hair the other way.
+        t_star = shoot.event_times(v_star)[j]
+        arcs, values = self._arcs_of(here, v_star)
+        eta = 1e-9 * max(T, 1.0)
+        values = [list(val) for val in values]
+        for label, shift in ((a, eta), (b, -eta)):
+            kind, c = label
+            col = 0 if kind == "in" else 1
+            cands = [i for i, (k_, c_) in enumerate(arcs) if c_ == c and k_ == "boundary"
+                     and np.isfinite(values[i][col])]
+            if not cands:
+                return None
+            i = min(cands, key=lambda i_: abs(values[i_][col] - t_star))
+            values[i][col] = t_star + shift
+        values = [tuple(val) for val in values]
+        try:
+            entries, vals = self._mas_entries(arcs, values)
+            swapped = self._smoothed(entries, self._eps_at(le0 + s_star * dle),
+                                     np.asarray(off0, dtype=float) + s_star * doff)
+            v_sw = swapped.pack_arcs(v_star[:here.n_base], vals)
+        except _FAILURES:
+            return None
+        ib_sw = self._event_near(swapped, v_sw, b, t_star)
+        ia_sw = self._event_near(swapped, v_sw, a, t_star)
+        t_sw = self._exact_tangent(swapped, v_sw, dle, doff)
+        opens = False
+        if t_sw is not None and ia_sw is not None and ib_sw is not None and ib_sw < ia_sw:
+            _, r_sw = self._gap_rate(swapped, v_sw, t_sw, ib_sw, ia_sw)
+            opens = r_sw > 0
+        N = self.kr.CONSTRAINT_NAMES
+        self.diagnostics.fired("R101")
+        if opens:
+            self._detail(f"    R101: {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]} meet at s = "
+                         f"{s_star:.6f}; the swapped order opens: it continues")
+            return cap, "swap"
+        self._tie_group(a, b)
+        self._detail(f"    R101: {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]} meet at s = "
+                     f"{s_star:.6f}; neither order opens: one instant (tied)")
+        return cap, "tie"
+
     def _tie_crossing(self, shoot, v):
         """Rule R39: tie the two junctions that cross most in ``v`` (of different limits,
         neither a touch). True if a new tie was made."""
@@ -3826,7 +4049,10 @@ class Homotopy:
         path_tol = max(tol, 1e-6)
 
         def solve_structure(arcs, values, base, le, off):
-            return self._solve_structure(arcs, values, base, le, off, path_tol, state)
+            sh_, r_ = self._solve_structure(arcs, values, base, le, off, path_tol, state)
+            if getattr(self, "degenerate_points", False) and getattr(r_, "success", False):
+                self._crossing_evidence(sh_, r_.v)       # Rule R101
+            return sh_, r_
 
         def settle(sh, r, le, off, changed=False):
             """Bring in violated limits and retire dead arcs until the solution at
@@ -3866,7 +4092,9 @@ class Homotopy:
                         if nr is not None and nr.success:
                             sh, r = nsh, nr
                             orders = []
-                if getattr(self, "settle_cycles", False) and changed:
+                if ((getattr(self, "settle_cycles", False)
+                     or getattr(self, "degenerate_points", False)) and changed):
+                    # R94, and R101's guarantee: a structure reached a third time stops.
                     k_now = key(*self._arcs_of(sh, r.v))
                     visits[k_now] = visits.get(k_now, 0) + 1
                     if visits[k_now] > 2:
@@ -4386,6 +4614,8 @@ class Homotopy:
                              f"{[str(p) for p in self.stated.params]}, got {len(params)}")
         self.diagnostics = Diagnostics()
         self._ties = set()                 # R39's hand-overs belong to one solve
+        self._crossed = set()               # R101's evidence and decisions, too
+        self._meetings_decided = set()
         sink, SingleShooting.sink = SingleShooting.sink, self.diagnostics.evaluations
         deadline = SingleShooting.deadline
         budget = self.active_set_seconds

@@ -853,3 +853,35 @@ def test_reversal_maps_an_order2_arcs_jump_by_its_measure():
     assert np.allclose(pi, forward)
     assert np.allclose(f_vals[1][2], [0.4]) and np.isclose(f_vals[1][0], 1.5)
     assert np.isclose(f_vals[2][0], 0.5) and f_vals[2][1] == 0.9
+
+
+def test_r101_ties_a_junction_that_each_order_puts_the_other_way():
+    """Rule R101's evidence: a junction (w5_min's entry) that a structure lists before a
+    tied pair (w4_max's and tau5_max's entries) and whose solution puts it after them,
+    and that the structure listing it after them puts before them, is one instant with
+    the pair: the three are tied as a group, both ways."""
+    import types
+
+    from auto_optimal_control.shooting import MultiArcShooting
+
+    h = Homotopy.__new__(Homotopy)
+    h.kr = types.SimpleNamespace(CONSTRAINT_NAMES=["w5_min", "w4_max", "tau5_max"])
+    h.diagnostics = Diagnostics()
+    h._detail = lambda *a: None
+    w5, w4, t5 = ("in", 0), ("in", 1), ("in", 2)
+    h._ties = {(w4, t5), (t5, w4)}
+
+    def shooting(order, times):
+        sh = MultiArcShooting.__new__(MultiArcShooting)
+        sh.arcs = [("boundary", 0, 1), ("boundary", 1, 1), ("boundary", 2, 1)]
+        sh.events = [(ev, c) for ev, c in order]
+        sh.t0 = 0.0
+        sh.event_times = lambda v: list(times)
+        sh.unpack = lambda v: (None, None, None, 1.0)
+        return sh
+
+    h._crossing_evidence(shooting([w5, w4, t5], [0.638, 0.539, 0.539]), None)
+    assert (w5, w4) not in h._ties              # one order's evidence alone ties nothing
+    h._crossing_evidence(shooting([w4, t5, w5], [0.539, 0.539, 0.538]), None)
+    assert {(a, b) for a in (w5, w4, t5) for b in (w5, w4, t5) if a != b} <= h._ties
+    assert h.diagnostics.rules.get("R101") == 1

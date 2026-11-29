@@ -2177,6 +2177,30 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   evaluator), held bang-bang controls, riding past an edge.
 - **Used by.** R95, R2 and Lemma X's rates where Lemma WS does not apply.
 
+### Observation O21: deciding junction meetings at first order (R101) does not pay yet (2026-11-29)
+
+R101 lands on a meeting of two junctions (Newton on $[R; t_b - t_a]$ in $(v, s)$, exact),
+compares the two orders' exact tangents there, and swaps or ties; a second form ties a
+pair (and the group tied to it) when each order's converged solve has put them the other
+way; a structure reached a third time stops the settle. On homebox-node-1, the page's
+configuration with R101 on, against the same tree with it off:
+
+- 153 of 162 solved against 157, 101 under 5 s against 113, and the 153 solved by both
+  take 808.8 s against 774.6 s. Vgoal 0 and vgoal 3 at 70% still fail. Lost: goal 4 and
+  vgoal 4 at 70%, vgoal 5 and pvgoal 5 at 70% (2.1 and 2.4 s before). Rest 12 with rate
+  and position limits falls from 57.2 to 19.7 s, rest 10 with them and vrest 10 from
+  about 28 to 18 s.
+- On vgoal 0's first route R101 decides 51 meetings, mostly swaps (the other order's gap
+  opens), and ties w5_min's and tau5_max's entries at s = 0.8687 as Observation O19
+  found. The stall moves: three entries (w5_min, w4_max, tau5_max) where w5_min's entry
+  jumps by 0.1 of T within a step, not a smooth meeting the tangent sees.
+- The ties are where it loses. R39's tie drops a junction row (route_family.md, E5′:
+  refuted as a junction), the evidence form takes it from Newton's converged attempts
+  on hard steps, and ties are keyed by labels, so a limit's second arc can be tied in
+  place of its first. A correct joint junction (one time, both limits' rows, one jump
+  with both multipliers), ties of named junctions, and the jump itself are what it
+  would need. R101 stays off.
+
 ### Observation O20: no finite differences left in the solver (2026-11-29)
 
 The last were replaced by exact forms:

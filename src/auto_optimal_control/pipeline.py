@@ -448,6 +448,31 @@ class BirthAhead:
         return cap if cap < ctx.ds else None
 
 
+class DegeneratePoints:
+    """Rule R101: two junctions that the exact tangent brings together within the next
+    step are decided at their meeting, from the first-order conditions there
+    (:meth:`Homotopy._degenerate_point`): the swapped order where its gap opens, else one
+    instant (tied). The step ends just past the meeting. A meeting is decided once."""
+
+    name, hook, fires = "R101", STEP_ACCEPTED_CAP, False    # counted where it decides
+
+    def act(self, ctx):
+        from .homotopy import _FAILURES
+        h, st = ctx.homotopy, ctx.state
+        if st is None or ctx.leg is None or not ctx.ds > 0:
+            return None
+        tol = 1e-8 * max(1.0, float(np.abs(np.asarray(st["v"], dtype=float)).max()))
+        try:
+            got = h._degenerate_point(st["shoot"], np.asarray(st["v"], dtype=float), ctx.f,
+                                      ctx.leg, ctx.ds, tol)
+        except _FAILURES:
+            return None
+        if got is None:
+            return None
+        cap, _ = got
+        return cap if 0 < cap < ctx.ds else None
+
+
 class EventsAhead:
     """Rule R97 (with R95's exact tangent): the next step ends just past the first event
     the tangent puts inside it, so the structure changes where the event is, not after
@@ -506,7 +531,8 @@ def default_pipelines():
                                     SecantPredictor(), TangentPredictor(), LastSolution()]),
         STEP_FAILED_SIZE: Pipeline(STEP_FAILED_SIZE, [LocatedBirth(), ContractionCut(), Halve()]),
         STEP_ACCEPTED_SIZE: Pipeline(STEP_ACCEPTED_SIZE, [Resume(), Grow()]),
-        STEP_ACCEPTED_CAP: Pipeline(STEP_ACCEPTED_CAP, [BirthAhead(), EventsAhead()]),
+        STEP_ACCEPTED_CAP: Pipeline(STEP_ACCEPTED_CAP, [DegeneratePoints(), BirthAhead(),
+                                                        EventsAhead()]),
     }
 
 
