@@ -517,6 +517,10 @@ def test_an_order2_arc_whose_multiplier_rises_is_split_only_under_r36():
     def mu(t):     # falls, rises over [0.5, 0.55] (another limit's arc), falls to 0 at 0.9
         return 1e-3 * (0.9 - t) + 4e-4 * np.clip((t - 0.5) / 0.05, 0, 1)
 
+    def dmu(t):    # its exact rate (the stub's boundary_multiplier_rate_batch)
+        t = np.asarray(t, dtype=float)
+        return (-1e-3 + 8e-3 * ((t > 0.5) & (t < 0.55)))[:, None]
+
     arcs = [("boundary", 0)]
     values = [(0.2, 0.9, np.array([3e-3, mu(0.2)]))]
     h, shoot = _stub_structure(arcs, values, [2], T=1.0)
@@ -528,7 +532,8 @@ def test_an_order2_arc_whose_multiplier_rises_is_split_only_under_r36():
     shoot.params = None
     shoot.kernels = types.SimpleNamespace(
         N_CONSTRAINTS=1, arc_constraints=lambda aid: (0,),
-        boundary_multiplier=lambda aid, t_, z, p: mu(t_))
+        boundary_multiplier=lambda aid, t_, z, p: mu(t_),
+        boundary_multiplier_rate_batch=lambda aid, T, Z, p: dmu(T))
     shoot.trajectory = lambda v, n: {
         "t": t, "z": t, "arc": np.zeros(len(t), int),
         "active": ((t >= 0.2) & (t <= 0.9))[:, None]}
@@ -655,6 +660,10 @@ def test_r36_seeds_stay_finite_where_a_junction_is_sampled_twice():
     def mu(t):
         return 1e-3 * (0.9 - t) + 4e-4 * np.clip((t - 0.5) / 0.05, 0, 1)
 
+    def dmu(t):
+        t = np.asarray(t, dtype=float)
+        return (-1e-3 + 8e-3 * ((t > 0.5) & (t < 0.55)))[:, None]
+
     arcs = [("boundary", 0)]
     values = [(0.2, 0.9, np.array([3e-3, mu(0.2)]))]
     h, shoot = _stub_structure(arcs, values, [2], T=1.0)
@@ -667,7 +676,8 @@ def test_r36_seeds_stay_finite_where_a_junction_is_sampled_twice():
     shoot.params = None
     shoot.kernels = types.SimpleNamespace(
         N_CONSTRAINTS=1, arc_constraints=lambda aid: (0,),
-        boundary_multiplier=lambda aid, t_, z, p: mu(t_))
+        boundary_multiplier=lambda aid, t_, z, p: mu(t_),
+        boundary_multiplier_rate_batch=lambda aid, T, Z, p: dmu(T))
     shoot.trajectory = lambda v, n: {
         "t": t, "z": t, "arc": np.zeros(len(t), int),
         "active": ((t >= 0.2) & (t <= 0.9))[:, None]}
