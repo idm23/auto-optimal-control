@@ -55,8 +55,8 @@ torque limit on every joint. There are five families of cases:
 The data shown is from the census of 2026-11-28 (the path solves try
 Newton with a line search before MINPACK, R90, since 2026-11-26). The rules of `rules.CENSUS_RULES` are on (the orbit census uses the same): R1, R2, R15, R16, R20, R25, R26,
 R28, R29, R32, R41, R43, R48, R50, R54, R55, R60, R61, R63, R64, R65, R66, R72, R74, R75,
-R78, R90 and R91 (which never acts on the arm: see its section of
-`notes/structure_certificates.md`), with
+R78, R90, R91 (which never acts on the arm: see its section of
+`notes/structure_certificates.md`) and R95 (exact path tangents, Lemma WS), with
 held-set events (R22) and closed-form free arcs (R23) on by default.
 R15's portfolio has seven routes: two draws of the offsets, each also at ten times the
 secondary weight (R24); the first draw at a hundred times it, once lowering the weight
@@ -67,21 +67,22 @@ ends (R72). The census runs its
 cases in its main process, so the routes are the only other processes. Each case has 60 s in all (`--cap 60`, the reversed problem
 included); a case that takes longer counts as unsolved.
 
-114 of the 117 cases solve, all under 60 s, and 94 of them under 5 s. The mean solve time
-of the solved cases is 4.515 s. Every one of the 27 position-limit cases solves, 18 of
+112 of the 117 cases solve, all under 60 s, and 96 of them under 5 s. The mean solve time
+of the solved cases is 3.937 s. Every one of the 27 position-limit cases solves, 20 of
 them under 5 s; on the page of 2026-11-25, 26 solved, and every one touches the position
-limits it was given (Observation O8). Of the 90 older cases 87 solve, 76 under 5 s. Vgoal
-0 and vgoal 3 at 70% and vrest 4 are the three left (Observation O13). Times are
+limits it was given (Observation O8). Of the 90 older cases 85 solve, 76 under 5 s. Vgoal
+0 and vgoal 3 at 70% and vrest 4 are left (Observation O13), and goal 4 and vgoal 4 at 70%
+(Observation O16). Times are
 wall-clock seconds per case, to the millisecond.
 
-The 45 obstacle cases, in the same configuration on the same machine: 41 solve, all under
-60 s, and 20 under 5 s, with a mean of 6.868 s. With them the page has 155 of 162 solved,
-114 under 5 s, with a mean of 5.138 s.
+The 45 obstacle cases, in the same configuration on the same machine: 42 solve, all under
+60 s, and 21 under 5 s, with a mean of 6.013 s. With them the page has 154 of 162 solved,
+117 under 5 s, with a mean of 4.503 s.
 
-- **Walls:** 14 of 15, 6 under 5 s, with a mean of 9.1 s. **Blocks:** 14 of 15, 6 under
-  5 s, with a mean of 6.6 s. **Grazes:** 13 of 15, 8 under 5 s, with a mean of 4.7 s.
-  The four left are grazes 3 and 6, block 6 and wall 11. Graze 10 now solves, in 12.2 s,
-  through the reversed problem (R4), as block 10 and wall 10 do.
+- **Walls:** 15 of 15, 7 under 5 s, with a mean of 8.9 s. **Blocks:** 14 of 15, 7 under
+  5 s, with a mean of 4.4 s. **Grazes:** 13 of 15, 7 under 5 s, with a mean of 4.5 s.
+  The three left are grazes 3 and 6 and block 6. Wall 11 now solves, in 23.9 s (R95).
+  Graze 10 solves through the reversed problem (R4), as block 10 and wall 10 do.
 - The rest of this list is from the page of 2026-11-25, when walls solved 15 of 15 and
   grazes 12.
 - **The hardest rung is not the hardest to solve.** None of the four failures has to make
@@ -107,6 +108,20 @@ The 45 obstacle cases, in the same configuration on the same machine: 41 solve, 
 - **No motion passes through an obstacle.** A check of every solved answer at twenty
   times the page's sampling finds the deepest `g` at 9e-4, which is the rounding of the
   exported angles.
+
+The path steps now predict from exact tangents (R95, Lemma WS). With the costates and
+multipliers scaled by the secondary weight, the extremal field does not depend on it, so
+the residual's derivative along the route comes from the solution's own Jacobian, with no
+integration. Each step's guess is the cubic Hermite through the last two solutions and
+their tangents, in place of the secant. Over the 162 cases the page has 154 solved against
+155, 117 under 5 s against 114, and a mean of 4.503 s against 5.138 s; the 153 cases
+solved on both pages take 669.6 s against 755.3 s. Rest 12 with rate and position limits
+falls from 53.8 to 24.2 s, vrest 12 from 25.6 to 10.3 s and block 10 from 20.9 to 10.5 s,
+and wall 11 now solves, in 23.9 s. Goal 4 at 70% (2.9 s before) and vgoal 4 at 70% (38.1 s)
+are lost, and vgoal 5 at 80% rises from 1.2 to 21.7 s. On goal 4 the first route ends its
+leg on a branch where a multiplier rises, and the exact check rejects it (Observation
+O16). Two answers move to another extremal: block 9 is 69.5 ms faster (1.5147 against
+1.5842) and block 1 is 6.4 ms slower.
 
 Rest 4 with a position limit now solves, in 32.0 s, and so does graze 10. When a path
 solve's chord failed close to its answer, MINPACK took over: 80 to 240 evaluations per

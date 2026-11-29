@@ -295,7 +295,7 @@ BY_NAME = {r.name: r for r in RULES}
 #: judged on both. Rules not listed keep their defaults.
 CENSUS_RULES = ("R1", "R2", "R15", "R16", "R20", "R25", "R26", "R29", "R32", "R41", "R43",
                 "R48", "R50", "R54", "R55", "R60", "R61", "R63", "R64", "R65", "R66", "R28",
-                "R72", "R74", "R75", "R78", "R90", "R91")
+                "R72", "R74", "R75", "R78", "R90", "R91", "R95")
 
 #: The portfolio rule R15 turns on: another draw of the offsets and sequential births,
 #: and (Rule R24, for a policy with a numeric secondary weight) the first route and these

@@ -2120,6 +2120,12 @@ compare.
     tau5_max at about t = 0.56 or crossing the entries. Neither R97's landing nor R98's
     tie ends it.
 - **R99** (one converged guess ends the step's guesses on an overshoot) is neutral.
+- **On the page's machine R95 is a gain, and it is in `rules.CENSUS_RULES`.** On
+  homebox-node-1, all 162 cases (eight cores, the page's configuration): 154 solved
+  against 155, 117 under 5 s against 114, a mean of 4.503 s against 5.138 s, and the 153
+  solved by both take 669.6 s against 755.3 s. node-1's noise is far below core's: three
+  runs of the configuration before R95 gave 155, 114 and means of 5.138 to 5.171 s. Lost:
+  goal 4 at 70% (as on core) and vgoal 4 at 70%; gained: wall 11.
 
 ### Observation O15: the orbit census from its neighbours (2026-11-27)
 
