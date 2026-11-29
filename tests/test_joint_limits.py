@@ -56,6 +56,30 @@ def test_lemma_h2_rows_at_order2_junctions_give_the_same_extremal(kernel_cache):
         assert np.max(np.abs(a.solution.lam0 - b.solution.lam0)) < 1e-8
 
 
+def test_lemma_ws_the_exact_tangent_is_the_paths(kernel_cache):
+    """Rule R95 (Lemma WS): the exact tangent of the solution along the weight (per
+    decade) and along the offsets is the path's own. From ``v`` the Euler step
+    ``v + d t`` is within O(d^2) of the solution at ``d``, so its relative error falls
+    with ``d``. (Below ``d = 1e-3`` the order-2 arc's exit time, nearly free at the
+    solver's tolerance, wanders by more than the error.)"""
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    assert h.weight_scales and ("boundary", "v_max") in r.arcs
+    sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
+    assert len(sh.params) == len(h.params) + 1 + 2 * h.nc
+    for dle, doff in ((1.0, np.zeros(h.nc)), (0.0, np.full(h.nc, 0.05))):
+        t = h._exact_tangent(sh, v, dle, doff)
+        assert t is not None
+        errors = []
+        for d in (1e-2, 1e-3):
+            moved = h._moved(sh, d * dle, d * doff)
+            s = moved.solve_newton(v + d * t, tol=1e-12, max_iterations=10)
+            assert s.residual_norm < 1e-10
+            errors.append(np.linalg.norm(s.v - v - d * t) / np.linalg.norm(s.v - v))
+        assert errors[1] < 0.3 * errors[0] and errors[0] < 0.05, errors
+
+
 ARM = [1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0, 1.5, 0.4]      # m, l, q_f, j_max, tau_max
 LOOSE_RATES, LOOSE_ANGLES = [100.0, 100.0], [-100.0, -100.0, 100.0, 100.0]
 

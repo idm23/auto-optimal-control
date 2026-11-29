@@ -41,7 +41,8 @@ def test_the_predictor_composes_its_rules_best_first():
     assert len(secant_and_last) == 2 and np.allclose(secant_and_last[0], [1.1, 2.2])
     quad = p.collect(_ctx(on))
     assert len(quad) == 3 and np.allclose(quad[0], [1.1, 2.2])   # exact on a line
-    assert not is_on(p.rules[0], off) and is_on(p.rules[0], on)
+    quadratic = next(r for r in p.rules if r.name == "R48")
+    assert not is_on(quadratic, off) and is_on(quadratic, on)
 
 
 def test_a_failed_step_takes_the_first_rule_that_answers():

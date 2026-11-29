@@ -206,6 +206,107 @@ class SecantPredictor:
         return [ctx.v0 + (ctx.v0 - prev[1]) * (ctx.f - ctx.frac) / (ctx.frac - prev[0])]
 
 
+def exact_tangent_at(ctx, s, sh, v):
+    """R95's ``dv/ds`` at the leg's point ``s`` (solution ``v`` of ``sh``), computed once
+    per point and kept in the leg's memory (None where it cannot be had)."""
+    mem = ctx.memory.setdefault("tangents", [])
+    for s_, v_, t_ in mem:
+        if s_ == s and np.array_equal(v_, v):
+            return t_
+    le0, off0, le1, off1 = ctx.leg
+    t = ctx.homotopy._exact_tangent(sh, v, le1 - le0,
+                                    np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
+    mem.append((s, np.array(v, dtype=float), t))
+    del mem[:-3]
+    return t
+
+
+class ExactTangentPredictor:
+    """Rule R95 (Lemma WS, the implicit function theorem): the predictor from exact
+    tangents. Through the last two solutions of one structure and their tangents, the
+    cubic Hermite (error O(h^4)); with only the last's tangent and the one before, the
+    quadratic (O(h^3)); after a change of structure, the Euler step (O(h^2))."""
+
+    name, hook, fires = "R95", PREDICT, False
+
+    def act(self, ctx):
+        h = ctx.homotopy
+        if ctx.leg is None or ctx.sh0 is None or not ctx.f > ctx.frac:
+            return None
+        t1 = exact_tangent_at(ctx, ctx.frac, ctx.sh0, ctx.v0)
+        if t1 is None:
+            return None
+        h.diagnostics.fired("R95")
+        s1, v1, f = ctx.frac, np.asarray(ctx.v0, dtype=float), ctx.f
+        prev = ctx.prev
+        if prev is not None and prev[2] == ctx.arcs and s1 > prev[0]:
+            s0, v0 = prev[0], np.asarray(prev[1], dtype=float)
+            hh = s1 - s0
+            t0 = next((t_ for s_, v_, t_ in ctx.memory.get("tangents", [])
+                       if s_ == s0 and t_ is not None and np.array_equal(v_, v0)), None)
+            if t0 is not None:
+                tau = (f - s0) / hh
+                h00, h10 = 2 * tau ** 3 - 3 * tau ** 2 + 1, tau ** 3 - 2 * tau ** 2 + tau
+                h01, h11 = -2 * tau ** 3 + 3 * tau ** 2, tau ** 3 - tau ** 2
+                ctx.memory["pred_order"] = 4
+                return [h00 * v0 + h10 * hh * t0 + h01 * v1 + h11 * hh * t1]
+            a = (v0 - v1 + t1 * hh) / hh ** 2
+            ctx.memory["pred_order"] = 3
+            return [v1 + t1 * (f - s1) + a * (f - s1) ** 2]
+        ctx.memory["pred_order"] = 2
+        return [v1 + t1 * (f - s1)]
+
+
+class TangentPredictor:
+    """Rule R93 (the implicit function theorem): with no earlier solution of this
+    structure (the structure just changed), the Euler predictor along the tangent
+    ``dv/ds = -J^{-1} dR/ds``. ``J`` is the last solution's Jacobian; ``dR/ds`` is the
+    residual of the last solution at a point a little along the leg (one that still
+    propagates), divided by its distance. Its error is O(h^2), as the secant's."""
+
+    name, hook, fires = "R93", PREDICT, False
+
+    def act(self, ctx):
+        prev, h = ctx.prev, ctx.homotopy
+        if ctx.memory.get("pred_order") is not None:
+            return None                    # R95's exact tangent is there
+        if prev is not None and prev[2] == ctx.arcs and ctx.frac > prev[0]:
+            return None                    # the secant is there
+        if not ctx.arcs or ctx.f - ctx.frac <= 0 or ctx.leg is None:
+            return None
+        from .homotopy import _FAILURES
+        from .shooting import MultiArcShooting
+        sh0, v0 = ctx.sh0, ctx.v0
+        if not isinstance(sh0, MultiArcShooting):
+            return None
+        le0, off0, le1, off1 = ctx.leg
+        try:
+            R0, J0 = sh0.residual_jacobian(v0)
+        except _FAILURES:
+            return None
+        entries, _ = h._mas_entries(*h._arcs_of(sh0, v0))
+        dh = 1e-3 * (ctx.f - ctx.frac)
+        for _ in range(4):
+            s1 = ctx.frac + dh
+            le = le0 + s1 * (le1 - le0)
+            off = off0 + s1 * (np.asarray(off1, dtype=float) - off0)
+            try:
+                R1 = h._smoothed(entries, h._eps_at(le), off).residual(v0)
+                break
+            except _FAILURES:
+                dh *= 0.1
+        else:
+            return None
+        try:
+            tangent = -np.linalg.lstsq(J0, (np.asarray(R1) - np.asarray(R0)) / dh, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            return None
+        if not np.all(np.isfinite(tangent)):
+            return None
+        h.diagnostics.fired("R93")
+        return [v0 + (ctx.f - ctx.frac) * tangent]
+
+
 class LastSolution:
     """The last solution itself, always tried last."""
 
@@ -337,13 +438,74 @@ class BirthAhead:
         return cap if cap < ctx.ds else None
 
 
+class EventsAhead:
+    """Rule R97 (with R95's exact tangent): the next step ends just past the first event
+    the tangent puts inside it, so the structure changes where the event is, not after
+    an overshoot that a repair must undo.
+
+    - Two consecutive events (junctions, touches, the ends) meet: their gap is linear in
+      ``v``, so its rate is the tangent's; the step ends past the meeting by 1e-6 of T
+      (an arc's death, or two limits' junctions crossing, whose swapped order is the
+      structure beyond: Lemma E5).
+    - A limit's margin (its largest ``g`` off its arcs) reaches zero: its rate is the
+      envelope theorem's, ``dg/dz dz/ds`` at the peak, taken along the tangent; the step
+      ends past the birth by R64's 0.2 ``locate_tol`` of the limit's scale.
+
+    Steers only: a wrong prediction fails as the uncapped step would."""
+
+    name, hook, fires = "R97", STEP_ACCEPTED_CAP, True
+
+    def act(self, ctx):
+        from .homotopy import _FAILURES
+        from .shooting import MultiArcShooting
+        h, st = ctx.homotopy, ctx.state
+        if st is None or ctx.leg is None or not ctx.ds > 0:
+            return None
+        sh, v, s = st["shoot"], np.asarray(st["v"], dtype=float), ctx.f
+        t = exact_tangent_at(ctx, s, sh, v)
+        if t is None:
+            return None
+        caps = []
+        T = sh.unpack(v)[3] - sh.t0
+        if isinstance(sh, MultiArcShooting) and sh.arcs and T > 0:
+            times = np.array([sh.t0, *sh.event_times(v), sh.unpack(v)[3]])
+            moved = np.array([sh.t0, *sh.event_times(v + t), sh.unpack(v + t)[3]])
+            gap, rate = np.diff(times), np.diff(moved) - np.diff(times)
+            near = h._coincide() * T
+            for g_, r_ in zip(gap, rate):
+                if g_ > near and r_ < 0:
+                    caps.append(g_ / -r_ + 1e-6 * T / -r_)
+        scale = getattr(h, "_route_scale", None)
+        if scale is not None and getattr(h, "events_ahead_births", False):
+            le0, off0, le1, off1 = ctx.leg
+            delta = 1e-3 * ctx.ds
+            arcs = h._arcs_of(sh, v)[0]
+            try:
+                m0 = h._margins(sh, v, arcs) / scale
+                ahead = h._moved(sh, delta * (le1 - le0),
+                                 delta * (np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float)))
+                m1 = h._margins(ahead, v + delta * t, arcs) / scale
+            except _FAILURES:              # an evaluation that fails predicts nothing
+                m0 = m1 = None
+            if m0 is not None:
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    slope = (m1 - m0) / delta
+                    ok = np.isfinite(m0) & np.isfinite(slope) & (m0 < 0) & (slope > 0)
+                    caps.extend((-m0[ok] + 0.2 * h.locate_tol) / slope[ok])
+        if not caps:
+            return None
+        cap = float(min(caps))
+        return cap if cap < ctx.ds else None
+
+
 def default_pipelines():
     """The path step's pipelines, in the order the solver has always used."""
     return {
-        PREDICT: Pipeline(PREDICT, [QuadraticPredictor(), SecantPredictor(), LastSolution()]),
+        PREDICT: Pipeline(PREDICT, [ExactTangentPredictor(), QuadraticPredictor(),
+                                    SecantPredictor(), TangentPredictor(), LastSolution()]),
         STEP_FAILED_SIZE: Pipeline(STEP_FAILED_SIZE, [LocatedBirth(), ContractionCut(), Halve()]),
         STEP_ACCEPTED_SIZE: Pipeline(STEP_ACCEPTED_SIZE, [Resume(), Grow()]),
-        STEP_ACCEPTED_CAP: Pipeline(STEP_ACCEPTED_CAP, [BirthAhead()]),
+        STEP_ACCEPTED_CAP: Pipeline(STEP_ACCEPTED_CAP, [BirthAhead(), EventsAhead()]),
     }
 
 

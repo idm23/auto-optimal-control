@@ -1834,6 +1834,51 @@ jump, density, gap, order, bound, end, held sign).
 - **Used by.** None (R84 and R87 tried). Observation O12 confirms the consequence on the
   route's own guesses.
 
+### WS. The secondary weight scales out of the extremal field — proved (elementary)
+
+- **Setting.** The running cost is $L_0(t) + w L_1(t, x, u)$ with $L_0$ free of the states
+  and the controls (the minimum time's $L_0 = 1$), and $w$ appears nowhere else: not in
+  the dynamics, the limits, the terminal cost or the boundary conditions. The unknowns
+  $v$ are the states and times (the free initial states, the junction and final times)
+  and the multipliers (the costates $\lambda$, the boundary multipliers $\nu$, the
+  entries' jumps $\pi$, the touches' multipliers). $P$ is the diagonal projector onto
+  the multipliers.
+- **Statement.**
+  1. With $\mu = \lambda / w$ (and $\nu, \pi$ and the riding multipliers $\eta$ divided by
+     $w$ too) the extremal field does not depend on $w$. The optimal and riding controls,
+     the states' and the scaled costates' flows, and the jumps are those of the running
+     cost $L_1$. $w$ is left only in the constant $L_0 / w$ of $H / w$.
+  2. So every residual row is of degree 0 or 1 in (multipliers, $w$) jointly. Degree 0:
+     the states' boundary rows, tangency, the limits' rates. Degree 1: the costates'
+     rows, the jumps, the multiplier rows, and $H$ continuity, where $L_0$ cancels. The
+     exception is the row of $H(t_f) = 0$, which keeps $L_0(t_f)$. Write $D_\alpha$ for the
+     scaling of the multipliers by $\alpha$. Then
+     $R(D_\alpha v;\ \alpha w) = W_\alpha R(v; w) + (1 - \alpha)\, c$, where $W_\alpha$ is
+     $1$ or $\alpha$ by row and $c$ is that constant (plus any part of a terminal cost
+     that does not scale).
+  3. At a solution, $w\, \partial R / \partial w = -(J P v + c)$. So along the weight,
+     $dv / d\ln w = P v + J^{-1} c$, exact with the Jacobian the solver has.
+  4. The limits' offsets enter only the limits' values $g = h(x) - \bar h - o$, not the
+     flow. The penalties are off on the route, and riding holds $g^{(q)} = 0$, which is
+     free of $o$. So $\partial R / \partial o$ at one $v$ is the difference of two residuals
+     whose integrations agree step for step. That is exact except for the times of held
+     events, which move with the offsets.
+- **Proof.** $u^\star$ minimizes $L_0 + w L_1 + \lambda \cdot f = w (L_0 / w + L_1 + \mu \cdot f)$,
+  and the term $L_0 / w$ is free of $u$. Riding's quadratic program scales in the same
+  way, with $\eta / w$. The costate equation is $\dot\mu = -\partial_x (L_1 + \mu \cdot f)$,
+  because $L_0$ is free of $x$, and the jumps are linear in the multipliers. That gives
+  (1) and (2). Differentiating (2) in $\alpha$ at $\alpha = 1$ gives
+  $J P v + w\, \partial_w R = W' R - c$, and $R = 0$ at a solution, which gives (3). The
+  constant $c$ comes from the boundary kernel alone, $c = 2 R_b(1) - R_b(2)$ at the
+  multipliers scaled by 1 and 2, since that row is affine in $\alpha$ and the states' flow
+  is the same.
+- **Consequence.** The path's exact tangent $dv/ds$ in the weight costs one Jacobian and
+  no extra integration. In the offsets it costs two residuals. A Hermite predictor
+  through two solutions and their tangents has error $O(h^4)$, where the secant's is
+  $O(h^2)$. The rate of any event time, which is an unknown, is the tangent's
+  component.
+- **Used by.** R95, R96, R97.
+
 ### Observation O12: the walk's failed guesses are outside Newton's radius, and the reduced map is not (2026-11-25)
 
 Rest 4's route 6, at failed path steps on its walk of the weight. At each step the true
@@ -2024,6 +2069,57 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   both propagations. Events on the switching functions' rates would split each step at
   $S$'s extrema, as the path constraints' rates do for $g$; they cost a right-hand side
   at every test.
+
+### Observation O16: exact tangents on the arm census (2026-11-28)
+
+These are R95 to R99, measured on homebox-core with 4 cores. Every arm has R90 on and
+runs the page's rules, on the 117 cases of the page's first three sections. Core is
+slower than node-1, so the absolute times are above the page's, and only the arms
+compare.
+
+- **The tangent is the path's.** From a route's solution, the Euler step $v + d\,t$ was
+  checked against the path solved at $d$. On vrest 4's diagonal legs, which move the
+  weight and the offsets together, the error relative to the step fell tenfold with $d$:
+  $4.8 \times 10^{-3}$, $4.8 \times 10^{-4}$ and $4.8 \times 10^{-5}$ at $d = 10^{-3}$,
+  $10^{-4}$ and $10^{-5}$. That is Lemma WS (3) on the arm. On offset-only legs the
+  error falls the same way until the solver's tolerance, about $10^{-4}$ of the step,
+  stops it. The tangent took 1.3 s of a 43 s route, and 4.8 s of 72 s.
+- **The census arms.**
+
+  | arm | solved | under 5 s | both-solved total vs R90 alone |
+  |---|---|---|---|
+  | R90 alone | 113 | 86 | — |
+  | R95 | 111 | 84 | 501 s vs 537 s |
+  | R95 + R97 | 110 | 87 | 492 s vs 539 s |
+  | R95 + R96 | 113 | 83 | 482 s vs 540 s |
+  | R95 + R96 + R97 + R99 | 112 | 82 | 584 s vs 540 s |
+  | R99 | 112 | 85 | 595 s vs 589 s |
+  | R95 + R96 + R97 with births, first version | 112 | 70 | 694 s vs 540 s |
+
+  The first version took two residuals for the offsets' part and sampled a trajectory
+  each step for R97's births. Its losses were on cases as small as goal 4 at 70%, which
+  went from 3.7 s to 16.5 s. That is the steps' cost, so the births went behind
+  `events_ahead_births`, and the tangent now uses the Jacobian's own residual.
+- **What moved.**
+  - R95 + R96 solves vrest 4 in the census, in 39.6 s, and pvrest 12, in 20.8 s. R90
+    alone fails both at the cap. It loses vgoal 4 at 70% and prest 4, which R90 alone
+    solves in 52 s and 53 s, near the cap.
+  - R95 alone more than halves several of the slowest cases: rest 4 16.5 → 6.7 s,
+    vrest 12 31.4 → 13.8 s, pvrest 5 23.7 → 13.1 s. It loses goal 4 at 70%, whose route 1
+    reaches the end of its leg on a branch where tau6's multiplier rises, and the exact
+    check rejects it.
+  - Single cases move both ways by more than any arm's mean. These are the branches of
+    path chaos, as in the earlier A/Bs.
+- **The two vgoal cases at 70%** stay unsolved under every arm. Route 1 of vgoal 0
+  alone shows the settle's cycle.
+  - First two entries, tau4_max and tau5_min, at one instant trade places every round,
+    for about 2,000 structure changes. R98 ties such pairs. It fired twice, on
+    out:w5_max with out:tau5_max, and on in:tau5_max with in:w5_min.
+  - After those ties, w3_max's entry passes back and forth through the tied pair. The
+    route rocks between s = 0.882 and 0.892, each step overshooting a birth of
+    tau5_max at about t = 0.56 or crossing the entries. Neither R97's landing nor R98's
+    tie ends it.
+- **R99** (one converged guess ends the step's guesses on an overshoot) is neutral.
 
 ### Observation O15: the orbit census from its neighbours (2026-11-27)
 
