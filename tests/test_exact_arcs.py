@@ -400,3 +400,25 @@ def test_the_parameter_jacobian_is_exact(compiled, name, params, v):
         down[j] -= h
         fd = (SingleShooting(k, up).residual(v) - SingleShooting(k, down).residual(v)) / (2 * h)
         np.testing.assert_allclose(Rp[:, j], fd, atol=1e-6 * max(1.0, np.abs(fd).max()))
+
+
+@pytest.mark.parametrize("name, point", [
+    ("bryson_denham", ([0.13, -0.4, 3.0, 1.5], [0.1, 0.0])),
+    ("velocity_limited_move", ([0.4, 1.1, -5.0, 2.0], [1.2, 0.0])),
+])
+def test_a_riding_arc_has_exact_parameter_sensitivities(compiled, name, point):
+    """``boundary_dfdp`` is the riding flow's parameter derivative, and
+    ``propagate_boundary(param_sensitivity=True)`` integrates ``Psi = dz/dp`` along the
+    arc: both agree with central differences over the parameters."""
+    k = compiled[name][2]
+    z, p = np.array(point[0]), np.array(point[1], dtype=float)
+    t = 0.37
+    np.testing.assert_allclose(
+        k.boundary_dfdp(0, t, z, p),
+        fd_jacobian(lambda q: np.asarray(k.boundary_rhs(0, t, z, q)), p), atol=1e-7)
+    r = k.propagate_boundary(0, 0.2, z, 0.6, p, stm=True, param_sensitivity=True)
+    plain = k.propagate_boundary(0, 0.2, z, 0.6, p, stm=True)
+    np.testing.assert_allclose(r["z"], plain["z"], atol=1e-12)
+    np.testing.assert_allclose(r["stm"], plain["stm"], atol=1e-10)
+    fd = fd_jacobian(lambda q: np.asarray(k.propagate_boundary(0, 0.2, z, 0.6, q)["z"]), p, h=1e-6)
+    np.testing.assert_allclose(r["dz_dp"], fd, atol=1e-6 * max(1.0, np.abs(fd).max()))

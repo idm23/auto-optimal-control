@@ -201,3 +201,61 @@ def test_an_arm_touches_its_angle_limit(arm):
     assert [a for a in r2.arcs if a[1].startswith("q")] == [("touch", "q2_max")]
     assert abs(z2[:, 1].max() - q_max) < 1e-8
     assert r2.solution.tf > r.solution.tf
+
+
+
+def assert_riding_sensitivities(sh, v, arcs=1):
+    """On the first ``arcs`` riding segments of ``sh`` at ``v``: ``boundary_dfdp`` at the
+    middle, and ``Psi = dz/dp`` integrated along the segment, agree with central
+    differences over the parameters."""
+    k, p = sh.kernels, np.asarray(sh.params, dtype=float)
+    _, _, segs = sh._evaluate(v, jac=False)
+    riding = [s for s in segs if s[0] == "boundary" and s[3] > s[2]][:arcs]
+    assert riding
+
+    def central(f, h_=1e-6):
+        cols = []
+        for j in range(len(p)):
+            up, down = p.copy(), p.copy()
+            # Relative to the parameter (a secondary weight of 0.01 moves by 1% in a step
+            # of 1e-4): the truncation is then O(h^2) of the function's own scale.
+            step = h_ * (abs(p[j]) if p[j] else 1.0)
+            up[j] += step
+            down[j] -= step
+            cols.append((np.asarray(f(up)) - np.asarray(f(down))) / (2 * step))
+        return np.array(cols).T
+
+    for kind, aid, ta, tb, za, _, _ in riding:
+        tm = 0.5 * (ta + tb)
+        zm = np.asarray(k.propagate_boundary(aid, ta, za, tm, p)["z"], dtype=float)
+        exact = k.boundary_dfdp(aid, tm, zm, p)
+        fd = central(lambda q: k.boundary_rhs(aid, tm, zm, q))
+        np.testing.assert_allclose(exact, fd, atol=1e-6 * max(1.0, np.abs(fd).max()))
+        # At 1e-12 the integration's noise over a relative step of 1e-4 is near 1e-6 of
+        # the scale, and the difference's truncation O(1e-8) (at 1e-10 the noise is
+        # larger than the difference's accuracy on the arm).
+        tight = {"rtol": 1e-12, "atol": 1e-14}
+        out = k.propagate_boundary(aid, ta, za, tb, p, stm=True, param_sensitivity=True, **tight)
+        fd = central(lambda q: k.propagate_boundary(aid, ta, za, tb, q, **tight)["z"], h_=1e-4)
+        np.testing.assert_allclose(out["dz_dp"], fd, atol=1e-5 * max(1.0, np.abs(fd).max()))
+
+
+@pytest.mark.parametrize("run_time", [False, True])
+def test_riding_arcs_have_exact_parameter_sensitivities(kernel_cache, run_time):
+    """``boundary_dfdp`` and ``Psi`` on a riding arc of the jerk-limited move's answer,
+    symbolic and ridden at run time (the riding system's parameter derivative from its
+    factors: ``K dy/dp = -dr/dp``)."""
+    kw = {"outline_above": 0} if run_time else {}
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(), **kw)
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    assert (r.shooting.kernels.system.riding is not None) == run_time
+    assert_riding_sensitivities(r.shooting, np.asarray(r.solution.v, dtype=float))
+
+
+def test_an_arm_s_riding_arcs_have_exact_parameter_sensitivities(arm):
+    """The same on the two-link arm riding its elbow's rate limit: the masses and lengths
+    enter the riding law through the limits' rates and the Lagrangian (the tape's
+    parameter derivatives), and the torque and jerk bounds through the held rows."""
+    r, _ = solve(arm, ARM, [100.0, 0.7 * 0.5131], LOOSE_ANGLES)
+    assert_riding_sensitivities(r.shooting, np.asarray(r.solution.v, dtype=float), arcs=3)

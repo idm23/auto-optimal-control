@@ -43,6 +43,8 @@ cdef extern from "{{header}}" nogil:
     int P_b_control "{{P}}boundary_control"(int c, double t, const double* z, const double* p, double* u)
     int P_b_multiplier "{{P}}boundary_multiplier"(int c, double t, const double* z, const double* p, double* mu)
     int P_b_multiplier_grad "{{P}}boundary_multiplier_grad"(int c, double t, const double* z, const double* p, double* Mt, double* Mz)
+    int P_b_dfdp "{{P}}boundary_dfdp"(int c, double t, const double* z, const double* p, double* B)
+    int P_b_stm_p_rhs "{{P}}boundary_stm_p_rhs"(int c, double t, const double* y, const double* p, double* dy)
     int P_b_tangency "{{P}}boundary_tangency"(int c, double t, const double* z, const double* p, double* N)
     int P_b_tangency_grad "{{P}}boundary_tangency_grad"(int c, double t, const double* z, const double* p, double* Nt, double* Nx)
     int P_b_tangency_hess "{{P}}boundary_tangency_hess"(int c, double t, const double* z, const double* p, double* Nxx, double* Nxt)
@@ -1344,6 +1346,7 @@ cdef struct _b_ctx:
     const double* p
     int c
     int singular        # 1: singular arc of switching function c
+    int with_p          # 1: y carries Psi = dz/dp after Phi (boundary arcs)
     Py_ssize_t calls
     Py_ssize_t max_calls
 
@@ -1376,6 +1379,11 @@ cdef int _b_stm_fn(double t, const double* y, double* dydt, Py_ssize_t n, void* 
         if rc == 0 and n == NZ + NZ * NZ + 1:
             rc = P_s_cost_rate(b.c, t, y, b.p, &dydt[n - 1])
         return rc
+    if b.with_p:
+        rc = P_b_stm_p_rhs(b.c, t, y, b.p, dydt)
+        if rc == 0 and n == NZ + NZ * NZ + NZ * NP + 1:
+            rc = P_b_cost_rate(b.c, t, y, b.p, &dydt[n - 1])
+        return rc
     rc = P_b_stm_rhs(b.c, t, y, b.p, dydt)
     if rc == 0 and n == NZ + NZ * NZ + 1:
         rc = P_b_cost_rate(b.c, t, y, b.p, &dydt[n - 1])
@@ -1405,6 +1413,7 @@ cdef class BoundaryDynamics(OdeSystem):
         self.ctx.p = self._params_ptr()
         self.ctx.c = _exact(c)
         self.ctx.singular = 0
+        self.ctx.with_p = 0
         self.ctx.calls = 0
         self.ctx.max_calls = 0
         self.c_fn = _b_rhs_fn
@@ -1443,6 +1452,7 @@ def sample_boundary(c, double ta, double tb, za, t_eval, params=None, method="DO
     ctx.p = &pv[0]
     ctx.c = _exact(c)
     ctx.singular = 0
+    ctx.with_p = 0
     ctx.calls = 0
     ctx.max_calls = 0
     fni_options_init(&opt)
@@ -1516,6 +1526,18 @@ def boundary_jacobian(c, double t, z, params=None):
     cdef double[::1] ov = out
     _check(P_b_jac(k, t, &zv[0], &pv[0], &ov[0]), "boundary_jacobian")
     return out.reshape(NZ, NZ)
+
+
+def boundary_dfdp(c, double t, z, params=None):
+    """``dF_b/dp`` (NZ, NP) on the boundary arc ``c``: the parameters' part of the riding
+    flow, the source of its sensitivities ``Psi' = (dF_b/dz) Psi + dF_b/dp``."""
+    cdef int k = _exact(c)
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    out = np.zeros(NZ * NP1)
+    cdef double[::1] ov = out
+    _check(P_b_dfdp(k, t, &zv[0], &pv[0], &ov[0]), "boundary_dfdp")
+    return out.reshape(NZ, NP1)[:, :NP].copy()
 
 
 def boundary_control(c, double t, z, params=None):
@@ -1859,7 +1881,7 @@ def propagate_boundary(c, double t0, z0, double t1, params=None, *, stm=False, c
                        double max_step=np.inf, Py_ssize_t max_nfev=0, stm_rtol=None,
                        held_events=False, Py_ssize_t max_held_resets=64, tangent_rtol=None,
                        Py_ssize_t tangent_depth=4, int tangent_order=6,
-                       Py_ssize_t held_interior=0):
+                       Py_ssize_t held_interior=0, param_sensitivity=False):
     """Integrate along a boundary arc of constraint ``c`` from ``t0`` to ``t1``.
 
     The arc's control holds ``g^(q) = 0``, so ``g`` stays at zero if ``N = 0``
@@ -1880,15 +1902,20 @@ def propagate_boundary(c, double t0, z0, double t1, params=None, *, stm=False, c
     the STM comes from FNI's decoupled tangent propagator: one RK4 step of
     ``Phi' = (dF_b/dz) Phi`` per accepted step of ``z``, with its own error control at
     ``tangent_rtol``, instead of the variational equations at every stage.
+
+    With ``param_sensitivity`` (and ``stm``) the result has ``dz_dp`` (NZ, NP) too: ``Psi' =
+    (dF_b/dz) Psi + dF_b/dp`` from zero, the generated ``boundary_dfdp`` (not decoupled).
+    Held-set changes leave it continuous, as the flow is.
     """
     if held_events and NH:
         r = _propagate_held(_exact(c), t0, z0, t1, params, stm, cost, method, rtol, atol,
                             first_step, max_step, max_nfev, stm_rtol, max_held_resets,
-                            tangent_rtol, tangent_depth, tangent_order, held_interior)
+                            tangent_rtol, tangent_depth, tangent_order, held_interior,
+                            param_sensitivity)
         if r is not None:
             return r
     return _propagate_on(_exact(c), 0, t0, z0, t1, params, stm, cost, method, rtol, atol,
-                         first_step, max_step, max_nfev, stm_rtol)
+                         first_step, max_step, max_nfev, stm_rtol, param_sensitivity)
 
 
 cdef struct _held_shared:
@@ -1936,7 +1963,7 @@ cdef int _held_reset(Py_ssize_t event, double t, double* y, Py_ssize_t n, void* 
 def _propagate_held(int c, double t0, z0, double t1, params, stm, cost, method, double rtol,
                     double atol, first_step, double max_step, Py_ssize_t max_nfev, stm_rtol,
                     Py_ssize_t max_resets, tangent_rtol=None, Py_ssize_t tangent_depth=4,
-                    int tangent_order=6, Py_ssize_t n_interior=0):
+                    int tangent_order=6, Py_ssize_t n_interior=0, param_sensitivity=False):
     """:func:`propagate_boundary` with held-set events, or None to integrate without."""
     cdef _b_ctx ctx
     cdef fni_options opt
@@ -1947,24 +1974,29 @@ def _propagate_held(int c, double t0, z0, double t1, params, stm, cost, method, 
     cdef _held_shared shared
     cdef int held[NH1]
     cdef int rc, meth, k
-    cdef bint decoupled = bool(stm) and not cost and tangent_rtol is not None
+    if param_sensitivity and not stm:
+        raise ValueError("param_sensitivity needs stm=True")
+    cdef bint decoupled = (bool(stm) and not cost and tangent_rtol is not None
+                           and not param_sensitivity)
     cdef fni_tangent tg
     cdef fni_tangent* tgp = NULL
     cdef double[::1] Xv
     if decoupled:
         stm = False                 # z alone; the STM is the tangent's
-    cdef Py_ssize_t ny = NZ + (NZ * NZ if stm else 0) + (1 if cost else 0)
+    cdef Py_ssize_t n_psi = NZ * NP if param_sensitivity else 0
+    cdef Py_ssize_t ny = NZ + (NZ * NZ if stm else 0) + n_psi + (1 if cost else 0)
     if method not in _METHODS:
         raise ValueError(f"method must be one of {list(_METHODS)}")
     meth = _METHODS[method]
     ctx.c = c
     ctx.singular = 0
+    ctx.with_p = 1 if param_sensitivity else 0
     ctx.calls = 0
     ctx.max_calls = max_nfev
     _setup_options(&opt, rtol, atol, first_step, max_step, n_interior)
     cdef double[::1] rvec, avec
     if stm and stm_rtol is not None:
-        tolerances = _tolerances(ny, NZ * NZ, rtol, atol, float(stm_rtol))
+        tolerances = _tolerances(ny, NZ * NZ + n_psi, rtol, atol, float(stm_rtol))
         rvec, avec = tolerances
         opt.rtol_vec = &rvec[0]
         opt.atol_vec = &avec[0]
@@ -2020,6 +2052,8 @@ def _propagate_held(int c, double t0, z0, double t1, params, stm, cost, method, 
         "stm": (X.reshape(NZ, NZ) if decoupled else
                 y_out[NZ:NZ + NZ * NZ].reshape(NZ, NZ).copy() if stm else None),
         "cost": float(y_out[ny - 1]) if cost else None,
+        "dz_dp": (y_out[NZ + NZ * NZ:NZ + NZ * NZ + n_psi].reshape(NZ, NP).copy()
+                  if param_sensitivity else None),
         "dz_dt1": boundary_rhs(c, st.t_final, y_out[:NZ], p_arr[:NP] if NP else None),
         "nfev": st.nfev,
         "status": st.status,
@@ -2031,14 +2065,18 @@ def _propagate_held(int c, double t0, z0, double t1, params, stm, cost, method, 
 
 def _propagate_on(int c, int singular, double t0, z0, double t1, params, stm, cost, method,
                   double rtol, double atol, first_step, double max_step, Py_ssize_t max_nfev,
-                  stm_rtol=None):
+                  stm_rtol=None, param_sensitivity=False):
     cdef _b_ctx ctx
     cdef fni_options opt
     cdef fni_stats st
     cdef int rc, meth
-    cdef Py_ssize_t ny = NZ + (NZ * NZ if stm else 0) + (1 if cost else 0)
+    if param_sensitivity and (singular or not stm):
+        raise ValueError("param_sensitivity needs stm=True on a boundary arc")
+    cdef Py_ssize_t n_psi = NZ * NP if param_sensitivity else 0
+    cdef Py_ssize_t ny = NZ + (NZ * NZ if stm else 0) + n_psi + (1 if cost else 0)
     ctx.c = c
     ctx.singular = singular
+    ctx.with_p = 1 if param_sensitivity else 0
     ctx.calls = 0
     ctx.max_calls = max_nfev
     if method not in _METHODS:
@@ -2047,7 +2085,7 @@ def _propagate_on(int c, int singular, double t0, z0, double t1, params, stm, co
     _setup_options(&opt, rtol, atol, first_step, max_step, 0)
     cdef double[::1] rvec, avec
     if stm and stm_rtol is not None:
-        tolerances = _tolerances(ny, NZ * NZ, rtol, atol, float(stm_rtol))
+        tolerances = _tolerances(ny, NZ * NZ + n_psi, rtol, atol, float(stm_rtol))
         rvec, avec = tolerances
         opt.rtol_vec = &rvec[0]
         opt.atol_vec = &avec[0]
@@ -2071,6 +2109,8 @@ def _propagate_on(int c, int singular, double t0, z0, double t1, params, stm, co
         "cost": float(y_out[ny - 1]) if cost else None,
         "dz_dt1": (singular_rhs if singular else boundary_rhs)(
             ctx.c, st.t_final, y_out[:NZ], p_arr[:NP] if NP else None),
+        "dz_dp": (y_out[NZ + NZ * NZ:NZ + NZ * NZ + n_psi].reshape(NZ, NP).copy()
+                  if param_sensitivity else None),
         "nfev": st.nfev,
         "status": st.status,
         "held_resets": None,
@@ -2106,6 +2146,7 @@ cdef class SingularDynamics(OdeSystem):
         self.ctx.p = self._params_ptr()
         self.ctx.c = _singular(k)
         self.ctx.singular = 1
+        self.ctx.with_p = 0
         self.ctx.calls = 0
         self.ctx.max_calls = 0
         self.c_fn = _b_rhs_fn

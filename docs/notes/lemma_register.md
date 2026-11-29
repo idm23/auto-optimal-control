@@ -2132,6 +2132,30 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   $S$'s extrema, as the path constraints' rates do for $g$; they cost a right-hand side
   at every test.
 
+### RP. A riding arc's flow has an exact parameter derivative — proved (elementary)
+
+- **Setting.** A riding arc of a set of limits, its law $y = (u, \mu, \nu)$ the solution of
+  the riding system $r(z, y; p) = 0$: $R u + c + A^T \mu + \nu = 0$ (the controls'
+  stationarity), $\mathrm{sign}_l\, (A_l u + b_l) = 0$ (the limits' $g^{(q)}$), and $u_i = \beta_i(p)$ for
+  the held controls, with $K = \partial r / \partial y$ regular (the riding's own condition).
+  Its flow is $F_b = (f(x, u; p),\ -H_x - (\sum_k \mu_k\, g_k^{(q_k)})_x)$.
+- **Statement.** With the held set fixed, $dy/dp = -K^{-1} \partial r / \partial p$, where
+  $\partial r / \partial p = ((H_u + L_u)_p;\ \mathrm{sign}_l (g_l^{(q_l)})_p;\ -\beta_p)$ at fixed
+  $(z, y)$, $L = \sum_k \mu_k g_k^{(q_k)}$; and $dF_b/dp = \partial F_b / \partial p + \partial F_b / \partial y;
+  dy/dp$. Along the arc $\Psi' = (dF_b/dz) \Psi + dF_b/dp$, continuous through held-set changes.
+- **Proof.** The implicit function theorem on $r = 0$, as for $dy/dz$ (which the riding
+  already solves with the same factors). At a change of held set the flow is
+  continuous and the change's time is a root of a guard of $(z, p)$, so the saltation
+  $(F^+ - F^-)(\ldots)$ is zero.
+- **Consequence.** One more right-hand side of the factored system per parameter. The
+  parts are generated: the problem's own $f_p$, $(H_x)_p$, $(H_u)_p$ and the bounds' $\beta_p$
+  symbolically, and $(L_x)_p$, $(L_u)_p$ and the rates' $(g^{(q)})_p$ on the limits' tape.
+  `boundary_dfdp`, and `propagate_boundary(param_sensitivity=True)` for $\Psi$; on symbolic
+  arcs, the closed-form law's $dF_b/dp$. The census arm's kernels build in 55.3 s against
+  54.6 s.
+- **Used by.** Nothing yet: the multi-arc residual's $dR/dp$ (junction rows' parameter
+  gradients) is next.
+
 ### Observation O18: exact parameter tangents on the orbit ladders do not pay yet (2026-11-29)
 
 R100 (Lemma PS) on twelve orbit cases (raise 0 to 5, jraise 3 and 4, fuel 0 to 3), on

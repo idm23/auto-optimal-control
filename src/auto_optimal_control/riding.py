@@ -103,6 +103,31 @@ def riding_kernels(pmp, P, make_function, mapping):
           + [(f"Hxu[{i * m + j}]", sp.diff(H, a, b))
              for i, a in enumerate(x) for j, b in enumerate(u)],
           zero=[("Fx", n * n), ("Fu", n * m), ("Hxx", n * n), ("Hxu", n * m)])
+    # The parameters' parts (riding_dfdp): f_p, (H_x)_p, (H_u)_p at u, and the bounds'.
+    params = list(pmp.params)
+    NP = len(params)
+    NP1 = max(NP, 1)
+    boxes = {cs.control: cs for cs in problem.control_sets if hasattr(cs, "lower")}
+
+    def bound_p(u_, side):
+        cs = boxes.get(u_)
+        e = None if cs is None else sp.sympify(getattr(cs, side))
+        if e is None or e.has(sp.oo, -sp.oo, sp.zoo):
+            return [sp.Integer(0)] * NP
+        return [sp.diff(e, q) for q in params]
+
+    small("pderivatives", f"{tzpu}, double* Fp, double* Hxp, double* Hup, double* lop, double* hip",
+          [(f"Fp[{i * NP1 + j}]", sp.diff(e, q)) for i, e in enumerate(f) for j, q in enumerate(params)]
+          + [(f"Hxp[{i * NP1 + j}]", sp.diff(H, s, q))
+             for i, s in enumerate(x) for j, q in enumerate(params)]
+          + [(f"Hup[{i * NP1 + j}]", sp.diff(H, a, q))
+             for i, a in enumerate(u) for j, q in enumerate(params)]
+          + [(f"lop[{i * NP1 + j}]", d) for i, a in enumerate(u)
+             for j, d in enumerate(bound_p(a, "lower"))]
+          + [(f"hip[{i * NP1 + j}]", d) for i, a in enumerate(u)
+             for j, d in enumerate(bound_p(a, "upper"))],
+          zero=[("Fp", n * NP1), ("Hxp", n * NP1), ("Hup", m * NP1), ("lop", m * NP1),
+                ("hip", m * NP1)])
 
     # -- the tape parts ----------------------------------------------------------
     names = _names(pmp, mapping, {s.name: f"u[{k}]" for k, s in enumerate(u)})
@@ -136,6 +161,12 @@ def riding_kernels(pmp, P, make_function, mapping):
             Lxx[i, j] = tape.diff(Lx[i], xn[j])
     Lxu = [[tape.diff(Lx[i], a) for a in un] for i in range(n)]
     Gx = [tape.gradient(rate, xn) for rate in rates]
+    # Their parameters' parts (riding_dfdp): (L_x)_p, (L_u)_p and the rates' own.
+    pn = [s.name for s in params]
+    Lu = [tape.diff(total, a) for a in un]
+    Lxp = [[tape.diff(Lx[i], q) for q in pn] for i in range(n)]
+    Lup = [[tape.diff(Lu[i], q) for q in pn] for i in range(m)]
+    Gp = [[tape.diff(rate, q) for q in pn] for rate in rates]
 
     args = ("double t, const double* z, const double* p, const double* u, const double* mu, "
             "double* restrict o")
@@ -149,6 +180,14 @@ def riding_kernels(pmp, P, make_function, mapping):
         _tape_function(tape, f"{P}r_rate_grad", args,
                        [(f"o[{k * n + i}]", Gx[k][i]) for k in range(nr) for i in range(n)],
                        names, zero=[("o", nr * n)]),
+        _tape_function(tape, f"{P}r_lagrangian_p", args,
+                       [(f"o[{i * NP1 + j}]", Lxp[i][j]) for i in range(n) for j in range(NP)]
+                       + [(f"o[{(n + i) * NP1 + j}]", Lup[i][j]) for i in range(m)
+                          for j in range(NP)],
+                       names, zero=[("o", (n + m) * NP1)]),
+        _tape_function(tape, f"{P}r_rate_p", args,
+                       [(f"o[{k * NP1 + j}]", Gp[k][j]) for k in range(nr) for j in range(NP)],
+                       names, zero=[("o", nr * NP1)]),
         _tape_function(tape, f"{P}r_lagrangian_hess", args,
                        [(f"o[{i * n + j}]", s) for (i, j), s in Lxx.items()]
                        + [(f"o[{j * n + i}]", s) for (i, j), s in Lxx.items() if i != j]
@@ -784,6 +823,56 @@ int {P}riding_rhs_jac(int c, double t, const double* z, const double* p, double*
             A[({n} + i) * {nz} + j] = b;
         }}
     }}
+    return 0;
+}}
+
+/* dF_b/dp (NZ x NP1): the riding law's parameter sensitivity, from the system its solve
+   already factored, one more right-hand side per parameter: K dy/dp = -dr/dp, with dr/dp
+   = ((H_u + L_u)_p; sign (rate)_p; the held bounds' own). */
+int {P}riding_dfdp(int c, double t, const double* z, const double* p, double* B) {{
+    {P}R_LOCALS;
+    double Fx[{n * n}], Fu[{n * m}], Hxx[{n * n}], Hxu[{n * m}];
+    double L2[{n * n + n * m}], Gx[{nr * n}];
+    double Fp[{n * NP1}], Hxp[{n * NP1}], Hup[{m * NP1}], lop[{m * NP1}], hip[{m * NP1}];
+    double LP[{(n + m) * NP1}], Gp[{nr * NP1}], v[{dim}];
+    const double* Lxu = L2 + {n * n};
+    const int s = {P}r_size[c];
+    const int* held = {P}r_warm[c % {P}R_WARM_SLOTS];
+    {P}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
+    {P}r_lagrangian_hess(t, z, p, u, mr, L2);
+    {P}r_gx_of(c, t, z, p, u, mr, Gx);
+    {P}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip);
+    {P}r_lagrangian_p(t, z, p, u, mr, LP);
+    {P}r_rate_p(t, z, p, u, mr, Gp);
+    for (int i = 0; i < {nz * NP1}; ++i) B[i] = 0.0;
+    for (int j = 0; j < {NP}; ++j) {{
+        for (int i = 0; i < {m}; ++i) v[i] = -(Hup[i * {NP1} + j] + LP[({n} + i) * {NP1} + j]);
+        for (int q = 0; q < s; ++q) {{
+            const int l = {P}r_set[c][q];
+            v[{m} + q] = -{P}r_sign[l] * Gp[{P}r_root[l] * {NP1} + j];
+        }}
+        int row = {m} + s;
+        for (int i = 0; i < {m}; ++i) {{
+            if (!held[i]) continue;
+            v[row++] = held[i] > 0 ? hip[i * {NP1} + j] : lop[i * {NP1} + j];
+        }}
+        {P}r_solve_set(c, K, d, piv, v);
+        for (int i = 0; i < {n}; ++i) {{
+            double a = Fp[i * {NP1} + j];
+            double b = -(Hxp[i * {NP1} + j] + LP[i * {NP1} + j]);
+            for (int q = 0; q < {m}; ++q) {{
+                a += Fu[i * {m} + q] * v[q];
+                b -= (Hxu[i * {m} + q] + Lxu[i * {m} + q]) * v[q];
+            }}
+            for (int q = 0; q < s; ++q) {{
+                const int l = {P}r_set[c][q];
+                b -= {P}r_sign[l] * Gx[{P}r_root[l] * {n} + i] * v[{m} + q];
+            }}
+            B[i * {NP1} + j] = a;
+            B[({n} + i) * {NP1} + j] = b;
+        }}
+    }}
+    (void)Fx; (void)Hxx;
     return 0;
 }}
 
