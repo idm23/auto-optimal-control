@@ -2132,6 +2132,23 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   $S$'s extrema, as the path constraints' rates do for $g$; they cost a right-hand side
   at every test.
 
+### Observation O18: exact parameter tangents on the orbit ladders do not pay yet (2026-11-29)
+
+R100 (Lemma PS) on twelve orbit cases (raise 0 to 5, jraise 3 and 4, fuel 0 to 3), on
+homebox-core with four cores, against the page's configuration.
+
+- Every answer is the same, and the steps fall where the secant needed several: raise 4
+  from 4 steps to 3, fuel 1 from 4 to 2 (1.9 s to 0.5 s).
+- But the twelve take 16.8 s against 11.6 s. Raise 4 rises from 4.9 to 10.0 s and fuel 3
+  from 0.8 to 2.5 s. Each tangent integrates $\Phi$ and $\Psi$ ($2n(2n + N_p)$ components)
+  over the whole transfer, up to a hundred revolutions, which costs more than the steps
+  it saves. With the tangent taken lazily (only after the last answer fails as a guess,
+  and not after the last step) the one-step cases cost nothing more; the first version
+  took 18.2 s.
+- What would make it pay: the sensitivity along the one direction $dp/ds$ ($2n$
+  components, not $2n N_p$), and the solver's last Jacobian at the answer in place of a
+  new one. R100 stays off.
+
 ### Observation O17: exact forms in place of differences (2026-11-29)
 
 The items of the audit, on homebox-node-1 with the page's configuration, against the

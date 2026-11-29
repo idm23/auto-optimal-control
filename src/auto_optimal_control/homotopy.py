@@ -4898,7 +4898,9 @@ class Homotopy:
                 return None
             return t_ if np.all(np.isfinite(t_)) else None
 
-        tan, tan_prev = (tangent_at(0.0, v) if exact else None), None
+        # The first tangent only when the first guess fails: most neighbours are one step
+        # from the last answer, and a tangent costs an integration with Phi and Psi.
+        tan, tan_prev = None, None
 
         try:
             while sigma < 1.0:
@@ -4910,14 +4912,17 @@ class Homotopy:
                 # costates, grow by much more than Newton's radius at one step.
                 guesses = [v] if prev is None else [
                     v + (v - prev[1]) * (s - sigma) / (sigma - prev[0])]
-                if tan is not None:
+                if exact:
                     # R100: the cubic Hermite through the last two answers and their exact
-                    # tangents (O(h^4)), or the Euler step from the first (O(h^2)).
-                    if prev is not None and tan_prev is not None:
-                        guesses.insert(0, _hermite(prev[0], prev[1], tan_prev, sigma, v, tan, s))
+                    # tangents (O(h^4)), or the Euler step from the first (O(h^2)); the
+                    # tangent at the start is taken (lazily) after the last answer fails.
+                    if prev is not None and tan_prev is not None and tan is not None:
+                        guesses.insert(0, ("exact", _hermite(prev[0], prev[1], tan_prev, sigma,
+                                                             v, tan, s)))
+                    elif tan is not None:
+                        guesses.insert(0, ("exact", v + (s - sigma) * tan))
                     else:
-                        guesses.insert(0, v + (s - sigma) * tan)
-                    self.diagnostics.fired("R100")
+                        guesses.append(("exact", None))
                 if prev is not None and kx.N_SWITCHING:
                     # A switch pair born or dying inside the step bends the path: the
                     # secant through answers with other switching misleads, the last
@@ -4928,6 +4933,14 @@ class Homotopy:
                 step_tol = tol if s == 1.0 else max(tol, NEIGHBOUR_PATH_TOL)
                 sol = None
                 for guess in guesses:
+                    if isinstance(guess, tuple):
+                        guess = guess[1]
+                        if guess is None:          # the Euler step, its tangent now
+                            tan = tangent_at(sigma, v)
+                            if tan is None:
+                                continue
+                            guess = v + (s - sigma) * tan
+                        self.diagnostics.fired("R100")
                     try:
                         sh = shooting_at(s)
                         sol = sh.solve(guess, method=method, tol=_scaled(step_tol, guess),
@@ -4940,7 +4953,7 @@ class Homotopy:
                     prev = (sigma, v)
                     sigma, v, steps = s, sol.v, steps + 1
                     if exact:
-                        tan_prev, tan = tan, tangent_at(sigma, v)
+                        tan_prev, tan = tan, (tangent_at(sigma, v) if sigma < 1.0 else None)
                     self._detail(f"from the neighbour: {sigma:.4f} after {steps} steps, "
                                  f"{time.perf_counter() - began:.1f} s")
                     ds = min(2 * ds, 1.0)
