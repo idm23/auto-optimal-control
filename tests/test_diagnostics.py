@@ -252,7 +252,7 @@ def test_split_gap_is_the_normal_form():
     # mu(t) = int_t^1 eta, so that eta = -dmu/dt.
     mu = np.concatenate([[0.0], np.cumsum(0.5 * (eta[1:] + eta[:-1]) * np.diff(t))])
     mu = mu[-1] - mu
-    a, b, level = Homotopy._split_gap(t, mu)
+    a, b, level = Homotopy._split_gap(t, mu, eta=eta)
     assert np.interp(a, t, mu) == pytest.approx(level) and np.interp(b, t, mu) == pytest.approx(level)
     h = np.sqrt(-6 * eta_min / curv)
     assert (a + b) / 2 == pytest.approx(tm, abs=1e-6)
@@ -263,10 +263,11 @@ def test_split_gap_is_the_normal_form():
     eta = np.where((t > 0.5) & (t < 0.52), -0.5, 4.0)
     mu = np.concatenate([[0.0], np.cumsum(0.5 * (eta[1:] + eta[:-1]) * np.diff(t))])
     mu = mu[-1] - mu
-    a, b, _ = Homotopy._split_gap(t, mu)
+    a, b, _ = Homotopy._split_gap(t, mu, eta=eta)
     assert 0.497 < a < 0.5 and 0.52 < b < 0.523
     # The density nowhere negative: no split.
-    assert Homotopy._split_gap(t, -np.cumsum(np.full_like(t, 1e-3))) is None
+    assert Homotopy._split_gap(t, -np.cumsum(np.full_like(t, 1e-3)),
+                               eta=np.full_like(t, 1e-3 / (t[1] - t[0]))) is None
 
 
 def test_a_split_is_taken_only_if_it_resolves_the_rise():

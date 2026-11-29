@@ -7,6 +7,7 @@ function) to draw initial costates (and ``t_f``) from.
 import dataclasses
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import sympy as sp
 
@@ -193,3 +194,29 @@ def test_jerk_limited_move_matches_the_s_curve(kernel_cache, J, A, V, D, arcs):
     assert r.solution.tf == pytest.approx(tf, abs=1e-9)
     assert tuple(name for _, name in r.arcs) == arcs
     assert all(kind == "boundary" for kind, _ in r.arcs)
+
+
+def test_r95_s_tangent_follows_a_bang_bang_route(kernel_cache):
+    """Where Lemma WS does not apply (a bang-bang problem's route lowers its smoothing
+    weight eps), R95's tangent is ``-J^-1 dR/dp dq/ds`` from the exact parameter
+    Jacobian (Lemmas PS and RP). From a smoothed answer with the S-curve's arcs, the Euler
+    step ``v + d t`` along log10 eps is within O(d^2) of the solution at ``d``."""
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
+    r = h.solve([1.0, 1.0, 2.0, 10.0], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
+    assert r.exact, r.message
+    assert h.bang_bang and not h.weight_scales
+    entries, _ = h._mas_entries(*h._arcs_of(r.shooting, r.solution.v))
+    le, off = -3.0, np.zeros(h.nc)
+    smoothed = h._smoothed(entries, 10.0 ** le, off)
+    s0 = smoothed.solve_newton(np.asarray(r.solution.v, dtype=float), tol=1e-12, max_iterations=30)
+    assert s0.residual_norm < 1e-10
+    v0 = np.asarray(s0.v, dtype=float)
+    t = h._exact_tangent(smoothed, v0, 1.0, off)
+    assert t is not None
+    errors = []
+    for d in (1e-2, 1e-3):
+        s = h._smoothed(entries, 10.0 ** (le + d), off).solve_newton(v0 + d * t, tol=1e-12,
+                                                                    max_iterations=10)
+        assert s.residual_norm < 1e-10
+        errors.append(np.linalg.norm(s.v - v0 - d * t) / np.linalg.norm(s.v - v0))
+    assert errors[1] < 0.3 * errors[0] and errors[0] < 0.05, errors

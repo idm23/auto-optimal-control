@@ -868,18 +868,23 @@ class ExtremalGenerator:
                 r = np.r_[r, (self._curvature(c, t, zl) - bend) / bend_scale]
             return r
 
+        def jacobian(l, bend=None):
+            """The rows' exact gradients in the costates: du*/dlambda, dH/dlambda and
+            d(d2g/dt2)/dlambda, from the generated kernels."""
+            zl = np.r_[x, l]
+            J = np.asarray(k.control_gradient(t, zl, p), dtype=float)[:, n:]
+            if self.free_time:
+                J = np.vstack([J, np.asarray(k.hamiltonian_gradient(t, zl, p)[1])[n:]])
+            if bend is not None:
+                J = np.vstack([J, self._curvature(c, t, zl, grad=True)[1][n:] / bend_scale])
+            return J
+
         def solve(lam, bend=None):
-            scale = max(float(np.sqrt(np.mean(lam ** 2))), 1e-6)
             r = rows(lam, bend)
             for _ in range(iterations):
                 if np.max(np.abs(r)) < self.tol:
                     return lam
-                J = np.zeros((len(r), n))
-                for i in range(n):
-                    h = 1e-7 * max(scale, abs(lam[i]))
-                    lh = lam.copy()
-                    lh[i] += h
-                    J[:, i] = (rows(lh, bend) - r) / h
+                J = jacobian(lam, bend)
                 step = np.linalg.lstsq(J, -r, rcond=None)[0]
                 for _ in range(20):
                     rt = rows(lam + step, bend)
@@ -903,14 +908,15 @@ class ExtremalGenerator:
             lam = solve(lam, -bend_scale)
         return np.r_[x, lam]
 
-    def _curvature(self, c, t, z):
-        """``d2g/dt2`` of limit ``c`` along the free flow at ``(t, z)``."""
-        k, p = self.kernels, self.params
-        f = np.asarray(k.rhs(t, z, p), dtype=float)
-        h = 1e-6 / max(float(np.linalg.norm(f)), 1e-12) * max(1.0, float(np.linalg.norm(z)))
-        up = np.atleast_1d(k.constraint_rate(t + h, z + h * f, p))[c]
-        down = np.atleast_1d(k.constraint_rate(t - h, z - h * f, p))[c]
-        return float((up - down) / (2 * h))
+    def _curvature(self, c, t, z, grad=False):
+        """``d2g/dt2`` of limit ``c`` along the free flow at ``(t, z)``, exact (the generated
+        kernel: the free flow applied twice); with ``grad`` also its z-gradient. Rejected
+        where the kernel was not generated (a large problem)."""
+        try:
+            a, az = self.kernels.constraint_acceleration(c, t, z, self.params)
+        except RuntimeError as exc:
+            raise Rejected("no anchor", f"no exact curvature for this problem: {exc}") from exc
+        return (a, np.asarray(az, dtype=float)) if grad else a
 
     def anchor(self, c, z, t=None, iterations=200):
         """``z = (x, lam)`` moved (minimum norm) onto the entry conditions of limit ``c``.
@@ -969,10 +975,24 @@ class ExtremalGenerator:
         others = [j for j in range(k.N_CONSTRAINTS) if j != c]
         if others and np.max(g[others]) > -1e-9:
             raise Rejected("anchor breaks another limit")
-        # The free motion must reach the limit from inside: just before, g < 0.
-        h = 1e-4
-        r = k.propagate(t, z, t - h, p, constraint_events=False, **self._capped)
-        if r["status"] != 0 or k.constraint(t - h, r["z"], p)[c] >= 0:
+        # The free motion must reach the limit from inside: just before, g < 0. At g = 0
+        # that is dg/dt > 0, or dg/dt = 0 with d2g/dt2 < 0 (a peak), exact; where the
+        # curvature is not generated (a large problem), a short integration back.
+        rate = float(np.atleast_1d(k.constraint_rate(t, z, p))[c])
+        scale = max(1.0, float(np.abs(z).max()))
+        if abs(rate) > 1e-9 * scale:
+            if rate < 0:
+                raise Rejected("anchor not reached from inside")
+            return z
+        try:
+            curvature = float(k.constraint_acceleration(c, t, z, p)[0])
+        except RuntimeError:
+            h = 1e-4
+            r = k.propagate(t, z, t - h, p, constraint_events=False, **self._capped)
+            if r["status"] != 0 or k.constraint(t - h, r["z"], p)[c] >= 0:
+                raise Rejected("anchor not reached from inside")
+            return z
+        if not curvature < 0:
             raise Rejected("anchor not reached from inside")
         return z
 

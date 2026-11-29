@@ -2153,8 +2153,78 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   `boundary_dfdp`, and `propagate_boundary(param_sensitivity=True)` for $\Psi$; on symbolic
   arcs, the closed-form law's $dF_b/dp$. The census arm's kernels build in 55.3 s against
   54.6 s.
-- **Used by.** Nothing yet: the multi-arc residual's $dR/dp$ (junction rows' parameter
-  gradients) is next.
+- **Used by.** Lemma PM.
+
+### PM. The multi-arc residual has an exact parameter derivative — proved (elementary)
+
+- **Setting.** The event evaluator's residual: free and riding segments between junctions
+  at times that are unknowns, entries, exits and touches with their rows and costate
+  jumps, nodes, and the boundary kernel's rows; the start $x_0(p)$, $t_0(p)$ and a fixed $t_f(p)$.
+- **Statement.** $dR/dp$ is the chain rule through the evaluation with $D_p = dz/dp$ carried
+  beside $D = dz/dv$: on each segment $D_p \to \Phi D_p + \Psi$ (Lemmas PS and RP), with the
+  segment ends' time directions $t_{0,p}$ and $t_{f,p}$ where the times move; at a jump
+  $\lambda^+ = \lambda^- - N_x^T \pi$, $D_{p,\lambda} \mathrel{-}= \sum_r \pi_r (N_{xx,r} D_{p,x} + N_{xp,r})$; each
+  row adds its own explicit part (the tangency's $N_p$, a rate's $N_{xp}^T F + N_x F_p$, a
+  multiplier's $\mu_p$, $H_p$ on either side, the boundary kernel's $R_{b,p}$).
+- **Proof.** The chain rule; the event times are unknowns, so they do not move with $p$ at
+  fixed $v$. Every partial is generated: $N_p$, $N_{xp}$, $H_p$ and the symbolic arcs' $\mu_p$
+  by SymPy, run-time riding's $\mu_p$ and $H_p = H_p|_u + H_u u_p$ from the riding system's
+  $dy/dp$ (Lemma RP).
+- **Consequence.** `MultiArcShooting.parameter_jacobian`: the parameters' columns appended
+  to the Jacobian, as the start's are (no second evaluator). Where Lemma WS does not apply
+  (a bang-bang problem's smoothing weight, a secondary cost of the states) R95's tangent
+  is $-J^{-1} R_p\, dq/ds$. Not covered yet: switches and singular arcs (the legacy
+  evaluator), held bang-bang controls, riding past an edge.
+- **Used by.** R95, R2 and Lemma X's rates where Lemma WS does not apply.
+
+### Observation O20: no finite differences left in the solver (2026-11-29)
+
+The last were replaced by exact forms:
+
+- **A rate row's t-derivative** (`MultiArcShooting._rate_of`): $N_{xt} F + N_x F_t$, with
+  $F_t$ generated for free arcs (`dfdt`), symbolic riding arcs and run-time riding (time
+  as one more column of the riding system's right-hand sides, as the parameters are). On
+  an autonomous problem it is zero, exactly, where the difference was rounding.
+- **R93's tangent**: R95's exact one. **Lemma X's rates and R2's width step**: Lemmas WS,
+  OF and PM; where none applies they decline instead of differencing.
+- **R36's order-2 split** and **R27's gap**: $\dot\mu$ and $\eta$ from the multiplier's generated
+  gradient on the riding flow.
+- **The anchors' Newton** (`generation.py`): the free law's gradient $du^\star/dz$, and
+  $\ddot g$ along the free flow with its gradient, generated where the flow is small; the
+  arrival side from $\dot g$ and $\ddot g$ exactly.
+
+What remains numerical is root finding (bisections on a riding edge and on a split's
+level) and the integration itself, not derivatives.
+
+On homebox-node-1, with the multi-arc dR/dp (Lemma PM) too: the arm census's 162 cases
+have the same 157 solved and every answer the same, 113 under 5 s against 114 (block 1,
+5.0 s against 4.8 s), and the 157 take 846.6 s against 830.9 s (1.9% more). The orbit
+census is the same in every answer and in time (987.6 s against 987.9 s).
+
+### Observation O19: vgoal 0 at 70% stalls on two junctions of one joint crossing, not at a fold (2026-11-29)
+
+Route 1 of vgoal 0 at 70% on homebox-core, with the page's rules, every accepted solution
+probed: J's smallest singular value after row and column scaling, that of the augmented
+$[J \mid R_s]$, and the gaps between consecutive junction times with their exact rates
+(R95's tangent).
+
+- **No fold.** J's smallest singular value falls steadily along the route, from 3e-4 at
+  s = 0.34 to 1.4e-6 at s = 0.87 (the structure grows to 26 junctions), and the
+  augmented matrix's falls with it, within a factor of 1.5. At a fold J goes singular
+  while $[J \mid R_s]$ stays regular; that happens once, at s = 0.481 (9e-7 against 2e-4),
+  just after a touch is born, as at any birth, and the route passes it.
+- **Two junctions of joint 5 cross.** The forward route ends where w5_max and tau5_max
+  exit 6.5e-5 apart, the gap closing at -0.15 per unit s. The reversed problem ends
+  where the entries of w5_min and tau5_max are 8.5e-6 apart, closing at a steady -0.77:
+  a crossing at a finite rate, not a tangency. Past it the settle flips between the
+  two entry orders, about forty times a second, until the budget runs out; neither
+  order settles.
+- **What it asks for.** The two limits act through one joint's jerk. Whether the pair
+  can be ridden at once, or must hand over at one instant, follows from their rows in
+  the controls (Lemma B's rank, symbolically). At the crossing the structure is a
+  joint junction of both: one time, both limits' tangency rows, one costate jump with
+  both multipliers. R39's tie stands in for it with a gap of 1e-12 T. The structure
+  beyond follows from the signs at that junction.
 
 ### Observation O18: exact parameter tangents on the orbit ladders do not pay yet (2026-11-29)
 
