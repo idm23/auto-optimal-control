@@ -181,11 +181,16 @@ class ExtremalGenerator:
         values = [(arcs[i][1], arcs[i][2], [arcs[i][3]]) for i in order]
         return shoot.pack_arcs(base, values)
 
-    def _rows(self, shoot, order, x0, lam0, arcs, tf, jac=True):
-        """Junction rows (and ``H(t0)``), and their Jacobian in ``(lam0, per arc t_in, t_out, pi)``."""
+    def _rows(self, shoot, order, x0, lam0, arcs, tf, jac=True, start=()):
+        """Junction rows (and ``H(t0)``), and their Jacobian in ``(lam0, per arc t_in, t_out, pi)``,
+        then in the start states ``start`` (exact: the STM carries their columns)."""
         k, n = self.kernels, self.kernels.N_STATES
         v = self._pack(shoot, order, lam0, arcs, tf)
-        R, J, segs = shoot._evaluate(v, jac=jac)
+        shoot.start_columns = tuple(int(i) for i in start) if jac else ()
+        try:
+            R, J, segs = shoot._evaluate(v, jac=jac)
+        finally:
+            shoot.start_columns = ()
         nb = len(shoot._rows)
         rows = list(R[nb:])
         z0 = np.concatenate([x0, lam0])
@@ -198,13 +203,15 @@ class ExtremalGenerator:
             Jw[:, :n] = J[nb:, cols]
             for pos, i in enumerate(order):
                 Jw[:, self._arc_columns(n, i, arcs[i])] = J[nb:, shoot._arc_slices[pos]]
-            jac_rows = Jw
+            jac_rows = np.hstack([Jw, J[nb:, shoot.n_unknowns:]])
         if self.free_time:
             rows.append(k.hamiltonian(self.t0, z0, self.params))
             if jac:
                 _, Hz = k.hamiltonian_gradient(self.t0, z0, self.params)
                 extra = np.zeros(jac_rows.shape[1])
                 extra[:n] = Hz[n:]
+                if len(start):
+                    extra[n + 3 * m:] = np.asarray(Hz)[list(start)]
                 jac_rows = np.vstack([jac_rows, extra])
         return np.asarray(rows, dtype=float), jac_rows, v, segs
 
@@ -348,10 +355,10 @@ class ExtremalGenerator:
                     raise ShootingError(f"an arc left the motion or closed: limit {c}, "
                                         f"t_in {t_in:.6g}, t_out {t_out:.6g}, t0 {self.t0:.6g}, tf {tf:.6g}")
 
-        def rows_at(x, lam, arcs_, jac):
+        def rows_at(x, lam, arcs_, jac, start=()):
             check(arcs_)
             shoot, order = self._shooting(x, arcs_)
-            r, J, _, _ = self._rows(shoot, order, x, lam, arcs_, tf, jac=jac)
+            r, J, _, _ = self._rows(shoot, order, x, lam, arcs_, tf, jac=jac, start=start)
             # Which row is each arc's exit row (events: an entry has q + 1 rows, an exit one).
             exit_row, row = {}, 0
             for ev, pos in shoot.events:
@@ -367,17 +374,10 @@ class ExtremalGenerator:
         def evaluate(x, lam, arcs_):
             arcs_ = [(a[0], a[1], a[1] + eps, 0.0) if i in touch else a for i, a in enumerate(arcs_)]
             arcs_, settled = self._settle_exits(x, lam, arcs_, tf, skip=touch)
-            r, J, exit_row = rows_at(x, lam, arcs_, True)
-            if nv:
-                # The start's columns by differences: the shooting holds x0 fixed. The
-                # exits are held too; the Schur step below moves them with the start.
-                cols = []
-                for i in vary:
-                    h = 1e-7 * max(1.0, abs(x[i]))
-                    xh = x.copy()
-                    xh[i] += h
-                    cols.append((rows_at(xh, lam, arcs_, False)[0] - r) / h)
-                J = np.hstack([J, np.array(cols).T])
+            # The start's columns are the STM's (the shooting holds x0 fixed, but its
+            # Jacobian carries them). The exits are held; the Schur step below moves
+            # them with the start.
+            r, J, exit_row = rows_at(x, lam, arcs_, True, start=vary if nv else ())
             # Eliminate the settled exits: their rows hold (mu = 0), and t_out moves with
             # the other unknowns through them.
             el = sorted(i for i in settled if i in exit_row)
@@ -743,6 +743,48 @@ class ExtremalGenerator:
             rows.append(float(k.hamiltonian(t, z, p)))
         return np.array(rows)
 
+    def _limit_gradient(self, c, t, z):
+        """``dg_c/dx`` at ``(t, z)``, exact (the tangency kernel's first row)."""
+        k = self.kernels
+        return np.asarray(k.tangency_first(c, t, z, self.params)[1], dtype=float)[0]
+
+    def _rate_gradient(self, c, t, z):
+        """``d/dz`` of ``dg_c/dt = g_x . f`` along the free flow at ``(t, z)``, exact:
+        ``g_x A_x + (g_xx f)`` on the states, ``g_x A_lambda`` on the costates."""
+        k, p = self.kernels, self.params
+        n = k.N_STATES
+        _, Nx, Nxx, _ = k.tangency_gradient(c, t, z, p)
+        if k.N_MODES:
+            arc = k.initial_arc(t, z, p)
+            F, A = k.rhs_arc(t, z, p, arc), k.jacobian(t, z, p, arc=arc)
+        else:
+            F, A = k.rhs(t, z, p), k.jacobian(t, z, p)
+        gx = np.asarray(Nx, dtype=float)[0]
+        out = gx @ np.asarray(A, dtype=float)[:n]
+        out[:n] += np.asarray(Nxx, dtype=float)[0] @ np.asarray(F, dtype=float)[:n]
+        return out
+
+    def _entry_jacobian(self, c, t, z, gap=False):
+        """``d/dz`` of :meth:`_entry_rows`, exact from the generated gradients."""
+        k, p = self.kernels, self.params
+        n = k.N_STATES
+        g = np.zeros(2 * n)
+        g[:n] = self._limit_gradient(c, t, z)
+        rows = [g]
+        Hz = np.asarray(k.hamiltonian_gradient(t, z, p)[1], dtype=float)
+        if self.regular and gap:
+            d = float(k.boundary_hamiltonian(c, t, z, p) - k.hamiltonian(t, z, p))
+            Hbz = np.asarray(k.hamiltonian_gradient(t, z, p, boundary=c)[1], dtype=float)
+            rows.append(Hbz - Hz if d > 0.0 else np.zeros(2 * n))
+        elif self.regular:
+            rows.append(self._rate_gradient(c, t, z))
+        else:
+            rows.append(Hz - np.asarray(k.hamiltonian_gradient(t, z, p, boundary=c)[1],
+                                        dtype=float))
+        if self.free_time:
+            rows.append(Hz)
+        return np.array(rows)
+
     def _construct_anchor(self, c, t, z, iterations=60):
         """An entry onto limit ``c`` built in steps, for a continuous control law.
 
@@ -766,15 +808,16 @@ class ExtremalGenerator:
             r[c] = g[c]
             return r
 
+        def gradients(xx):
+            """The rows' exact gradients in the movable states."""
+            zz = np.r_[xx, lam]
+            return np.array([self._limit_gradient(cc, t, zz)
+                             for cc in range(k.N_CONSTRAINTS)])[:, movable]
+
         # A limit moved by the same combination of states as c (its opposite, for a
         # torque) cannot be held: drop the rows whose gradient is parallel to c's.
         r0 = all_rows(x)
-        G = np.zeros((len(r0), len(movable)))
-        for jj, i in enumerate(movable):
-            h = 1e-7 * max(1.0, abs(x[i]))
-            xh = x.copy()
-            xh[i] += h
-            G[:, jj] = (all_rows(xh) - r0) / h
+        G = gradients(x)
         gc = G[c] / max(float(np.linalg.norm(G[c])), 1e-300)
         keep = [j for j in range(len(r0)) if j == c or
                 abs(float(G[j] @ gc)) < 0.999 * max(float(np.linalg.norm(G[j])), 1e-300)]
@@ -786,12 +829,7 @@ class ExtremalGenerator:
         for _ in range(iterations):
             if np.max(np.abs(r)) < self.tol:
                 break
-            J = np.zeros((len(r), len(movable)))
-            for jj, i in enumerate(movable):
-                h = 1e-7 * max(1.0, abs(x[i]))
-                xh = x.copy()
-                xh[i] += h
-                J[:, jj] = (state_rows(xh) - r) / h
+            J = gradients(x)[keep]
             step = np.linalg.lstsq(J, -r, rcond=None)[0]
             x[movable] += step
             r = state_rows(x)
@@ -912,13 +950,7 @@ class ExtremalGenerator:
             for _ in range(iterations):
                 if np.max(np.abs(r)) < tol:
                     break
-                J = np.zeros((len(r), len(z)))
-                for i in range(len(z)):
-                    h = 1e-7 * max(1.0, abs(z[i]))
-                    zh = z.copy()
-                    zh[i] += h
-                    rh = rows(zh, gap)
-                    J[:, i] = 0.0 if rh is None else (rh - r) / h
+                J = self._entry_jacobian(c, t, z, gap)
                 A = J * scale
                 for _ in range(20):
                     aug = np.vstack([A, np.sqrt(damping) * np.eye(len(z))])
@@ -964,12 +996,7 @@ class ExtremalGenerator:
             R = np.r_[e, r["z"][idx] - target]
             if not jac:
                 return R, None
-            J = np.zeros((len(e), 2 * n))
-            for i in range(2 * n):
-                h = 1e-7 * max(1.0, abs(z[i]))
-                zh = z.copy()
-                zh[i] += h
-                J[:, i] = (self._entry_rows(c, self.t0, zh) - e) / h
+            J = self._entry_jacobian(c, self.t0, z)
             return R, np.vstack([J, np.asarray(r["stm"])[idx]])
 
         z = za.copy()

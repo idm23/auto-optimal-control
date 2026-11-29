@@ -261,6 +261,71 @@ def test_an_integration_past_its_evaluation_budget_rejects_the_draw(smooth):
             gen.generate_anchored(0, z, 1.0, 2.0, rng=rng)
 
 
+def test_the_entry_rows_have_exact_jacobians(smooth):
+    """The anchor's and the start's Newton use the entry rows' exact gradients (the
+    tangency, flow and Hamiltonian kernels): they agree with a central difference at
+    the entries of generated extremals, and so do the limits' state gradients."""
+    gen, samples = generate(smooth, 40, seed=1)
+    k, p = gen.kernels, gen.params
+    checked = 0
+    for e in samples:
+        shoot, v = gen.shooting_of(e)
+        _, _, segs = shoot._evaluate(v, jac=False)
+        for (kind, c), (t_in, _, _) in zip([a for a in e.arcs if a[0] == "enter"], e.values):
+            before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
+            z = np.asarray(before[-1]["z"], dtype=float)
+            # Off the junction a little, where every row is smooth.
+            z = z + 1e-3 * np.random.default_rng(checked).normal(size=len(z)) * np.abs(z).clip(1e-2)
+            for gap in (False, True):
+                J = gen._entry_jacobian(c, t_in, z, gap)
+                FD = np.zeros_like(J)
+                for i in range(len(z)):
+                    h = 1e-6 * max(1.0, abs(z[i]))
+                    a, b = z.copy(), z.copy()
+                    a[i] += h
+                    b[i] -= h
+                    FD[:, i] = (gen._entry_rows(c, t_in, a, gap) - gen._entry_rows(c, t_in, b, gap)) / (2 * h)
+                assert np.allclose(J, FD, rtol=1e-5, atol=1e-6), (gap, J, FD)
+            n = k.N_STATES
+            for cc in range(k.N_CONSTRAINTS):
+                fd = [(k.constraint(t_in, z + h_ * np.eye(2 * n)[i], p)[cc]
+                       - k.constraint(t_in, z - h_ * np.eye(2 * n)[i], p)[cc]) / (2 * h_)
+                      for i in range(n) for h_ in [1e-6]]
+                assert np.allclose(gen._limit_gradient(cc, t_in, z), fd, atol=1e-7)
+            checked += 1
+    assert checked >= 3
+
+
+def test_the_jacobian_carries_exact_start_columns(smooth):
+    """The fixed start's columns of the multi-arc Jacobian come from the STM
+    (``start_columns``, used by the projection's ``vary_start``): they agree with a
+    central difference in ``x0``, and the unknowns' columns are unchanged."""
+    gen, samples = generate(smooth, 40, seed=1)
+    e = next(s for s in samples if s.arcs)
+    shoot, v = gen.shooting_of(e)
+    _, J0, _ = shoot._evaluate(v, jac=True)
+    shoot.start_columns = (0, 1, 2)
+    try:
+        R, J, _ = shoot._evaluate(v, jac=True)
+    finally:
+        shoot.start_columns = ()
+    N = shoot.n_unknowns
+    assert J.shape == (len(R), N + 3) and np.array_equal(J[:, :N], J0)
+    x0 = shoot.x0.copy()
+    for j, i in enumerate((0, 1, 2)):
+        h = 1e-3 * max(1.0, abs(x0[i]))
+        out = []
+        for sign in (1.0, -1.0):
+            shoot.x0 = x0.copy()
+            shoot.x0[i] += sign * h
+            out.append(np.asarray(shoot.residual(v)))
+        shoot.x0 = x0
+        # The residual carries the integrator's noise (about 1e-8), which the difference
+        # divides by 2h; its truncation is O(h^2). The tolerance is the exact-Jacobian
+        # test's below.
+        assert np.allclose(J[:, N + j], (out[0] - out[1]) / (2 * h), rtol=1e-3, atol=2e-4)
+
+
 def test_multiple_shooting_has_an_exact_jacobian_and_the_same_answer(smooth):
     gen, samples = generate(smooth, 40, seed=1)
     e = max((s for s in samples if s.arcs and s.arcs[-1][0] == "exit"),

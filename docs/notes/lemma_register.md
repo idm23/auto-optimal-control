@@ -1858,11 +1858,7 @@ jump, density, gap, order, bound, end, held sign).
      that does not scale).
   3. At a solution, $w\, \partial R / \partial w = -(J P v + c)$. So along the weight,
      $dv / d\ln w = P v + J^{-1} c$, exact with the Jacobian the solver has.
-  4. The limits' offsets enter only the limits' values $g = h(x) - \bar h - o$, not the
-     flow. The penalties are off on the route, and riding holds $g^{(q)} = 0$, which is
-     free of $o$. So $\partial R / \partial o$ at one $v$ is the difference of two residuals
-     whose integrations agree step for step. That is exact except for the times of held
-     events, which move with the offsets.
+  4. The limits' offsets enter only the limits' values, not the flow (Lemma OF).
 - **Proof.** $u^\star$ minimizes $L_0 + w L_1 + \lambda \cdot f = w (L_0 / w + L_1 + \mu \cdot f)$,
   and the term $L_0 / w$ is free of $u$. Riding's quadratic program scales in the same
   way, with $\eta / w$. The costate equation is $\dot\mu = -\partial_x (L_1 + \mu \cdot f)$,
@@ -1873,11 +1869,77 @@ jump, density, gap, order, bound, end, held sign).
   multipliers scaled by 1 and 2, since that row is affine in $\alpha$ and the states' flow
   is the same.
 - **Consequence.** The path's exact tangent $dv/ds$ in the weight costs one Jacobian and
-  no extra integration. In the offsets it costs two residuals. A Hermite predictor
+  no extra integration, and in the offsets nothing more (Lemma OF). A Hermite predictor
   through two solutions and their tangents has error $O(h^4)$, where the secant's is
   $O(h^2)$. The rate of any event time, which is an unknown, is the tangent's
   component.
 - **Used by.** R95, R96, R97.
+
+### OF. The offsets move only the limits' values — proved (elementary)
+
+- **Setting.** The regularized limit $c$ is $g_c(t, x) - o_c \le 0$, with its penalty
+  weight $\rho_c$ zero in the exact problem the route solves at each step. $R$ is the
+  multi-arc residual at fixed unknowns $v$.
+- **Statement.** $\partial R / \partial o_c$ is $-1$ on each row that holds $g_c - o_c$ (the
+  first tangency row of an entry onto $c$ or a touch of it), the boundary kernel's
+  $\partial R_b / \partial o_c$ on its rows, and zero on every other row.
+- **Proof.** With $\rho_c = 0$ the free arcs' $H$ has no term in $o_c$, so neither has
+  their flow. A boundary arc of order $q$ rides $\frac{d^q}{dt^q}(g_c - o_c) = 0$, which
+  is $g_c^{(q)} = 0$: its control, multiplier and flow are free of $o_c$. So the state
+  and costates at every event are, for fixed $v$, free of $o_c$. Of the rows, the
+  tangency rows $N_j = (g_c - o_c)^{(j)}$ have $\partial N_0 / \partial o_c = -1$ and are free of
+  $o_c$ for $j \ge 1$; the jumps $-N_x^T \pi$, the rates, the multiplier rows, $H$
+  continuity, the ties and the nodes' rows have no $o_c$; the boundary kernel's rows
+  have their own $\partial R_b / \partial p$, generated with the rest. Events that only
+  restart the integration where $g_c = o_c$ on a free arc change nothing, since the
+  flow is the same on both sides.
+- **Consequence.** R95's offset part is a sparse vector and one call of the boundary
+  kernel's Jacobian: no integration, where a difference of residuals cost one.
+- **Used by.** R95 (`Homotopy._offset_rows`, `MultiArcShooting.limit_rows`).
+
+### MR. A margin moves at the envelope theorem's rate — proved (elementary)
+
+- **Setting.** A structure fixed along the route, a limit $c$ not in it, and its margin
+  $M(s) = \max_t g_c(t, x(t; s)) - o_c(s)$ over the stretches where $c$ is not ridden.
+  $v(s)$ is the branch, $dv/ds$ its exact tangent (Lemmas WS and OF), and $D(t) = dz(t)/dv$
+  the sensitivity, integrated with the STM from its segment's start.
+- **Statement.**
+  1. Where the peak $t^\star$ is inside a segment and nondegenerate ($\dot g = 0$,
+     $\ddot g < 0$), $M'(s) = g_{c,x}(t^\star)\, \dot x^\star - o_c'$ with
+     $\dot x^\star = D_x(t^\star)\,(dv/ds - \ln 10\, \ell' P v)$, $\ell = \log_{10} w$.
+  2. Where the peak is at an event (a segment's end), $t^\star$ moves with the event and
+     $D$ is the moving end's, $D + F \otimes dt^\star/dv$.
+  3. From a time $\hat t$ near the peak, $t^\star = \hat t - \dot g / \ddot g$ to second order,
+     $M = g(\hat t) - \dot g^2 / (2 \ddot g)$, and $M' = \partial_s g(\hat t) + (t^\star - \hat t)\,
+     \partial_s \dot g(\hat t)$ with $\partial_s \dot g = \dot g_z D\,(dv/ds - \ln 10\, \ell' P v)$.
+- **Proof.** (1) is the envelope theorem: $M = g(t^\star(s), s)$ and $\partial_t g = 0$ at
+  $t^\star$, so only $\partial_s g$ is left. The states' flow is unchanged when the
+  multipliers and $w$ scale together (Lemma WS 1), so $w\, \partial_w x = -D_x P v$ at fixed
+  $v$; the offsets do not move the flow (Lemma OF), only $g_c - o_c$. In (2) $t^\star$ is an
+  event time, an unknown, and $\partial_t g \ne 0$ there. (3) is one Newton step on $\dot g$
+  and Taylor's theorem; $\dot g$ is unchanged under the scaling too, which cancels its own
+  $w$-dependence against the costates', so the same direction serves.
+- **Consequence.** A margin's rate costs one evaluation with the Jacobian and one
+  integration of the segments that hold a peak, up to it, where a difference costs two
+  evaluations and is contaminated by the samples' motion: a sampled maximum moves with
+  the event times that place the samples.
+- **Used by.** R64 and R16 under R95 (`Homotopy._margin_rates`), R97's births.
+
+### PS. A single arc's residual has an exact parameter derivative — proved (elementary)
+
+- **Setting.** One arc from $t_0(p)$ to $t_f$ (free, or fixed at $t_f(p)$), started at
+  $z_0 = (x_0(p), \lambda_0)$, with bang-bang switches inside it; $R = R_b(z_0, z_f, \nu, t_f; p)$.
+- **Statement.** $dR/dp = R_{b,p} + R_{b,z_0} z_{0,p} + R_{b,z_f}\, (\Phi z_{0,p} + \Psi
+  - \Phi F(t_0)\, t_{0,p} + F(t_f)\, t_{f,p})$, where $\Psi' = A \Psi + F_p$ from $\Psi(t_0) = 0$,
+  with the saltation $\Psi^+ = \Psi^- + (F^+ - F^-)(S_z \Psi^- + S_p) / \dot S$ at each switch.
+  Every term is generated: $F_p$, $S_p$ and $R_{b,p}$ by the kernels, and $x_{0,p}$, $t_{0,p}$,
+  $t_{f,p}$ from the problem's expressions (`Kernels.start_gradients`).
+- **Proof.** The chain rule through the flow map $z_f = \varphi(t_f; t_0, z_0, p)$, whose
+  derivatives are $\Phi$ (in $z_0$), $\Psi$ (in $p$), $-\Phi F(t_0)$ (in $t_0$) and $F(t_f)$ (in
+  $t_f$). At a switch the time $t_s$ solves $S(t_s, z(t_s); p) = 0$, which gives the saltation.
+- **Consequence.** Along a continuation in the parameters, $dv/ds = -J^{-1} (dR/dp)\, dp/ds$
+  exactly, for one integration with $\Phi$ and $\Psi$ (`SingleShooting.parameter_jacobian`).
+- **Used by.** R100.
 
 ### Observation O12: the walk's failed guesses are outside Newton's radius, and the reduced map is not (2026-11-25)
 
@@ -2069,6 +2131,29 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   both propagations. Events on the switching functions' rates would split each step at
   $S$'s extrema, as the path constraints' rates do for $g$; they cost a right-hand side
   at every test.
+
+### Observation O17: exact forms in place of differences (2026-11-29)
+
+The items of the audit, on homebox-node-1 with the page's configuration, against the
+page with R95 (Observation O16).
+
+- **First version: slower.** 154 solved, 108 under 5 s, and the 151 solved by both took
+  674.8 s against 600.4 s. On rest 4 (routes in one process, homebox-core) the margins'
+  rates took 2.06 s against the sampled margins' 0.05 s: they sampled every segment
+  again and evaluated a second Jacobian. The densities took 1.5 s against 0.8 s: 15,000
+  kernel calls one sample at a time.
+- **The same forms, cheaper.** The peaks are located on the samples the checks take
+  (memoized), the Jacobian evaluation is R95's own at that solution, and the densities
+  come from one C loop over the samples (`boundary_multiplier_rate_batch`). Rest 4 then
+  took 12.3 s against 12.8 s before the exact forms; the margins' rates 0.54 s.
+- **The census.** 157 of 162 solved against 154, 114 under 5 s against 117; the 154 solved
+  by both take 729.3 s against 693.5 s. Goal 4 and vgoal 4 at 70% and vrest 4 now
+  solve, nothing is lost, and every answer is the same but block 7's (6 µs longer).
+- **A sampled maximum is not a margin.** Before the peaks were refined, the exact rate
+  and a difference of the sampled margins disagreed by up to 26%. The difference was
+  wrong: the samples sit at fixed fractions of segments whose ends are event times, so
+  a sampled maximum moves with the events by $\dot g$ at the sample. Refined to its time
+  (Lemma MR 3), the margin's difference and its exact rate agree to 0.5%.
 
 ### Observation O16: exact tangents on the arm census (2026-11-28)
 

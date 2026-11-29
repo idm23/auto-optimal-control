@@ -309,6 +309,43 @@ class SingleShooting:
 
     __call__ = residual_jacobian
 
+    def parameter_jacobian(self, v):
+        """``(R(v), dR/dv, dR/dp)``, both derivatives exact: the parameters' columns from
+        the generated sensitivities (``Psi' = A Psi + dF/dp``, with the switches'
+        saltation in ``dS/dp``), the boundary kernel's ``dR/dp``, and the symbolic start
+        (``dx0/dp``, ``dt0/dp``) and fixed final time (``dtf/dp``). No difference."""
+        k = self.kernels
+        x0, lam0, nu, tf = self.unpack(v)
+        z0 = np.concatenate([x0, lam0])
+        if not tf > self.t0:
+            raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
+                                "bad_final_time")
+        self._check_deadline()
+        r = k.propagate(self.t0, z0, tf, self.params, stm=True, param_sensitivity=True,
+                        max_nfev=self.max_nfev, **self.options)
+        if r["status"] != 0:
+            raise ShootingError(f"propagation failed with status {r['status']}", "free_failed")
+        zf, Phi, Psi = r["z"], np.asarray(r["stm"]), np.asarray(r["dz_dp"])
+        R = k.residual(z0, zf, nu, tf, self.params)[self._rows]
+        Jb = k.residual_jacobian(z0, zf, nu, tf, self.params)
+        Rz0, Rzf = Jb["z0"][self._rows], Jb["zf"][self._rows]
+        cols = [(Rz0 + Rzf @ Phi)[:, self._zcols], Jb["nu"][self._rows]]
+        if k.FREE_FINAL_TIME:
+            cols.append((Jb["tf"][self._rows] + Rzf @ r["dz_dt1"])[:, None])
+        J = np.hstack(cols)
+        n = k.N_STATES
+        dx0, dt0, dtf = k.start_gradients(self.params)
+        dz0 = np.zeros((2 * n, len(self.params)))
+        fixed = np.setdiff1d(np.arange(n), self.free_states)
+        dz0[fixed] = dx0[fixed]
+        # The flow from (t0, z0) to tf: z0 and both ends move with the parameters.
+        F0 = np.asarray(k.rhs(self.t0, z0, self.params), dtype=float)
+        dzf = Phi @ dz0 + Psi - np.outer(Phi @ F0, dt0)
+        if not k.FREE_FINAL_TIME:
+            dzf += np.outer(np.asarray(r["dz_dt1"], dtype=float), dtf)
+        Rp = Jb["p"][self._rows] + Rz0 @ dz0 + Rzf @ dzf
+        return R, J, Rp
+
     def guess_multipliers(self, lam0, tf=None, x0_free=None):
         """Least-squares ``nu`` for a costate guess.
 
@@ -1063,6 +1100,10 @@ class MultiArcShooting(SingleShooting):
         #: (rate, multiplier or H continuity) gives way to ``t_next - t = tie_gap * T``.
         self.tied = set()
         self.tie_gap = 1e-12
+        #: Fixed initial states whose derivative the Jacobian also carries, as extra
+        #: columns after the unknowns' (the STM has them: no integration). Empty for
+        #: a solve, whose Jacobian is square.
+        self.start_columns = ()
 
     def _switching_index(self, c):
         k = self.kernels
@@ -1516,13 +1557,15 @@ class MultiArcShooting(SingleShooting):
         continuity; a touch point adds ``g = g' = 0`` and its jump.
         """
         k, p = self.kernels, self.params
-        n, N = k.N_STATES, self.n_unknowns
+        n, N = k.N_STATES, self.n_unknowns + len(self.start_columns)
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         m = self.n_free
         D0 = np.zeros((2 * n, N))
         D0[self.free_states, np.arange(m)] = 1.0
         D0[n + np.arange(n), m + np.arange(n)] = 1.0
+        # The fixed start states differentiated too (columns after the unknowns).
+        D0[list(self.start_columns), self.n_unknowns + np.arange(len(self.start_columns))] = 1.0
 
         def unit(j):
             e = np.zeros(N)
@@ -1530,6 +1573,8 @@ class MultiArcShooting(SingleShooting):
             return e
 
         rows, grads, segments = [], [], []
+        limit_rows = []                # (index in rows, c): the rows holding g_c (Lemma OF)
+        starts = []                    # per segment: dz/dv at its start, dt/dv of its ends
         z, D, t, dt = z0, D0, self.t0, np.zeros(N)
         flags = dict(self.frozen)
         active = {self.arcs[i][1] for i in self._started}
@@ -1541,8 +1586,10 @@ class MultiArcShooting(SingleShooting):
             for j in range(1, self.nodes):
                 frac = j / self.nodes
                 t_j, d_j = ta + frac * (t_end - ta), (1 - frac) * dta + frac * d_end
+                D_in = D
                 r, D = self._segment(seg, aid, t, dt, z, D, t_j, d_j, jac, record, flags)
                 segments.append((seg, aid, t, t_j, z, dict(flags) if aid is None else None, r))
+                starts.append((D_in, dt, d_j))
                 start = self.n_arcs_end + 2 * n * node_index[0]
                 node_index[0] += 1
                 if self._filling is not None:
@@ -1561,8 +1608,10 @@ class MultiArcShooting(SingleShooting):
                         grads.extend([None] * (2 * n))
                     z = z_next.copy()
                 t, dt = t_j, d_j
+            D_in = D
             r, D = self._segment(seg, aid, t, dt, z, D, t_end, d_end, jac, record, flags)
             segments.append((seg, aid, t, t_end, z, dict(flags) if aid is None else None, r))
+            starts.append((D_in, dt, d_end))
             return r, D
 
         def event_time(j):
@@ -1617,11 +1666,15 @@ class MultiArcShooting(SingleShooting):
                 if t_e is None:
                     raise
                 zero = np.zeros(N)
+                D_in = D
                 r1, D = self._segment("boundary", c, t, dt, z, D, t_e, zero, jac, record, flags)
                 segments.append(("boundary", c, t, t_e, z, None, r1))
+                starts.append((D_in, dt, zero))
+                D_in = D
                 r, D = self._segment(None, None, t_e, zero, r1["z"], D, t_ev, d_ev, jac, record,
                                      flags)
                 segments.append((None, None, t_e, t_ev, r1["z"], dict(flags), r))
+                starts.append((D_in, zero, d_ev))
             z = r["z"]
             t, dt = t_ev, d_ev
             if ev == "out":
@@ -1665,6 +1718,8 @@ class MultiArcShooting(SingleShooting):
             else:
                 Nt, Nx = k.tangency_first(c, t, z, p)
             for r_ in range(1 if kind == "touch" and q == 1 else 2 if kind == "touch" else q):
+                if r_ == 0:
+                    limit_rows.append((len(rows), c))
                 rows.append(Nv[r_])
                 grads.append(Nt[r_] * d_ev + Nx[r_] @ D[:n] if jac else None)
             if kind == "touch" and q == 1:
@@ -1743,6 +1798,11 @@ class MultiArcShooting(SingleShooting):
             base_rows[-1] += Hb - Hf
             fix = (Hbt - Hft, Hbz - Hfz) if jac else None
         R = np.concatenate([base_rows, rows])
+        self.limit_rows = [(len(base_rows) + i, c_) for i, c_ in limit_rows]
+        #: Per segment of the last evaluation, ``(dz/dv at its start, dt/dv of its start,
+        #: dt/dv of its end)`` (``dz/dv`` is None without the Jacobian): an integration
+        #: from there to any time inside it gives ``dz/dv`` at that time.
+        self.segment_starts = starts
         if not jac:
             if not record and self._filling is None:
                 # The checks sample the extremal at the iterate Newton stopped at, whose
@@ -1765,13 +1825,15 @@ class MultiArcShooting(SingleShooting):
         if not self._legacy:
             return self._evaluate_events(v, jac, record)
         k, p = self.kernels, self.params
-        n, N = k.N_STATES, self.n_unknowns
+        n, N = k.N_STATES, self.n_unknowns + len(self.start_columns)
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         m = self.n_free
         D0 = np.zeros((2 * n, N))
         D0[self.free_states, np.arange(m)] = 1.0
         D0[n + np.arange(n), m + np.arange(n)] = 1.0
+        # The fixed start states differentiated too (columns after the unknowns).
+        D0[list(self.start_columns), self.n_unknowns + np.arange(len(self.start_columns))] = 1.0
 
         def unit(j):
             e = np.zeros(N)
@@ -1780,6 +1842,7 @@ class MultiArcShooting(SingleShooting):
 
         # segments: (kind, c, t_start, t_end, z_start, frozen flags, propagation)
         rows, grads, segments = [], [], []
+        limit_rows = []
         z, D, t, dt = z0, D0, self.t0, np.zeros(N)
         flags = dict(self.frozen)
         arcs = list(zip(self.arcs, self._arc_slices))
@@ -1828,6 +1891,8 @@ class MultiArcShooting(SingleShooting):
             if kind == "touch" and q == 1:
                 raise ShootingError("an order-1 touch needs the event evaluator", "other")
             for i in range(2 if kind == "touch" else q):
+                if i == 0:
+                    limit_rows.append((len(rows), c))
                 rows.append(Nv[i])
                 grads.append(Nt[i] * d_in + Nx[i] @ D[:n] if jac else None)
             # The costate jump at the entry (or the touch).
@@ -1870,6 +1935,7 @@ class MultiArcShooting(SingleShooting):
         zf = r["z"]
 
         R = np.concatenate([k.residual(z0, zf, nu, tf, p)[self._rows], rows])
+        self.limit_rows = [(len(self._rows) + i, c_) for i, c_ in limit_rows]
         if not jac:
             return R, None, segments
         Jb = k.residual_jacobian(z0, zf, nu, tf, p)

@@ -539,6 +539,11 @@ class Homotopy:
         #: Rule R99: a step whose guess converged and overshot an event is shortened
         #: without trying its other guesses.
         self.one_converged = False
+        #: Rule R100: the continuation from a neighbour predicts each step from exact
+        #: tangents in the parameters, dv/ds = -J^-1 dR/dp dp/ds (single shooting's
+        #: generated sensitivities), Hermite through the last two answers, before the
+        #: secant.
+        self.neighbour_tangents = False
         #: The exact solve starts with Newton steps (fresh Jacobians) from the path
         #: solution, and falls back to MINPACK only if they do not reach the tolerance.
         self.exact_newton = True
@@ -1491,7 +1496,67 @@ class Homotopy:
         out.params = p
         return out
 
-    def _exact_tangent(self, shoot, v, dle, doff, offset_step=1e-4):
+    def _offset_rows(self, shoot, v, zf, doff, n_rows):
+        """``dR/d off . doff`` of the multi-arc residual at ``v`` (Lemma OF), from the
+        evaluation that set ``shoot.limit_rows`` and ended at ``zf``; no integration.
+
+        The regularized limit is ``g_c - off_c``, its penalty weight is zero in the exact
+        problem, and a riding arc follows ``g_c^(q) = 0``, so neither the flow nor the
+        multipliers move with the offsets: only the rows holding ``g_c - off_c`` itself
+        (an entry's or a touch's first tangency row), with coefficient -1, and the
+        boundary kernel's rows, through its ``dR/dp``."""
+        x0, lam0, nu, tf = shoot.unpack(np.asarray(v, dtype=float))
+        p = np.asarray(shoot.params, dtype=float)
+        Rp = shoot.kernels.residual_jacobian(np.concatenate([x0, lam0]), zf, nu, tf,
+                                             p)["p"][shoot._rows]
+        out = np.zeros(n_rows)
+        out[:len(Rp)] = Rp[:, len(p) - self.nc:] @ doff
+        for r, c in shoot.limit_rows:
+            out[r] -= doff[c]
+        return out
+
+    def _route_rows(self, shoot, v, dle, doff, R, J, zf):
+        """``dR/ds`` of ``shoot``'s residual at ``v`` along a route that moves ``log10 w``
+        by ``dle`` and the offsets by ``doff`` per unit ``s``, exact, from the evaluation
+        that gave ``R``, ``J`` and the final state ``zf``: no integration.
+
+        The weight's part is Lemma WS (3), ``w dR/dw = -(J P v + c)``. It is exact at a
+        solution; off one (Newton's iterates) its error is ``W' R``, of the order of the
+        residual, which keeps Newton's rate. The offsets' part is Lemma OF. Raises
+        ``ValueError`` where Lemma WS does not apply (``dle`` without a scaling weight)."""
+        k = shoot.kernels
+        v = np.asarray(v, dtype=float)
+        doff = np.asarray(doff, dtype=float)
+        n = k.N_STATES
+        if dle and not getattr(self, "weight_scales", False):
+            raise ValueError("Lemma WS does not apply: the weight does not scale out")
+        out = np.zeros(len(R))
+        if dle:
+            x0, lam0, nu, tf = shoot.unpack(v)
+            p = np.array(shoot.params, dtype=float)
+            iw = len(self.params)
+
+            def bound(a):
+                pa = p.copy()
+                pa[iw] *= a
+                za = np.array(zf, dtype=float)
+                za[n:] *= a
+                return np.asarray(k.residual(np.concatenate([x0, a * lam0]), za,
+                                             a * np.asarray(nu), tf, pa),
+                                  dtype=float)[shoot._rows]
+            c = np.zeros(len(R))
+            cb = 2.0 * bound(1.0) - bound(2.0)
+            c[:len(cb)] = cb
+            mask = self._costate_mask(shoot)
+            # dR/ds of the weight, per decade: -ln 10 (J P v + c).
+            out -= np.log(10.0) * dle * (J @ (mask * v) + c)
+        if np.any(doff != 0.0) and isinstance(shoot, MultiArcShooting):
+            # Lemma OF: the offsets enter only the rows holding a limit's value,
+            # g_c - off_c, and the boundary kernel's own rows.
+            out += self._offset_rows(shoot, v, zf, doff, len(R))
+        return out
+
+    def _exact_tangent(self, shoot, v, dle, doff):
         """Rule R95: ``dv/ds`` at the solution ``v`` of ``shoot`` along a leg that moves
         ``log10 w`` by ``dle`` and the offsets by ``doff``; None where it cannot.
 
@@ -1501,50 +1566,24 @@ class Homotopy:
         ``c`` (H(t_f)'s 1 of the minimum time), so at a solution ``w dR/dw = -(J P v + c)``
         and ``dv/d log10 w = ln 10 (P v + J^{-1} c)``; ``c = 2 R_b(1) - R_b(2)`` of the
         boundary kernel at the costates scaled by 1 and 2 (the flow of the states is the
-        same: no integration). The offsets move only the limits' values, not the flow
-        (the penalties are off, and riding follows ``g^(q)``), so their part is the
-        difference of two residuals at one ``v`` whose integrations agree step for
-        step: exact but for the held events' times, which move with them."""
-        k = shoot.kernels
+        same: no integration). The offsets' part is exact by Lemma OF
+        (:meth:`_offset_rows`): they move only the rows holding a limit's value, with
+        coefficient -1, and the boundary kernel's rows; no integration either."""
         v = np.asarray(v, dtype=float)
         doff = np.asarray(doff, dtype=float)
-        n = k.N_STATES
         if dle and not getattr(self, "weight_scales", False):
             return None
         try:
             if isinstance(shoot, MultiArcShooting):
                 R, J, segs = shoot._evaluate(v, jac=True)
                 zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+                # Kept for the margins' rates at this solution (R64, Lemma MR).
+                self._jac_eval = (shoot.memo_key(v), segs, list(shoot.segment_starts))
             else:
                 R, J = shoot.residual_jacobian(v)
                 x0, lam0, _, tf = shoot.unpack(v)
                 zf = np.asarray(shoot._propagate(np.concatenate([x0, lam0]), tf, stm=False)["z"])
-            rhs = np.zeros(len(R))
-            if dle:
-                x0, lam0, nu, tf = shoot.unpack(v)
-                p = np.array(shoot.params, dtype=float)
-                iw = len(self.params)
-
-                def bound(a):
-                    pa = p.copy()
-                    pa[iw] *= a
-                    za = zf.copy()
-                    za[n:] *= a
-                    return np.asarray(k.residual(np.concatenate([x0, a * lam0]), za,
-                                                 a * np.asarray(nu), tf, pa),
-                                      dtype=float)[shoot._rows]
-                c = np.zeros(len(R))
-                cb = 2.0 * bound(1.0) - bound(2.0)
-                c[:len(cb)] = cb
-                mask = self._costate_mask(shoot)
-                # -dR/ds of the weight, per decade: ln 10 (J P v + c).
-                rhs += np.log(10.0) * dle * (J @ (mask * v) + c)
-            if np.any(doff != 0.0) and isinstance(shoot, MultiArcShooting):
-                # The Jacobian's own evaluation integrates with the sensitivities in its
-                # error control: its residual differs from a plain one by the tolerance,
-                # far below a step of offset_step in the offsets.
-                b = self._moved(shoot, 0.0, offset_step * doff).residual(v)
-                rhs -= (np.asarray(b) - np.asarray(R)) / offset_step
+            rhs = -self._route_rows(shoot, v, dle, doff, R, J, zf)
             try:
                 t = np.linalg.solve(J, rhs)
             except np.linalg.LinAlgError:
@@ -1593,27 +1632,17 @@ class Homotopy:
 
     def _sample_segments(self, shoot, v, n_points):
         """``_free_samples`` for a multi-arc structure, without reuse."""
-        k = shoot.kernels
         _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
         span = segs[-1][3] - shoot.t0
         out = []
         for kind, aid, ta, tb, za, flags, _ in segs:
-            m = max(int(n_points * (tb - ta) / span), 3)
-            if kind is None:
-                tr = k.trajectory(ta, za, tb, shoot.params, n_points=m, constraint_events=False,
-                                  arc=shoot._free_arc(ta, za, flags), frozen=sorted(flags),
-                                  **self.options)
-                out.append((tr["t"], tr["g"], ()))
-            elif kind == "boundary":
-                ts, zs = sample_segment(k.BoundaryDynamics(aid, shoot.params), ta, tb, za, m,
-                                        method="DOP853", rtol=self.options["rtol"],
-                                        atol=self.options["atol"])
-                g = np.array([k.constraint(ti, zi, shoot.params)
-                              for ti, zi in zip(ts, zs)]).reshape(len(ts), -1)
-                out.append((ts, g, tuple(k.arc_constraints(aid))))
+            sample = self._segment_sample(shoot, kind, aid, ta, tb, za, flags,
+                                          max(int(n_points * (tb - ta) / span), 3))
+            if sample is not None:
+                out.append(sample)
         return out
 
-    def _birth_fraction(self, shoot, v, overshoot, scale, target=2e-4):
+    def _birth_fraction(self, shoot, v, overshoot, scale, target=2e-4, exact=None, span=None):
         """Rule R16: the fraction of an overshooting step at which the first limit's
         peak excess reaches ``target`` (relative to ``scale``), by a secant between the
         consistent solution ``v`` and the overshooting one, or None.
@@ -1621,7 +1650,11 @@ class Homotopy:
         Before a birth the structure is fixed, and the peak excess is a C^1 function of
         the route parameter with derivative the explicit one at the peak (Lemma N), so
         the secant puts the step within O(ds^2) of the birth. Only the step length
-        changes; the step is solved and judged as any other."""
+        changes; the step is solved and judged as any other.
+
+        With ``exact`` (:meth:`_margin_rates` at ``v``, R95) and the step's ``span`` in the
+        route parameter, the margin's exact rate at the start joins the two values: the
+        quadratic through the start's value and slope and the end's value, within O(ds^3)."""
         if not overshoot:
             return None
         try:
@@ -1637,13 +1670,24 @@ class Homotopy:
             if not p1 > target > p0:
                 continue
             theta = (target - p0) / (p1 - p0)
+            if exact is not None and span and np.isfinite(exact[1][c]):
+                # q(theta) = p0 + b theta + a theta^2 with q'(0) = b, q(1) = p1.
+                b = float(exact[1][c]) * span / scale[c]
+                a = p1 - p0 - b
+                roots = np.roots([a, b, p0 - target]) if abs(a) > 1e-14 else (
+                    [(target - p0) / b] if b else [])
+                inside = [float(r.real) for r in np.atleast_1d(roots)
+                          if abs(complex(r).imag) < 1e-12 and 0.0 < r.real < 1.0]
+                if inside:
+                    theta = min(inside)
             best = theta if best is None else min(best, theta)
         return None if best is None else float(np.clip(best, 0.05, 0.9))
 
     def _densities(self, shoot, v, n_points=801):
         """Per order-1 boundary arc, its measure's density along it:
-        ``[(c, t, eta, rise, mu_max)]``, with ``eta = -dmu/dt`` at the midpoints ``t``
-        of the samples of ``mu`` on the arc (Lemma H: ``mu(t) = int_t^{t_out} eta``),
+        ``[(c, t, eta, rise, mu_max)]``, with ``eta = -dmu/dt`` at the samples ``t`` on
+        the arc, exact from the multiplier's generated gradient on the riding flow
+        (Lemma H: ``mu(t) = int_t^{t_out} eta``),
         and ``rise`` the largest rise of ``mu`` along it (0 when ``eta >= 0``)."""
         if not isinstance(shoot, MultiArcShooting):
             return []
@@ -1657,7 +1701,7 @@ class Homotopy:
             on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
             if len(on) < 3:
                 continue
-            mu = np.empty(len(on))
+            mu, eta = np.empty(len(on)), np.empty(len(on))
             arc_ids = tr["arc"][on]
             for aid in np.unique(arc_ids):
                 sel = arc_ids == aid
@@ -1665,15 +1709,19 @@ class Homotopy:
                 M = k.boundary_multiplier_batch(int(aid), tr["t"][rows], tr["z"][rows], p)
                 col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(int(aid))).index(c)
                 mu[sel] = M[:, col]
+                # eta = -dmu/dt along the riding flow, exactly: the multiplier's own
+                # gradient (generated with it) on the arc's dynamics.
+                eta[sel] = -k.boundary_multiplier_rate_batch(int(aid), tr["t"][rows], tr["z"][rows],
+                                                             p)[:, col]
             t = tr["t"][on]
             dt = np.diff(t)
             keep = dt > 0
-            eta = -np.diff(mu)[keep] / dt[keep]
             # The rise of the continuous part of mu: a jump between two samples at one
             # time (another limit's junction) is not the density's doing.
             cont = np.concatenate([[0.0], np.cumsum(np.diff(mu)[keep])])
             rise = float(np.max(cont - np.minimum.accumulate(cont)))
-            out.append((c, 0.5 * (t[1:] + t[:-1])[keep], eta, rise, float(np.abs(mu).max())))
+            first = np.concatenate([[True], keep])       # one sample per time
+            out.append((c, t[first], eta[first], rise, float(np.abs(mu).max())))
         return out
 
     def _split_fraction(self, shoot0, v0, shoot1, v1, too_far=1e-3, target=0.1):
@@ -1748,6 +1796,159 @@ class Homotopy:
                     continue
                 out[c] = max(out[c], float(g[:, c].max()))
         return out
+
+    def _margin_rates(self, shoot, v, arcs, tangent, dle, doff, n_points=801):
+        """Per limit, its margin (its largest ``g`` off its arcs, as :meth:`_margins`) and
+        the margin's exact rate along the route, ``(m, rate)``; ``rate`` is NaN where it
+        cannot be had, and None is returned where nothing can.
+
+        ``tangent`` is ``dv/ds`` (R95's), on a leg that moves ``log10 w`` by ``dle`` and
+        the offsets by ``doff`` per unit ``s``. At the peak time ``t*`` the margin's rate
+        is ``g_x(z*) dx*/ds - doff_c`` (the envelope theorem: ``dg/dt = 0`` there, so the
+        peak's own motion drops out). ``dx*/ds`` is the sensitivity at ``t*``, integrated
+        from its segment's start: ``D* (t - ln 10 dle P v)``, the weight's part by Lemma WS
+        (scaling the multipliers and ``w`` together leaves the states' flow unchanged), the
+        offsets' by Lemma OF (they do not move the flow). One evaluation with the
+        Jacobian, and one more integration of the segments that hold a peak, up to it."""
+        if not isinstance(shoot, MultiArcShooting) or tangent is None:
+            return None
+        if dle and not getattr(self, "weight_scales", False):
+            return None
+        k, p = shoot.kernels, shoot.params
+        n = k.N_STATES
+        v = np.asarray(v, dtype=float)
+        doff = np.asarray(doff, dtype=float)
+        direction = np.asarray(tangent, dtype=float)
+        if dle:
+            direction = direction - np.log(10.0) * dle * (self._costate_mask(shoot) * v)
+        # The evaluation with the Jacobian: R95's own at this solution when it is the last.
+        key = shoot.memo_key(v)
+        last = getattr(self, "_jac_eval", None)
+        if last is not None and last[0] == key:
+            segs, starts = last[1], last[2]
+        else:
+            _, _, segs = shoot._evaluate(v, jac=True)
+            starts = list(shoot.segment_starts)
+        if len(starts) != len(segs):
+            return None
+        own = {c for _, c in arcs}
+        T = segs[-1][3] - shoot.t0
+        tiny = 1e-12 * max(T, 1.0)
+        # The peak of each limit off its arcs, on the samples the checks take (memoized).
+        peaks = {}
+        for ts, g, active in self._free_samples(shoot, v, n_points):
+            for c in range(self.nc):
+                if c in active or c in own or not len(g):
+                    continue
+                i = int(np.argmax(g[:, c]))
+                if c not in peaks or g[i, c] > peaks[c][0]:
+                    where = 0 if i == 0 else 2 if i == len(ts) - 1 else 1
+                    t_hat = float(ts[i])
+                    if where == 1:
+                        t_hat = _vertex(ts[i - 1:i + 2], g[i - 1:i + 2, c])
+                    peaks[c] = (float(g[i, c]), t_hat, where, set(active))
+        # Each peak's segment of the evaluation: the one that holds its time and rides
+        # its samples' limits (at an end, the one that ends or starts there).
+        def held(kind, aid):
+            return set(k.arc_constraints(aid)) if kind == "boundary" else set()
+
+        for c, (gmax, t_hat, where, active) in list(peaks.items()):
+            found = None
+            for j, (kind, aid, ta, tb, *_rest) in enumerate(segs):
+                if kind not in (None, "boundary") or held(kind, aid) != active:
+                    continue
+                if (where == 0 and abs(ta - t_hat) <= tiny or where == 2 and abs(tb - t_hat) <= tiny
+                        or where == 1 and ta - tiny <= t_hat <= tb + tiny):
+                    found = j
+                    break
+            if found is None and where != 1:
+                # An end sample short of its event: the sample itself, inside a segment.
+                for j, (kind, aid, ta, tb, *_rest) in enumerate(segs):
+                    if (kind in (None, "boundary") and held(kind, aid) == active
+                            and ta - tiny <= t_hat <= tb + tiny):
+                        found, where = j, 3
+                        break
+            if found is None:
+                del peaks[c]
+            else:
+                peaks[c] = (gmax, found, t_hat, where)
+        m = np.full(self.nc, -np.inf)
+        rate = np.full(self.nc, np.nan)
+        by_segment = {}
+        for c, (gmax, j, t_star, where) in peaks.items():
+            m[c] = gmax
+            by_segment.setdefault(j, []).append((where, t_star, c))
+        N = len(v)
+        for j, items in by_segment.items():
+            kind, aid, ta, tb, za, flags, _ = segs[j]
+            D, dt, dt_end = starts[j]
+            if D is None:
+                continue
+            # A peak inside the segment is a stationary point of g (the envelope theorem):
+            # its time is held. A peak at the segment's start or end is at an event and
+            # moves with it: the sensitivity there is the moving end's (dt/dv of the end).
+            t_cur, z_cur, D_cur, dt_cur = ta, np.asarray(za, dtype=float), D, dt
+            order = {0: 0, 2: 2}                 # the start first, the end last, by time
+            for where, t_star, c in sorted(items, key=lambda it: (order.get(it[0], 1), it[1])):
+                if (where in (1, 3) and t_star > t_cur) or (where == 2 and dt_cur is not dt_end):
+                    t_to, d_to = (tb, dt_end) if where == 2 else (t_star, np.zeros(N))
+                    try:
+                        r, D_cur = shoot._segment(kind, aid, t_cur, dt_cur, z_cur, D_cur, t_to,
+                                                  d_to, True, False, flags or {})
+                    except _FAILURES:
+                        break
+                    t_cur, z_cur, dt_cur = t_to, np.asarray(r["z"], dtype=float), d_to
+                gx = np.asarray(k.tangency_first(c, t_cur, z_cur, p)[1], dtype=float)[0]
+                rate[c] = float(gx @ (np.asarray(D_cur)[:n] @ direction)) - doff[c]
+                if where == 1:
+                    # From the vertex to the peak by one exact Newton step on dg/dt = 0
+                    # (the generated rates): the value to second order, and the rate
+                    # moved by delta d(dg/dt)/ds, with d(dg/dt)/ds = (dg/dt)_z D direction.
+                    # The weight's part holds too: dg/dt is unchanged when the costates
+                    # and w scale together (Lemma WS), which cancels its own w-dependence.
+                    try:
+                        m[c], delta, gdz = self._peak_value(shoot, kind, aid, c, t_cur, z_cur,
+                                                            flags)
+                        rate[c] += delta * float(gdz @ (np.asarray(D_cur) @ direction))
+                    except _FAILURES:
+                        pass
+        return m, rate
+
+    def _peak_value(self, shoot, kind, aid, c, t, z, flags):
+        """``(g_c at its peak near (t, z), delta, d(dg/dt)/dz)``: one Newton step on
+        ``gd = dg/dt = 0``, ``delta = -gd / gdd``, and the value to second order,
+        ``g + gd delta / 2``, with ``gdd = d^2g/dt^2`` along the segment's flow, exact
+        from the generated rates (no step where the curvature is not negative)."""
+        k, p = shoot.kernels, shoot.params
+        arc = aid if kind == "boundary" else None
+        gd, gt, gz = shoot._rate_of(c, arc, t, z, flags or {}, grad=True)
+        if arc is None:
+            F = (k.rhs_arc(t, z, p, shoot._free_arc(t, z, flags or {})) if k.N_MODES
+                 else k.rhs(t, z, p))
+        else:
+            F = k.boundary_rhs(arc, t, z, p)
+        gdd = float(gt + np.asarray(gz, dtype=float) @ np.asarray(F, dtype=float))
+        g = float(np.atleast_1d(k.constraint(t, z, p))[c])
+        delta = -gd / gdd if gdd < 0.0 else 0.0
+        return g + 0.5 * gd * delta, delta, np.asarray(gz, dtype=float)
+
+    def _segment_sample(self, shoot, kind, aid, ta, tb, za, flags, m):
+        """``(t, g, active)`` at ``m`` points of one segment of a multi-arc evaluation (None
+        for a singular arc), as :meth:`_sample_segments` samples it."""
+        k = shoot.kernels
+        if kind is None:
+            tr = k.trajectory(ta, za, tb, shoot.params, n_points=m, constraint_events=False,
+                              arc=shoot._free_arc(ta, za, flags), frozen=sorted(flags),
+                              **self.options)
+            return tr["t"], tr["g"], ()
+        if kind == "boundary":
+            ts, zs = sample_segment(k.BoundaryDynamics(aid, shoot.params), ta, tb, za, m,
+                                    method="DOP853", rtol=self.options["rtol"],
+                                    atol=self.options["atol"])
+            g = np.array([k.constraint(ti, zi, shoot.params)
+                          for ti, zi in zip(ts, zs)]).reshape(len(ts), -1)
+            return ts, g, tuple(k.arc_constraints(aid))
+        return None
 
     def _free_violations(self, shoot, v, scale, floor=None):
         """``[(c, start, end, peak)]``: where each limit is violated while it is not ridden
@@ -2562,18 +2763,24 @@ class Homotopy:
         v = np.asarray(v, dtype=float)
         dle, doff = direction
         p0 = shoot.params
+        R, J, segs = shoot._evaluate(v, jac=True)
+        try:
+            # dR/ds exact (Lemmas WS and OF), from this evaluation.
+            Rs = self._route_rows(shoot, v, dle, np.asarray(doff, dtype=float), R, J,
+                                  np.asarray(segs[-1][-1]["z"], dtype=float))
+        except ValueError:
+            # The smoothing weight of a bang-bang problem does not scale out (no Lemma
+            # WS): a central difference of the residual.
+            def residual_at(sign):
+                shoot.params = np.asarray(self.regularized_params(
+                    self._eps_at(le + sign * h * dle), np.zeros(self.nc), off + sign * h * doff),
+                    dtype=float)
+                try:
+                    return shoot.residual(v)
+                finally:
+                    shoot.params = p0
 
-        def residual_at(sign):
-            shoot.params = np.asarray(self.regularized_params(
-                self._eps_at(le + sign * h * dle), np.zeros(self.nc), off + sign * h * doff),
-                dtype=float)
-            try:
-                return shoot.residual(v)
-            finally:
-                shoot.params = p0
-
-        Rs = (residual_at(1.0) - residual_at(-1.0)) / (2 * h)
-        _, J = shoot.residual_jacobian(v)
+            Rs = (residual_at(1.0) - residual_at(-1.0)) / (2 * h)
         rows = 1.0 / np.maximum(np.abs(J).max(axis=1), 1e-300)
         A = J * rows[:, None]
         cols = 1.0 / np.maximum(np.abs(A).max(axis=0), 1e-300)
@@ -2905,14 +3112,26 @@ class Homotopy:
             return np.asarray(self.regularized_params(self._eps_at(le), np.zeros(self.nc), off),
                               dtype=float)
 
+        # The route's line: point(s) is linear in s, so its direction is the difference
+        # of two points.
+        (le_a, off_a), (le_b, off_b) = point(0.0), point(1.0)
+        dle, doff = le_b - le_a, np.asarray(off_b, dtype=float) - np.asarray(off_a, dtype=float)
+
         def resid(x, jac):
             shoot.params = params(x[-1])
+            col = None
             if jac:
-                R, J = shoot.residual_jacobian(x[:-1])
+                R, J, segs = shoot._evaluate(x[:-1], jac=True)
+                try:
+                    # dR/ds exact (Lemmas WS and OF): no integration.
+                    col = self._route_rows(shoot, x[:-1], dle, doff, R, J,
+                                           np.asarray(segs[-1][-1]["z"], dtype=float))
+                except ValueError:
+                    col = None
             else:
                 R, J = shoot.residual(x[:-1]), None
             row = x[sl.start + 1] - x[sl.start] - target
-            return np.append(R, row), J
+            return np.append(R, row), J, col
 
         if guess is not None:
             x = np.append(np.asarray(guess[0], dtype=float), float(guess[1]))
@@ -2922,17 +3141,19 @@ class Homotopy:
         x[sl.start], x[sl.start + 1] = mid - 0.5 * target, mid + 0.5 * target
         try:
             for _ in range(iterations):
-                R, J = resid(x, True)
+                R, J, col = resid(x, True)
                 err = float(np.linalg.norm(R))
                 if not np.isfinite(err):
                     return None
                 if err < tol:
                     break
-                h = 1e-7 * max(1.0, abs(x[-1]))
-                xs = x.copy()
-                xs[-1] += h
-                Rs, _ = resid(xs, False)
-                col = (Rs[:-1] - R[:-1]) / h
+                if col is None:
+                    # The smoothing weight of a bang-bang problem (no Lemma WS): the
+                    # column by a difference.
+                    h = 1e-7 * max(1.0, abs(x[-1]))
+                    xs = x.copy()
+                    xs[-1] += h
+                    col = (resid(xs, False)[0][:-1] - R[:-1]) / h
                 n = len(x) - 1
                 A = np.zeros((n + 1, n + 1))
                 A[:n, :n] = J
@@ -2942,7 +3163,7 @@ class Homotopy:
                 step = 1.0
                 for _ in range(6):
                     try:
-                        Rt, _ = resid(x + step * dx, False)
+                        Rt = resid(x + step * dx, False)[0]
                         if np.linalg.norm(Rt) < (1 - 0.25 * step) * err:
                             break
                     except _FAILURES:
@@ -3218,7 +3439,17 @@ class Homotopy:
                                    + values[i + 1:]))
         if self.split_normal_form:
             c_split = arcs[i][1]
-            gap = self._split_gap(t_on, mu_on, self._split_weights(shoot, tr, on_idx, c_split))
+            on_idx = np.asarray(on_idx)
+            eta_on = np.empty(len(on_idx))
+            ids = tr["arc"][on_idx]
+            for aid in np.unique(ids):
+                sel = ids == aid
+                col = (0 if aid < k.N_CONSTRAINTS
+                       else list(k.arc_constraints(int(aid))).index(c_split))
+                eta_on[sel] = -k.boundary_multiplier_rate_batch(
+                    int(aid), tr["t"][on_idx[sel]], tr["z"][on_idx[sel]], p)[:, col]
+            gap = self._split_gap(t_on, mu_on, self._split_weights(shoot, tr, on_idx, c_split),
+                                  eta=eta_on)
             if gap is not None and a < gap[0] < gap[1] < b:
                 # Rule R27: the gap of Lemma E3's moment conditions, offered first.
                 self.diagnostics.fired("R27")
@@ -3332,10 +3563,12 @@ class Homotopy:
         return out
 
     @staticmethod
-    def _split_gap(t, mu, D=None):
+    def _split_gap(t, mu, D=None, eta=None):
         """Rule R27: the free gap of a split (Lemma E3), ``(a, b, level)`` or None.
 
-        ``mu`` is the arc's multiplier at the times ``t``. Released on ``[a, b]``,
+        ``mu`` is the arc's multiplier at the times ``t``, and ``eta`` its density
+        ``-dmu/dt`` there (exact, from the multiplier's gradient; differenced from ``mu``
+        when not given). Released on ``[a, b]``,
         the limit moves at ``dg/dt = D (mu - mu(a))`` to leading order, and it must
         return to its level tangentially. So the gap's ends satisfy:
         - ``mu(a) = mu(b)``, the level;
@@ -3352,7 +3585,7 @@ class Homotopy:
         D = np.ones_like(t) if D is None else np.asarray(D, float)[keep]
         if len(t) < 5:
             return None
-        eta = -np.gradient(mu, t)
+        eta = -np.gradient(mu, t) if eta is None else np.asarray(eta, float)[keep]
         j = int(np.argmin(eta))
         if not eta[j] < 0:
             return None
@@ -3798,8 +4031,20 @@ class Homotopy:
                 located = None
                 if (done is None and self.locate_births
                         and outcome == "settle failed: violation too large"):
+                    exact = None
+                    if getattr(self, "exact_tangents", False):
+                        # The margins' exact rates at the step's start (R95's tangent).
+                        dle_ = target_le - le0
+                        doff_ = np.asarray(target_off, dtype=float) - off_start
+                        try:
+                            tan = self._exact_tangent(sh0, v0, dle_, doff_)
+                            exact = self._margin_rates(sh0, v0, self._arcs_of(sh0, v0)[0], tan,
+                                                       dle_, doff_)
+                        except _FAILURES:
+                            exact = None
                     located = self._birth_fraction(sh0, v0, state.get("overshoot"), scale,
-                                                   target=0.2 * self.locate_tol)
+                                                   target=0.2 * self.locate_tol, exact=exact,
+                                                   span=f - frac)
                 if done is None:
                     ctx.f, ctx.ds, ctx.outcome, ctx.located = f, ds, outcome, located
                     ctx.theta_far, ctx.sh0, ctx.state = theta_far, sh0, state
@@ -4636,6 +4881,25 @@ class Homotopy:
                 return self._multi_arc(kx, px, arcs, max_nfev=self.attempt_nfev, **self.options)
             return SingleShooting(kx, px, **self.options)
 
+        # Rule R100: the exact tangent in the parameters at an answer of one arc. The
+        # kernels' parameters are affine in the problem's, so their rate is constant.
+        exact = getattr(self, "neighbour_tangents", False) and not arcs
+        if exact:
+            self.params = p0
+            q0 = np.asarray(self.exact_params(), dtype=float)
+            self.params = p1
+            dq = np.asarray(self.exact_params(), dtype=float) - q0
+
+        def tangent_at(s, w):
+            try:
+                _, J_, Rp = shooting_at(s).parameter_jacobian(w)
+                t_ = -np.linalg.solve(J_, Rp @ dq)
+            except (np.linalg.LinAlgError, *_FAILURES):
+                return None
+            return t_ if np.all(np.isfinite(t_)) else None
+
+        tan, tan_prev = (tangent_at(0.0, v) if exact else None), None
+
         try:
             while sigma < 1.0:
                 if self._solve_end is not None and time.perf_counter() > self._solve_end:
@@ -4646,6 +4910,14 @@ class Homotopy:
                 # costates, grow by much more than Newton's radius at one step.
                 guesses = [v] if prev is None else [
                     v + (v - prev[1]) * (s - sigma) / (sigma - prev[0])]
+                if tan is not None:
+                    # R100: the cubic Hermite through the last two answers and their exact
+                    # tangents (O(h^4)), or the Euler step from the first (O(h^2)).
+                    if prev is not None and tan_prev is not None:
+                        guesses.insert(0, _hermite(prev[0], prev[1], tan_prev, sigma, v, tan, s))
+                    else:
+                        guesses.insert(0, v + (s - sigma) * tan)
+                    self.diagnostics.fired("R100")
                 if prev is not None and kx.N_SWITCHING:
                     # A switch pair born or dying inside the step bends the path: the
                     # secant through answers with other switching misleads, the last
@@ -4667,6 +4939,8 @@ class Homotopy:
                 if sol is not None and sol.success:
                     prev = (sigma, v)
                     sigma, v, steps = s, sol.v, steps + 1
+                    if exact:
+                        tan_prev, tan = tan, tangent_at(sigma, v)
                     self._detail(f"from the neighbour: {sigma:.4f} after {steps} steps, "
                                  f"{time.perf_counter() - began:.1f} s")
                     ds = min(2 * ds, 1.0)
@@ -4721,6 +4995,27 @@ class Homotopy:
             else:
                 out.append(("singular", name, *sides))
         return tuple(out)
+
+
+def _hermite(s0, v0, t0, s1, v1, t1, s):
+    """The cubic Hermite through ``(s0, v0)`` and ``(s1, v1)`` with tangents ``t0``, ``t1``,
+    at ``s`` (beyond ``s1``: an extrapolation, with error O(h^4))."""
+    hh = s1 - s0
+    tau = (s - s0) / hh
+    h00, h10 = 2 * tau ** 3 - 3 * tau ** 2 + 1, tau ** 3 - 2 * tau ** 2 + tau
+    h01, h11 = -2 * tau ** 3 + 3 * tau ** 2, tau ** 3 - tau ** 2
+    return h00 * v0 + h10 * hh * t0 + h01 * v1 + h11 * hh * t1
+
+
+def _vertex(t, g):
+    """The time of the vertex of the parabola through three samples ``(t, g)`` (the middle
+    one the largest), kept between the outer two."""
+    (t0, t1, t2), (g0, g1, g2) = (float(x) for x in t), (float(x) for x in g)
+    den = (t1 - t0) * (g1 - g2) - (t1 - t2) * (g1 - g0)
+    if den == 0.0:
+        return t1
+    num = (t1 - t0) ** 2 * (g1 - g2) - (t1 - t2) ** 2 * (g1 - g0)
+    return float(np.clip(t1 - 0.5 * num / den, t0, t2))
 
 
 def _newton(system, guess, tol, steps=10, accept=0.0):

@@ -67,20 +67,19 @@ ends (R72). The census runs its
 cases in its main process, so the routes are the only other processes. Each case has 60 s in all (`--cap 60`, the reversed problem
 included); a case that takes longer counts as unsolved.
 
-112 of the 117 cases solve, all under 60 s, and 96 of them under 5 s. The mean solve time
-of the solved cases is 3.937 s. Every one of the 27 position-limit cases solves, 20 of
+115 of the 117 cases solve, all under 60 s, and 93 of them under 5 s. The mean solve time
+of the solved cases is 5.025 s. Every one of the 27 position-limit cases solves, 19 of
 them under 5 s; on the page of 2026-11-25, 26 solved, and every one touches the position
-limits it was given (Observation O8). Of the 90 older cases 85 solve, 76 under 5 s. Vgoal
-0 and vgoal 3 at 70% and vrest 4 are left (Observation O13), and goal 4 and vgoal 4 at 70%
-(Observation O16). Times are
+limits it was given (Observation O8). Of the 90 older cases 88 solve, 74 under 5 s. Vgoal
+0 and vgoal 3 at 70% are the two left (Observation O13). Times are
 wall-clock seconds per case, to the millisecond.
 
 The 45 obstacle cases, in the same configuration on the same machine: 42 solve, all under
-60 s, and 21 under 5 s, with a mean of 6.013 s. With them the page has 154 of 162 solved,
-117 under 5 s, with a mean of 4.503 s.
+60 s, and 21 under 5 s, with a mean of 6.024 s. With them the page has 157 of 162 solved,
+114 under 5 s, with a mean of 5.292 s.
 
-- **Walls:** 15 of 15, 7 under 5 s, with a mean of 8.9 s. **Blocks:** 14 of 15, 7 under
-  5 s, with a mean of 4.4 s. **Grazes:** 13 of 15, 7 under 5 s, with a mean of 4.5 s.
+- **Walls:** 15 of 15, 6 under 5 s, with a mean of 8.8 s. **Blocks:** 14 of 15, 8 under
+  5 s, with a mean of 4.8 s. **Grazes:** 13 of 15, 7 under 5 s, with a mean of 4.2 s.
   The three left are grazes 3 and 6 and block 6. Wall 11 now solves, in 23.9 s (R95).
   Graze 10 solves through the reversed problem (R4), as block 10 and wall 10 do.
 - The rest of this list is from the page of 2026-11-25, when walls solved 15 of 15 and
@@ -108,6 +107,19 @@ The 45 obstacle cases, in the same configuration on the same machine: 42 solve, 
 - **No motion passes through an obstacle.** A check of every solved answer at twenty
   times the page's sampling finds the deepest `g` at 9e-4, which is the rounding of the
   exported angles.
+
+The solver's derivatives are now exact where it had differences. The offsets' part of
+R95's tangent is a sparse vector, since they move only the rows holding a limit's value
+(Lemma OF), where a difference of residuals cost an integration a step. A riding
+arc's density is the multiplier's generated gradient on its flow, not a difference of
+samples. A limit's margin moves at the envelope theorem's rate at its peak (Lemma MR),
+which R64 and R16 use in place of secants. The route's column in R2's width step and
+Lemma X's rates are Lemmas WS and OF, and the anchors' Newton uses the kernels'
+gradients. Against the page before, the 162 cases have 157 solved against 154 and 114
+under 5 s against 117. The 154 solved on both take 729.3 s against 693.5 s. Goal 4 and
+vgoal 4 at 70% and vrest 4 now solve, in 32.0, 35.9 and 33.7 s, and nothing is lost.
+Of the 117 cases only vgoal 0 and vgoal 3 at 70% are left. Every answer is the same,
+but block 7's, 6 µs longer.
 
 The path steps now predict from exact tangents (R95, Lemma WS). With the costates and
 multipliers scaled by the secondary weight, the extremal field does not depend on it, so

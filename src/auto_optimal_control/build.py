@@ -241,6 +241,7 @@ class Kernels:
         self.source = source
         self.path = path
         self._initial_state_fn = None
+        self._start_gradients_fn = None
 
     def __getattr__(self, attr):
         if attr.startswith("_"):
@@ -280,6 +281,27 @@ class Kernels:
             self._initial_state_fn = sp.lambdify(list(self.system.params), exprs, modules="numpy")
         values = np.asarray(params, dtype=float).reshape(-1)
         return np.array(self._initial_state_fn(*values), dtype=float).reshape(len(self.system.states))
+
+    def start_gradients(self, params=()):
+        """``(dx0/dp (n, NP), dt0/dp (NP,), dtf/dp (NP,))``: how the fixed initial state and
+        the initial and (fixed) final times move with the parameters, from the symbolic
+        expressions (zero rows for free initial states; ``dtf/dp`` zero for a free final
+        time)."""
+        if self._start_gradients_fn is None:
+            problem = self.system.problem
+            ps = list(self.system.params)
+            t0 = sp.sympify(problem.initial_time)
+            rows = [sp.sympify(problem.initial_state[s]).subs(problem.time, t0)
+                    if s in problem.initial_state else sp.Integer(0) for s in self.system.states]
+            tf = sp.Integer(0) if self.FREE_FINAL_TIME else sp.sympify(problem.final_time)
+            exprs = ([[sp.diff(e, q) for q in ps] for e in rows], [sp.diff(t0, q) for q in ps],
+                     [sp.diff(tf, q) for q in ps])
+            self._start_gradients_fn = sp.lambdify(ps, exprs, modules="numpy")
+        n, NP = len(self.system.states), len(self.system.params)
+        values = np.asarray(params, dtype=float).reshape(-1)
+        X, T0, TF = self._start_gradients_fn(*values) if NP else ([[]] * n, [], [])
+        return (np.array(X, dtype=float).reshape(n, NP), np.array(T0, dtype=float).reshape(NP),
+                np.array(TF, dtype=float).reshape(NP))
 
     def z0(self, lam0, params=(), x0=None):
         """``[x0, lam0]``; ``x0`` defaults to the problem's fixed initial state."""
