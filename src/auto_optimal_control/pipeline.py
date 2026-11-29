@@ -275,9 +275,9 @@ class ExactTangentPredictor:
 class TangentPredictor:
     """Rule R93 (the implicit function theorem): with no earlier solution of this
     structure (the structure just changed), the Euler predictor along the tangent
-    ``dv/ds = -J^{-1} dR/ds``. ``J`` is the last solution's Jacobian; ``dR/ds`` is the
-    residual of the last solution at a point a little along the leg (one that still
-    propagates), divided by its distance. Its error is O(h^2), as the secant's."""
+    ``dv/ds = -J^{-1} dR/ds``, exact (R95's, Lemmas WS, OF and PM): ``J`` the last
+    solution's Jacobian and ``dR/ds`` its route derivative, no difference. Its error is
+    O(h^2), as the secant's."""
 
     name, hook, fires = "R93", PREDICT, False
 
@@ -289,34 +289,14 @@ class TangentPredictor:
             return None                    # the secant is there
         if not ctx.arcs or ctx.f - ctx.frac <= 0 or ctx.leg is None:
             return None
-        from .homotopy import _FAILURES
         from .shooting import MultiArcShooting
         sh0, v0 = ctx.sh0, ctx.v0
         if not isinstance(sh0, MultiArcShooting):
             return None
         le0, off0, le1, off1 = ctx.leg
-        try:
-            R0, J0 = sh0.residual_jacobian(v0)
-        except _FAILURES:
-            return None
-        entries, _ = h._mas_entries(*h._arcs_of(sh0, v0))
-        dh = 1e-3 * (ctx.f - ctx.frac)
-        for _ in range(4):
-            s1 = ctx.frac + dh
-            le = le0 + s1 * (le1 - le0)
-            off = off0 + s1 * (np.asarray(off1, dtype=float) - off0)
-            try:
-                R1 = h._smoothed(entries, h._eps_at(le), off).residual(v0)
-                break
-            except _FAILURES:
-                dh *= 0.1
-        else:
-            return None
-        try:
-            tangent = -np.linalg.lstsq(J0, (np.asarray(R1) - np.asarray(R0)) / dh, rcond=None)[0]
-        except np.linalg.LinAlgError:
-            return None
-        if not np.all(np.isfinite(tangent)):
+        tangent = h._exact_tangent(sh0, np.asarray(v0, dtype=float), le1 - le0,
+                                   np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
+        if tangent is None:
             return None
         h.diagnostics.fired("R93")
         return [v0 + (ctx.f - ctx.frac) * tangent]

@@ -22,6 +22,7 @@ cdef extern from "{{header}}" nogil:
     int P_rhs_arc "{{P}}rhs_arc"(double t, const double* z, const double* p, const int* arc, double* dz)
     int P_jac_arc "{{P}}jac_arc"(double t, const double* z, const double* p, const int* arc, double* A)
     int P_dfdp_arc "{{P}}dfdp_arc"(double t, const double* z, const double* p, const int* arc, double* B)
+    int P_dfdt_arc "{{P}}dfdt_arc"(double t, const double* z, const double* p, const int* arc, double* Ft)
     int P_stm_rhs "{{P}}stm_rhs"(double t, const double* y, const double* p, const int* arc, int with_p, double* dy)
     int P_stm_jump "{{P}}stm_jump"(int k, double t, double* y, const double* p, const int* arc, int with_p)
     int P_stm_sparse_rhs "{{P}}stm_sparse_rhs"(double t, const double* y, const double* p, const int* arc, double* dy)
@@ -44,10 +45,15 @@ cdef extern from "{{header}}" nogil:
     int P_b_multiplier "{{P}}boundary_multiplier"(int c, double t, const double* z, const double* p, double* mu)
     int P_b_multiplier_grad "{{P}}boundary_multiplier_grad"(int c, double t, const double* z, const double* p, double* Mt, double* Mz)
     int P_b_dfdp "{{P}}boundary_dfdp"(int c, double t, const double* z, const double* p, double* B)
+    int P_b_dfdt "{{P}}boundary_dfdt"(int c, double t, const double* z, const double* p, double* Ft)
     int P_b_stm_p_rhs "{{P}}boundary_stm_p_rhs"(int c, double t, const double* y, const double* p, double* dy)
     int P_b_tangency "{{P}}boundary_tangency"(int c, double t, const double* z, const double* p, double* N)
     int P_b_tangency_grad "{{P}}boundary_tangency_grad"(int c, double t, const double* z, const double* p, double* Nt, double* Nx)
     int P_b_tangency_hess "{{P}}boundary_tangency_hess"(int c, double t, const double* z, const double* p, double* Nxx, double* Nxt)
+    int P_b_tangency_pgrad "{{P}}boundary_tangency_pgrad"(int c, double t, const double* z, const double* p, double* Np, double* Nxp)
+    int P_hamiltonian_pgrad "{{P}}hamiltonian_pgrad"(double t, const double* z, const double* p, double* Hp)
+    int P_b_hamiltonian_pgrad "{{P}}boundary_hamiltonian_pgrad"(int c, double t, const double* z, const double* p, double* Hp)
+    int P_b_multiplier_pgrad "{{P}}boundary_multiplier_pgrad"(int c, double t, const double* z, const double* p, double* Mp)
     int P_s_rhs "{{P}}singular_rhs"(int k, double t, const double* z, const double* p, double* dz)
     int P_s_jac "{{P}}singular_jac"(int k, double t, const double* z, const double* p, double* A)
     int P_s_stm_rhs "{{P}}singular_stm_rhs"(int k, double t, const double* y, const double* p, double* dy)
@@ -58,6 +64,8 @@ cdef extern from "{{header}}" nogil:
     int P_s_junction "{{P}}singular_junction"(int k, double t, const double* z, const double* p, double* N)
     int P_s_junction_grad "{{P}}singular_junction_grad"(int k, double t, const double* z, const double* p, double* Nt, double* Nz)
     int P_control "{{P}}control"(double t, const double* z, const double* p, double* u)
+    int P_control_grad "{{P}}control_grad"(double t, const double* z, const double* p, double* Uz)
+    int P_constraint_accel "{{P}}constraint_accel"(int c, double t, const double* z, const double* p, double* a, double* az)
     int P_control_bounds "{{P}}control_bounds"(double t, const double* z, const double* p, double* lo, double* hi)
     int P_hamiltonian "{{P}}hamiltonian"(double t, const double* z, const double* p, double* H)
     int P_cost_rate "{{P}}cost_rate"(double t, const double* z, const double* p, double* L)
@@ -529,6 +537,17 @@ def rhs_arc(double t, z, params=None, arc=None):
     return out
 
 
+def dfdt(double t, z, params=None, arc=None):
+    """``dF/dt`` at fixed ``z`` on an arc, shape (NZ,): the flow's own time-dependence."""
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    cdef int[::1] av = _arc(arc)
+    out = np.zeros(NZ)
+    cdef double[::1] ov = out
+    _check(P_dfdt_arc(t, &zv[0], &pv[0], &av[0], &ov[0]), "dfdt")
+    return out
+
+
 def jacobian(double t, z, params=None, arc=None):
     """``dF/dz`` on an arc, shape (NZ, NZ)."""
     cdef double[::1] zv = _buffer(z, NZ, "z")
@@ -549,6 +568,29 @@ def dfdp(double t, z, params=None, arc=None):
     cdef double[::1] ov = out
     _check(P_dfdp_arc(t, &zv[0], &pv[0], &av[0], &ov[0]), "dfdp")
     return out[:NZ * NP].reshape(NZ, NP)
+
+
+def control_gradient(double t, z, params=None):
+    """``du*/dz`` (NU, NZ): the free control law's gradient."""
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    out = np.zeros(max(NU, 1) * NZ)
+    cdef double[::1] ov = out
+    _check(P_control_grad(t, &zv[0], &pv[0], &ov[0]), "control_gradient")
+    return out[:NU * NZ].reshape(NU, NZ)
+
+
+def constraint_acceleration(c, double t, z, params=None):
+    """``(d2g_c/dt2, its z-gradient (NZ,))`` along the free flow, from the generated
+    kernel; ``RuntimeError`` (code 3) where it was not generated (a large problem)."""
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    a = np.zeros(1)
+    az = np.zeros(NZ)
+    cdef double[::1] av = a
+    cdef double[::1] bv = az
+    _check(P_constraint_accel(int(c), t, &zv[0], &pv[0], &av[0], &bv[0]), "constraint_acceleration")
+    return float(a[0]), az
 
 
 def control(double t, z, params=None):
@@ -1528,6 +1570,17 @@ def boundary_jacobian(c, double t, z, params=None):
     return out.reshape(NZ, NZ)
 
 
+def boundary_dfdt(c, double t, z, params=None):
+    """``dF_b/dt`` (NZ,) at fixed ``z`` on the boundary arc ``c``."""
+    cdef int k = _exact(c)
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    out = np.zeros(NZ)
+    cdef double[::1] ov = out
+    _check(P_b_dfdt(k, t, &zv[0], &pv[0], &ov[0]), "boundary_dfdt")
+    return out
+
+
 def boundary_dfdp(c, double t, z, params=None):
     """``dF_b/dp`` (NZ, NP) on the boundary arc ``c``: the parameters' part of the riding
     flow, the source of its sensitivities ``Psi' = (dF_b/dz) Psi + dF_b/dp``."""
@@ -1798,6 +1851,48 @@ def tangency_gradient(c, double t, z, params=None):
     _check(P_b_tangency_hess(k, t, &zv[0], &pv[0], &cc[0], &d[0]), "tangency_gradient")
     return (nt[:q], nx.reshape(QMAX, n)[:q], nxx.reshape(QMAX, n, n)[:q],
             nxt.reshape(QMAX, n)[:q])
+
+
+def tangency_pgradient(c, double t, z, params=None):
+    """``(dN/dp (q, NP), d2N/dx dp (q, n, NP))`` for constraint ``c`` of order ``q``."""
+    cdef int k = _single(c)
+    cdef int q = CONSTRAINT_ORDERS[k]
+    cdef int n = NZ // 2
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    npv = np.zeros(QMAX * NP1)
+    nxp = np.zeros(QMAX * n * NP1)
+    cdef double[::1] a = npv
+    cdef double[::1] b = nxp
+    _check(P_b_tangency_pgrad(k, t, &zv[0], &pv[0], &a[0], &b[0]), "tangency_pgradient")
+    return (npv.reshape(QMAX, NP1)[:q, :NP].copy(), nxp.reshape(QMAX, n, NP1)[:q, :, :NP].copy())
+
+
+def hamiltonian_pgradient(double t, z, params=None, boundary=None):
+    """``dH/dp`` (NP,) at ``u*``, or along a boundary arc of constraint ``boundary``."""
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    out = np.zeros(NP1)
+    cdef double[::1] ov = out
+    if boundary is None:
+        _check(P_hamiltonian_pgrad(t, &zv[0], &pv[0], &ov[0]), "hamiltonian_pgradient")
+    else:
+        _check(P_b_hamiltonian_pgrad(_exact(boundary), t, &zv[0], &pv[0], &ov[0]),
+               "hamiltonian_pgradient")
+    return out[:NP].copy()
+
+
+def boundary_multiplier_pgradient(c, double t, z, params=None):
+    """``dmu/dp`` (m, NP) on a boundary arc, ``m`` the limits it rides (``arc_constraints``
+    order)."""
+    cdef int k = _exact(c)
+    cdef double[::1] zv = _buffer(z, NZ, "z")
+    cdef double[::1] pv = _params(params)
+    out = np.zeros(MSET * NP1)
+    cdef double[::1] ov = out
+    _check(P_b_multiplier_pgrad(k, t, &zv[0], &pv[0], &ov[0]), "boundary_multiplier_pgradient")
+    m = 1 if k < NC else len(BOUNDARY_SETS[k - NC])
+    return out.reshape(MSET, NP1)[:m, :NP].copy()
 
 
 def tangency_first(c, double t, z, params=None):

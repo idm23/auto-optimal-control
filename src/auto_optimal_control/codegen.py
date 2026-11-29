@@ -443,10 +443,16 @@ def generate_c(pmp, name=None):
             for j, pj in enumerate(p_c):
                 f.out(f"B[{i * NP + j}]", sp.diff(e.xreplace(off), pj))
 
+    def write_dfdt(f, off):
+        f.zero_fill("Ft", NZ)
+        for i, e in enumerate(F_arc_c):
+            f.out(f"Ft[{i}]", sp.diff(e.xreplace(off), t_sym))
+
     F_arc_c = [e.xreplace(mapping) for e in F_arc]
     per_arc("rhs_arc", "dz", write_rhs)
     per_arc("jac_arc", "A", write_jac)
     per_arc("dfdp_arc", "B", write_dfdp)
+    per_arc("dfdt_arc", "Ft", write_dfdt)
 
     f = _Function(f"int {P}switching({tzp}, double* S)", ["t", "z", "p", "S"])
     for k, e in enumerate(S):
@@ -499,6 +505,40 @@ def generate_c(pmp, name=None):
     for k, u in enumerate(pmp.controls):
         f.out(f"u[{k}]", _smooth(pmp.control_law[u]))
     functions.append(f)
+
+    # du*/dz (NU x NZ): the free law's gradient (the anchors' Newton in the costates).
+    f = _Function(f"int {P}control_grad({tzp}, double* Uz)", ["t", "z", "p", "Uz"])
+    f.zero_fill("Uz", max(NU, 1) * NZ)
+    for k, u in enumerate(pmp.controls):
+        e = _smooth(pmp.control_law[u]).xreplace(mapping)
+        for j, zj in enumerate(z_c):
+            f.out(f"Uz[{k * NZ + j}]", sp.diff(e, zj))
+    functions.append(f)
+
+    # d2g/dt2 along the free flow and its z-gradient, per limit (the anchors' peak): the
+    # free flow applied twice, symbolically. Generated where the flow is small; a large
+    # problem (whose law has the inverse of a mass matrix in it) gets the error code 3.
+    F_free = [e.xreplace(mapping) for e in F]
+    small_flow = all(sp.count_ops(e) <= 400 for e in F_free)
+
+    def along(e):
+        return sp.diff(e, t_sym) + sum(sp.diff(e, zj) * Fj for zj, Fj in zip(z_c, F_free))
+
+    accel_cases = []
+    for c_i, g_e in enumerate(G):
+        name = f"{P}g{c_i}_accel"
+        f = _Function(f"int {name}({tzp}, double* a, double* az)", ["t", "z", "p", "a", "az"])
+        f.zero_fill("az", NZ)
+        if small_flow:
+            gdd = along(along(g_e.xreplace(mapping)))
+            f.out("a[0]", gdd)
+            for j, zj in enumerate(z_c):
+                f.out(f"az[{j}]", sp.diff(gdd, zj))
+            functions.append(f)
+            accel_cases.append(f"    case {c_i}: return {name}(t, z, p, a, az);\n")
+    sig = f"int {P}constraint_accel(int c, {tzp}, double* a, double* az)"
+    arc_kernels.append((sig, f"{sig} {{\n    (void)t; (void)z; (void)p; (void)a; (void)az;\n"
+                             f"    switch (c) {{\n{''.join(accel_cases)}    default: return 3;\n    }}\n}}\n"))
 
     bounds = {cs.control: (cs.lower, cs.upper) for cs in pmp.problem.control_sets
               if hasattr(cs, "lower")}
@@ -564,6 +604,11 @@ def generate_c(pmp, name=None):
     for j, zj in enumerate(z_c):
         f.out(f"Hz[{j}]", sp.diff(H_c, zj))
     functions.append(f)
+    f = _Function(f"int {P}hamiltonian_pgrad({tzp}, double* Hp)", ["t", "z", "p", "Hp"])
+    f.zero_fill("Hp", max(NP, 1))
+    for j, pj in enumerate(p_c):
+        f.out(f"Hp[{j}]", sp.diff(H_c, pj))
+    functions.append(f)
 
     MSET = max([1] + [len(idx) for idx, _ in pmp.boundary_sets])
     exact = []
@@ -612,6 +657,13 @@ def generate_c(pmp, name=None):
             for k, u in enumerate(pmp.controls):
                 f.out(f"u[{k}]", _arc_smooth(arc.control[u]))
             functions.append(f)
+            # dF_b/dt at fixed z: the time's own part of the riding flow (a rate row's
+            # t-derivative).
+            f = _Function(f"int {tag}dfdt({tzp}, double* Ft)", ["t", "z", "p", "Ft"])
+            f.zero_fill("Ft", NZ)
+            for i, e in enumerate(Fb_c):
+                f.out(f"Ft[{i}]", sp.diff(e, t_sym))
+            functions.append(f)
             # dF_b/dp: the parameter sensitivities on the arc (Psi' = A Psi + B).
             f = _Function(f"int {tag}dfdp({tzp}, double* B)", ["t", "z", "p", "B"])
             f.zero_fill("B", NZ * max(NP, 1))
@@ -634,6 +686,19 @@ def generate_c(pmp, name=None):
                 for j, zj in enumerate(z_c):
                     f.out(f"Mz[{i * NZ + j}]", sp.diff(m_c, zj))
             functions.append(f)
+            # The parameters' parts of H_b and the multipliers (the multi-arc dR/dp).
+            f = _Function(f"int {tag}hamiltonian_pgrad({tzp}, double* Hp)", ["t", "z", "p", "Hp"])
+            f.zero_fill("Hp", max(NP, 1))
+            for j, pj in enumerate(p_c):
+                f.out(f"Hp[{j}]", sp.diff(Hb_c, pj))
+            functions.append(f)
+            f = _Function(f"int {tag}multiplier_pgrad({tzp}, double* Mp)", ["t", "z", "p", "Mp"])
+            f.zero_fill("Mp", MSET * max(NP, 1))
+            for i, m in enumerate(mults):
+                m_c = _arc_smooth(m).xreplace(mapping)
+                for j, pj in enumerate(p_c):
+                    f.out(f"Mp[{i * max(NP, 1) + j}]", sp.diff(m_c, pj))
+            functions.append(f)
         if sc is None:
             continue
         exact.append(c)
@@ -642,6 +707,19 @@ def generate_c(pmp, name=None):
         f.zero_fill("N", QMAX)
         for i, e in enumerate(N_c):
             f.out(f"N[{i}]", e)
+        functions.append(f)
+        # dN/dp (QMAX x NP) and d2N/dx dp (QMAX x n x NP): the multi-arc dR/dp's rows
+        # and jumps.
+        NP1_ = max(NP, 1)
+        f = _Function(f"int {tag}tangency_pgrad({tzp}, double* Np, double* Nxp)",
+                      ["t", "z", "p", "Np", "Nxp"])
+        f.zero_fill("Np", QMAX * NP1_)
+        f.zero_fill("Nxp", QMAX * n * NP1_)
+        for i, e in enumerate(N_c):
+            for jp, pj in enumerate(p_c):
+                f.out(f"Np[{i * NP1_ + jp}]", sp.diff(e, pj))
+                for j, xj in enumerate(x_c):
+                    f.out(f"Nxp[{(i * n + j) * NP1_ + jp}]", sp.diff(e, xj, pj))
         functions.append(f)
         # The two limits on one tape step differ by a sign and terms free of the state: the
         # later one scales the derivatives of the first, the largest kernels of the system.
@@ -809,6 +887,9 @@ def generate_c(pmp, name=None):
     dispatch, dispatch_sigs = dispatchers("boundary", "b", arc_ids, common_specs + [
         ("hamiltonian_grad", "double* Ht, double* Hz", "Ht, Hz"),
         ("dfdp", "double* B", "B"),
+        ("dfdt", "double* Ft", "Ft"),
+        ("hamiltonian_pgrad", "double* Hp", "Hp"),
+        ("multiplier_pgrad", "double* Mp", "Mp"),
         ("multiplier", "double* mu", "mu"),
         ("multiplier_grad", "double* Mt, double* Mz", "Mt, Mz"),
     ])
@@ -816,6 +897,7 @@ def generate_c(pmp, name=None):
         ("tangency", "double* N", "N"),
         ("tangency_grad", "double* Nt, double* Nx", "Nt, Nx"),
         ("tangency_hess", "double* Nxx, double* Nxt", "Nxx, Nxt"),
+        ("tangency_pgrad", "double* Np, double* Nxp", "Np, Nxp"),
     ])
     # The tangency group needs no STM right-hand sides of its own.
     dispatch += tang[:-2]

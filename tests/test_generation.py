@@ -433,3 +433,30 @@ def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth):
     assert abs(sol.tf - r.solution.tf) < 1e-6
     d = shoot.diagnostics(sol.v)
     assert min(lo for lo, _ in d["boundary_mu"]) > -1e-8
+
+
+def test_the_anchors_kernels_are_exact(smooth):
+    """The anchors' Newton in the costates uses the free law's gradient ``du*/dz`` and the
+    limit's ``d2g/dt2`` along the free flow with its gradient, all generated: they agree
+    with central differences (the curvature with one of ``dg/dt`` along the flow)."""
+    gen, samples = generate(smooth, 20, seed=1)
+    k, p = gen.kernels, gen.params
+    rng = np.random.default_rng(0)
+    for e in samples[:4]:
+        z = np.r_[e.x0, e.lam0] + 1e-2 * rng.normal(size=2 * len(e.x0))
+        t = e.t0
+        h = 1e-6
+        fd = np.array([(np.asarray(k.control(t, z + h * d, p)) - np.asarray(k.control(t, z - h * d, p))) / (2 * h)
+                       for d in np.eye(len(z))]).T
+        np.testing.assert_allclose(k.control_gradient(t, z, p), fd, atol=1e-6)
+        F = np.asarray(k.rhs(t, z, p), dtype=float)
+        for c in range(k.N_CONSTRAINTS):
+            a, az = k.constraint_acceleration(c, t, z, p)
+            s = 1e-6
+            rate = lambda w, tt: float(np.atleast_1d(k.constraint_rate(tt, w, p))[c])   # noqa: E731
+            fd_a = (rate(z + s * F, t + s) - rate(z - s * F, t - s)) / (2 * s)
+            assert a == pytest.approx(fd_a, abs=1e-5)
+            fd_z = np.array([(k.constraint_acceleration(c, t, z + h * d, p)[0]
+                              - k.constraint_acceleration(c, t, z - h * d, p)[0]) / (2 * h)
+                             for d in np.eye(len(z))])
+            np.testing.assert_allclose(az, fd_z, atol=1e-5)

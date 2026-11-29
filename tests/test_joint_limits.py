@@ -231,6 +231,23 @@ def assert_riding_sensitivities(sh, v, arcs=1):
         exact = k.boundary_dfdp(aid, tm, zm, p)
         fd = central(lambda q: k.boundary_rhs(aid, tm, zm, q))
         np.testing.assert_allclose(exact, fd, atol=1e-6 * max(1.0, np.abs(fd).max()))
+        # The junction rows' parameter gradients: H on the arc and off it, the
+        # multipliers, and each ridden limit's tangency and its x-gradient.
+        for b in (aid, None):
+            fd = central(lambda q: np.atleast_1d(k.boundary_hamiltonian(aid, tm, zm, q)
+                                                  if b is not None else k.hamiltonian(tm, zm, q)))
+            np.testing.assert_allclose(k.hamiltonian_pgradient(tm, zm, p, boundary=b), fd[0],
+                                       atol=1e-6 * max(1.0, np.abs(fd).max()))
+        fd = central(lambda q: np.atleast_1d(k.boundary_multiplier(aid, tm, zm, q)))
+        np.testing.assert_allclose(k.boundary_multiplier_pgradient(aid, tm, zm, p), fd,
+                                   atol=1e-6 * max(1.0, np.abs(fd).max()))
+        for c in k.arc_constraints(aid):
+            Np, Nxp = k.tangency_pgradient(c, tm, zm, p)
+            fd = central(lambda q: k.tangency(c, tm, zm, q))
+            np.testing.assert_allclose(Np, fd, atol=1e-7 * max(1.0, np.abs(fd).max()))
+            for i in range(len(Np)):
+                fd = central(lambda q: k.tangency_gradient(c, tm, zm, q)[1][i])
+                np.testing.assert_allclose(Nxp[i], fd, atol=1e-7 * max(1.0, np.abs(fd).max()))
         # At 1e-12 the integration's noise over a relative step of 1e-4 is near 1e-6 of
         # the scale, and the difference's truncation O(1e-8) (at 1e-10 the noise is
         # larger than the difference's accuracy on the arm).
@@ -259,3 +276,104 @@ def test_an_arm_s_riding_arcs_have_exact_parameter_sensitivities(arm):
     parameter derivatives), and the torque and jerk bounds through the held rows."""
     r, _ = solve(arm, ARM, [100.0, 0.7 * 0.5131], LOOSE_ANGLES)
     assert_riding_sensitivities(r.shooting, np.asarray(r.solution.v, dtype=float), arcs=3)
+
+
+def assert_parameter_jacobian(sh, v):
+    """``MultiArcShooting.parameter_jacobian``: its residual and Jacobian are the
+    evaluation's, and ``dR/dp`` agrees with a central difference over shootings built at
+    moved parameters (``with_params``: the start and the times computed again)."""
+    R, J, Rp = sh.parameter_jacobian(v)
+    R0, J0 = sh.residual_jacobian(v)
+    # The sensitivities' integration takes other steps: R agrees to the tolerance.
+    np.testing.assert_allclose(R, R0, atol=1e-9)
+    np.testing.assert_allclose(J, J0, atol=1e-9 * max(1.0, np.abs(J0).max()))
+    p = np.asarray(sh.params, dtype=float)
+    assert Rp.shape == (len(R), len(p))
+    def central(j, rel):
+        step = rel * (abs(p[j]) if p[j] else 1.0)
+        up, down = p.copy(), p.copy()
+        up[j] += step
+        down[j] -= step
+        return (np.asarray(sh.with_params(up).residual(v))
+                - np.asarray(sh.with_params(down).residual(v))) / (2 * step)
+
+    for j in range(len(p)):
+        # The best of a ladder of steps: the residual's noise (held events, the riding
+        # solve) spoils a difference below a step that depends on the parameter (1e-3 of
+        # a secondary weight of 0.01), and its truncation O(h^2) is not small above one
+        # where dz/dp grows along the motion (the arm's masses: 1e-4).
+        errors, scale = [], 1.0
+        for rel in (1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5):
+            fd = central(j, rel)
+            scale = max(scale, float(np.abs(fd).max()))
+            errors.append(float(np.max(np.abs(Rp[:, j] - fd))))
+        assert min(errors) < 2e-5 * scale, (sh.kernels.param_names[j], errors, scale)
+
+
+@pytest.mark.parametrize("run_time", [False, True])
+def test_the_multi_arc_parameter_jacobian_is_exact(kernel_cache, run_time):
+    """On the jerk-limited move's answer (a riding arc of order 2, symbolic and at run
+    time): every row's parameter gradient, Psi through the segments, the jumps."""
+    kw = {"outline_above": 0} if run_time else {}
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(), **kw)
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    assert_parameter_jacobian(r.shooting, np.asarray(r.solution.v, dtype=float))
+
+
+def test_an_arm_s_multi_arc_parameter_jacobian_is_exact(arm):
+    """On the two-link arm: riding its elbow's rate limit twice, and touching its angle
+    limit (the masses, lengths and bounds through every kind of row)."""
+    r, _ = solve(arm, ARM, [100.0, 0.7 * 0.5131], LOOSE_ANGLES)
+    assert_parameter_jacobian(r.shooting, np.asarray(r.solution.v, dtype=float))
+    base = ARM[:5] + [0.0] + ARM[6:]
+    _, z = solve(arm, base, LOOSE_RATES, LOOSE_ANGLES)
+    r2, _ = solve(arm, base, LOOSE_RATES, [-100.0, -100.0, 100.0, 0.5 * z[:, 1].max()])
+    assert any(a[0] == "touch" for a in r2.arcs)
+    assert_parameter_jacobian(r2.shooting, np.asarray(r2.solution.v, dtype=float))
+
+
+def test_the_flow_s_time_derivative_is_exact(kernel_cache):
+    """``dfdt`` and ``boundary_dfdt`` (a rate row's t-derivative, ``N_xt F + N_x F_t``) on
+    a forced axis ``x'' = u + a sin t`` with a position limit: they agree with central
+    differences in t at fixed z."""
+    import sympy as sp
+    from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
+    t, x, v, u = sp.symbols("t x v u", real=True)
+    a, ell = sp.symbols("a ell", positive=True)
+    prob = OptimalControlProblem(
+        name="forced_axis", time=t, states=[x, v], controls=[u], params=[a, ell],
+        dynamics=[v, u + a * sp.sin(t)], running_cost=u ** 2 / 2, initial_state=[0, 0],
+        final_state={x: 1, v: 0}, final_time=2, control_sets=[Box(u, -20, 20)],
+        path_constraints=[PathConstraint(x - ell, "x_max")])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        h = Homotopy(prob, cache_dir=kernel_cache)
+    k = h.exact_kernels
+    p = np.r_[0.7, 0.8, np.zeros(len(k.param_names) - 2)]       # a, ell; any more zero
+    z = np.array([0.8, 0.0, -3.0, 1.2])
+    for tt in (0.3, 1.1):
+        dt = 1e-6
+        arc = k.initial_arc(tt, z, p) if k.N_MODES else None
+        fd = (np.asarray(k.rhs_arc(tt + dt, z, p, arc))
+              - np.asarray(k.rhs_arc(tt - dt, z, p, arc))) / (2 * dt)
+        assert np.abs(fd).max() > 0.1                             # the forcing is there
+        np.testing.assert_allclose(k.dfdt(tt, z, p, arc), fd, atol=1e-7)
+        fd = (np.asarray(k.boundary_rhs(0, tt + dt, z, p))
+              - np.asarray(k.boundary_rhs(0, tt - dt, z, p))) / (2 * dt)
+        np.testing.assert_allclose(k.boundary_dfdt(0, tt, z, p), fd, atol=1e-6)
+
+
+def test_run_time_riding_has_no_time_part_on_an_autonomous_problem(kernel_cache):
+    """Run-time riding solves its law with time as one more column of the riding
+    system's right-hand sides (riding_dfdt); on the autonomous jerk-limited move it is
+    zero, exactly."""
+    h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(),
+                 outline_above=0)
+    r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
+    assert r.exact, r.message
+    sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
+    assert sh.kernels.system.riding is not None
+    _, _, segs = sh._evaluate(v, jac=False)
+    kind, aid, ta, tb, za, _, _ = next(s for s in segs if s[0] == "boundary" and s[3] > s[2])
+    assert np.array_equal(sh.kernels.boundary_dfdt(aid, ta, za, sh.params), np.zeros(len(za)))

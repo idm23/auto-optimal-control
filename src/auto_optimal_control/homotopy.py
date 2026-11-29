@@ -1515,6 +1515,28 @@ class Homotopy:
             out[r] -= doff[c]
         return out
 
+    def _route_dq(self, shoot, dle, doff):
+        """``dq/ds``: the rate of ``shoot``'s parameter vector (:meth:`regularized_params`)
+        along a route moving ``log10`` of the moving weight by ``dle`` (the smoothing
+        weight of a bang-bang problem, else the secondary weight) and the offsets by
+        ``doff`` per unit ``s``."""
+        q = np.asarray(shoot.params, dtype=float)
+        dq = np.zeros(len(q))
+        if dle:
+            i = len(self.params) + (1 if self.bang_bang and self.weight_symbol is not None
+                                    else 0)
+            dq[i] = np.log(10.0) * q[i] * dle
+        dq[len(q) - self.nc:] = doff
+        return dq
+
+    def _route_rows_p(self, shoot, v, dle, doff):
+        """``dR/ds = dR/dp dq/ds``, exact (``parameter_jacobian``), or ``ValueError``."""
+        try:
+            _, _, Rp = shoot.parameter_jacobian(v)
+        except _FAILURES as exc:
+            raise ValueError(f"no parameter Jacobian: {exc}") from exc
+        return Rp @ self._route_dq(shoot, dle, doff)
+
     def _route_rows(self, shoot, v, dle, doff, R, J, zf):
         """``dR/ds`` of ``shoot``'s residual at ``v`` along a route that moves ``log10 w``
         by ``dle`` and the offsets by ``doff`` per unit ``s``, exact, from the evaluation
@@ -1522,14 +1544,16 @@ class Homotopy:
 
         The weight's part is Lemma WS (3), ``w dR/dw = -(J P v + c)``. It is exact at a
         solution; off one (Newton's iterates) its error is ``W' R``, of the order of the
-        residual, which keeps Newton's rate. The offsets' part is Lemma OF. Raises
-        ``ValueError`` where Lemma WS does not apply (``dle`` without a scaling weight)."""
+        residual, which keeps Newton's rate. The offsets' part is Lemma OF. Where Lemma WS
+        does not apply (the smoothing weight of a bang-bang problem, a secondary cost of the
+        states) it is the exact ``dR/dp dq/ds`` (Lemmas PS and RP: one more evaluation, with
+        the parameters' sensitivities); ``ValueError`` where that is not had either."""
         k = shoot.kernels
         v = np.asarray(v, dtype=float)
         doff = np.asarray(doff, dtype=float)
         n = k.N_STATES
         if dle and not getattr(self, "weight_scales", False):
-            raise ValueError("Lemma WS does not apply: the weight does not scale out")
+            return self._route_rows_p(shoot, v, dle, doff)
         out = np.zeros(len(R))
         if dle:
             x0, lam0, nu, tf = shoot.unpack(v)
@@ -1568,11 +1592,24 @@ class Homotopy:
         boundary kernel at the costates scaled by 1 and 2 (the flow of the states is the
         same: no integration). The offsets' part is exact by Lemma OF
         (:meth:`_offset_rows`): they move only the rows holding a limit's value, with
-        coefficient -1, and the boundary kernel's rows; no integration either."""
+        coefficient -1, and the boundary kernel's rows; no integration either.
+
+        Where Lemma WS does not apply (a bang-bang problem's smoothing weight, a secondary
+        cost of the states), ``dR/ds = dR/dp dq/ds`` from one evaluation with the
+        parameters' sensitivities (``parameter_jacobian``, Lemmas PS and RP)."""
         v = np.asarray(v, dtype=float)
         doff = np.asarray(doff, dtype=float)
         if dle and not getattr(self, "weight_scales", False):
-            return None
+            try:
+                _, J, Rp = shoot.parameter_jacobian(v)
+                rhs = -(Rp @ self._route_dq(shoot, dle, doff))
+                try:
+                    t = np.linalg.solve(J, rhs)
+                except np.linalg.LinAlgError:
+                    t = np.linalg.lstsq(J, rhs, rcond=None)[0]
+            except _FAILURES:
+                return None
+            return t if np.all(np.isfinite(t)) else None
         try:
             if isinstance(shoot, MultiArcShooting):
                 R, J, segs = shoot._evaluate(v, jac=True)
@@ -2754,7 +2791,7 @@ class Homotopy:
         sl = shoot._arc_slices[i]
         return sl.start + ((0 if i in shoot._started else 1) if ev == "out" else 0)
 
-    def _fold_rates(self, shoot, v, le, off, direction, first, second, h=1e-6):
+    def _fold_rates(self, shoot, v, le, off, direction, first, second):
         """Lemma X's quantities for one order: the gap ``t(second) - t(first)`` between two
         events (given as indices in ``shoot.events``), its rate along the route's
         ``direction`` = (d le, d off) per unit step, from the branch's tangent
@@ -2762,25 +2799,14 @@ class Homotopy:
         equilibration."""
         v = np.asarray(v, dtype=float)
         dle, doff = direction
-        p0 = shoot.params
         R, J, segs = shoot._evaluate(v, jac=True)
         try:
-            # dR/ds exact (Lemmas WS and OF), from this evaluation.
+            # dR/ds exact (Lemmas WS and OF, or PM), from this evaluation.
             Rs = self._route_rows(shoot, v, dle, np.asarray(doff, dtype=float), R, J,
                                   np.asarray(segs[-1][-1]["z"], dtype=float))
-        except ValueError:
-            # The smoothing weight of a bang-bang problem does not scale out (no Lemma
-            # WS): a central difference of the residual.
-            def residual_at(sign):
-                shoot.params = np.asarray(self.regularized_params(
-                    self._eps_at(le + sign * h * dle), np.zeros(self.nc), off + sign * h * doff),
-                    dtype=float)
-                try:
-                    return shoot.residual(v)
-                finally:
-                    shoot.params = p0
-
-            Rs = (residual_at(1.0) - residual_at(-1.0)) / (2 * h)
+        except ValueError as exc:
+            # No exact dR/ds (Lemma PM does not cover the structure): no rates either.
+            raise ShootingError(f"no exact route derivative: {exc}", "other") from exc
         rows = 1.0 / np.maximum(np.abs(J).max(axis=1), 1e-300)
         A = J * rows[:, None]
         cols = 1.0 / np.maximum(np.abs(A).max(axis=0), 1e-300)
@@ -3123,7 +3149,7 @@ class Homotopy:
             if jac:
                 R, J, segs = shoot._evaluate(x[:-1], jac=True)
                 try:
-                    # dR/ds exact (Lemmas WS and OF): no integration.
+                    # dR/ds exact (Lemmas WS and OF, or PM).
                     col = self._route_rows(shoot, x[:-1], dle, doff, R, J,
                                            np.asarray(segs[-1][-1]["z"], dtype=float))
                 except ValueError:
@@ -3148,12 +3174,7 @@ class Homotopy:
                 if err < tol:
                     break
                 if col is None:
-                    # The smoothing weight of a bang-bang problem (no Lemma WS): the
-                    # column by a difference.
-                    h = 1e-7 * max(1.0, abs(x[-1]))
-                    xs = x.copy()
-                    xs[-1] += h
-                    col = (resid(xs, False)[0][:-1] - R[:-1]) / h
+                    return None            # no exact dR/ds (Lemmas WS, OF and PM): no step
                 n = len(x) - 1
                 A = np.zeros((n + 1, n + 1))
                 A[:n, :n] = J
@@ -3276,7 +3297,7 @@ class Homotopy:
             yield grown[0], grown[1], None
 
     def _split_rising_order2(self, arcs, values, i, t_lo, t_hi, mu_lo, mu_hi, at_entry,
-                             at_exit, t_on, mu_on, T):
+                             at_exit, t_on, mu_on, T, dmu_on):
         """Rule R36: R5's split of an order-2 arc where its multiplier rises (Lemma H2).
 
         The entry jump of an order-2 arc is ``(pi_1, pi_2)`` with ``pi_2 = mu(t_in+)`` and
@@ -3289,12 +3310,12 @@ class Homotopy:
         self.diagnostics.fired("R36")
         self._detail(f"    {self.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
                      f"[{t_lo:.5f}, {t_hi:.5f}] (Lemma H2): split the order-2 arc")
-        # The trajectory samples each junction from both sides, so a time can repeat:
-        # mu' is taken on the distinct times (the last value at each), never across a
-        # zero step, which would make the jump seed NaN.
+        # The trajectory samples each junction from both sides, so a time can repeat: mu
+        # and its exact rate mu' (``dmu_on``) are taken on the distinct times (the last
+        # value at each).
         t_u, last = np.unique(np.asarray(t_on, float)[::-1], return_index=True)
         mu_u = np.asarray(mu_on, float)[::-1][last]
-        dmu = np.gradient(mu_u, t_u) if len(t_u) > 1 else np.zeros_like(mu_u)
+        dmu = np.asarray(dmu_on, float)[::-1][last]
         pi_first = np.atleast_1d(np.asarray(pi, float)).copy()
 
         def entering(t):
@@ -3396,8 +3417,20 @@ class Homotopy:
         self._split_limit = arcs[i][1]
         a, b, pi = values[i]
         if self.kr.CONSTRAINT_ORDERS[arcs[i][1]] == 2:
+            # dmu/dt at the samples, exact: the multiplier's generated gradient on the arc's
+            # flow (boundary_multiplier_rate_batch), for the second piece's jump.
+            c_r = arcs[i][1]
+            idx = np.asarray(on_idx)
+            dmu_on = np.empty(len(idx))
+            ids = tr["arc"][idx]
+            for aid in np.unique(ids):
+                sel = ids == aid
+                col = (0 if aid < k.N_CONSTRAINTS
+                       else list(k.arc_constraints(int(aid))).index(c_r))
+                dmu_on[sel] = k.boundary_multiplier_rate_batch(
+                    int(aid), tr["t"][idx[sel]], tr["z"][idx[sel]], p)[:, col]
             return self._split_rising_order2(arcs, values, i, t_lo, t_hi, mu_lo, mu_hi,
-                                             at_entry, at_exit, t_on, mu_on, T)
+                                             at_entry, at_exit, t_on, mu_on, T, dmu_on)
         self.diagnostics.fired("R5")
         self._detail(f"    {self.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
                      f"[{t_lo:.5f}, {t_hi:.5f}] (eta < 0): split the arc")
@@ -3563,12 +3596,11 @@ class Homotopy:
         return out
 
     @staticmethod
-    def _split_gap(t, mu, D=None, eta=None):
+    def _split_gap(t, mu, D=None, *, eta):
         """Rule R27: the free gap of a split (Lemma E3), ``(a, b, level)`` or None.
 
         ``mu`` is the arc's multiplier at the times ``t``, and ``eta`` its density
-        ``-dmu/dt`` there (exact, from the multiplier's gradient; differenced from ``mu``
-        when not given). Released on ``[a, b]``,
+        ``-dmu/dt`` there (exact, from the multiplier's gradient). Released on ``[a, b]``,
         the limit moves at ``dg/dt = D (mu - mu(a))`` to leading order, and it must
         return to its level tangentially. So the gap's ends satisfy:
         - ``mu(a) = mu(b)``, the level;
@@ -3585,7 +3617,7 @@ class Homotopy:
         D = np.ones_like(t) if D is None else np.asarray(D, float)[keep]
         if len(t) < 5:
             return None
-        eta = -np.gradient(mu, t) if eta is None else np.asarray(eta, float)[keep]
+        eta = np.asarray(eta, float)[keep]
         j = int(np.argmin(eta))
         if not eta[j] < 0:
             return None

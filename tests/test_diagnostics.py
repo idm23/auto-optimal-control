@@ -252,7 +252,7 @@ def test_split_gap_is_the_normal_form():
     # mu(t) = int_t^1 eta, so that eta = -dmu/dt.
     mu = np.concatenate([[0.0], np.cumsum(0.5 * (eta[1:] + eta[:-1]) * np.diff(t))])
     mu = mu[-1] - mu
-    a, b, level = Homotopy._split_gap(t, mu)
+    a, b, level = Homotopy._split_gap(t, mu, eta=eta)
     assert np.interp(a, t, mu) == pytest.approx(level) and np.interp(b, t, mu) == pytest.approx(level)
     h = np.sqrt(-6 * eta_min / curv)
     assert (a + b) / 2 == pytest.approx(tm, abs=1e-6)
@@ -263,10 +263,11 @@ def test_split_gap_is_the_normal_form():
     eta = np.where((t > 0.5) & (t < 0.52), -0.5, 4.0)
     mu = np.concatenate([[0.0], np.cumsum(0.5 * (eta[1:] + eta[:-1]) * np.diff(t))])
     mu = mu[-1] - mu
-    a, b, _ = Homotopy._split_gap(t, mu)
+    a, b, _ = Homotopy._split_gap(t, mu, eta=eta)
     assert 0.497 < a < 0.5 and 0.52 < b < 0.523
     # The density nowhere negative: no split.
-    assert Homotopy._split_gap(t, -np.cumsum(np.full_like(t, 1e-3))) is None
+    assert Homotopy._split_gap(t, -np.cumsum(np.full_like(t, 1e-3)),
+                               eta=np.full_like(t, 1e-3 / (t[1] - t[0]))) is None
 
 
 def test_a_split_is_taken_only_if_it_resolves_the_rise():
@@ -516,6 +517,10 @@ def test_an_order2_arc_whose_multiplier_rises_is_split_only_under_r36():
     def mu(t):     # falls, rises over [0.5, 0.55] (another limit's arc), falls to 0 at 0.9
         return 1e-3 * (0.9 - t) + 4e-4 * np.clip((t - 0.5) / 0.05, 0, 1)
 
+    def dmu(t):    # its exact rate (the stub's boundary_multiplier_rate_batch)
+        t = np.asarray(t, dtype=float)
+        return (-1e-3 + 8e-3 * ((t > 0.5) & (t < 0.55)))[:, None]
+
     arcs = [("boundary", 0)]
     values = [(0.2, 0.9, np.array([3e-3, mu(0.2)]))]
     h, shoot = _stub_structure(arcs, values, [2], T=1.0)
@@ -527,7 +532,8 @@ def test_an_order2_arc_whose_multiplier_rises_is_split_only_under_r36():
     shoot.params = None
     shoot.kernels = types.SimpleNamespace(
         N_CONSTRAINTS=1, arc_constraints=lambda aid: (0,),
-        boundary_multiplier=lambda aid, t_, z, p: mu(t_))
+        boundary_multiplier=lambda aid, t_, z, p: mu(t_),
+        boundary_multiplier_rate_batch=lambda aid, T, Z, p: dmu(T))
     shoot.trajectory = lambda v, n: {
         "t": t, "z": t, "arc": np.zeros(len(t), int),
         "active": ((t >= 0.2) & (t <= 0.9))[:, None]}
@@ -654,6 +660,10 @@ def test_r36_seeds_stay_finite_where_a_junction_is_sampled_twice():
     def mu(t):
         return 1e-3 * (0.9 - t) + 4e-4 * np.clip((t - 0.5) / 0.05, 0, 1)
 
+    def dmu(t):
+        t = np.asarray(t, dtype=float)
+        return (-1e-3 + 8e-3 * ((t > 0.5) & (t < 0.55)))[:, None]
+
     arcs = [("boundary", 0)]
     values = [(0.2, 0.9, np.array([3e-3, mu(0.2)]))]
     h, shoot = _stub_structure(arcs, values, [2], T=1.0)
@@ -666,7 +676,8 @@ def test_r36_seeds_stay_finite_where_a_junction_is_sampled_twice():
     shoot.params = None
     shoot.kernels = types.SimpleNamespace(
         N_CONSTRAINTS=1, arc_constraints=lambda aid: (0,),
-        boundary_multiplier=lambda aid, t_, z, p: mu(t_))
+        boundary_multiplier=lambda aid, t_, z, p: mu(t_),
+        boundary_multiplier_rate_batch=lambda aid, T, Z, p: dmu(T))
     shoot.trajectory = lambda v, n: {
         "t": t, "z": t, "arc": np.zeros(len(t), int),
         "active": ((t >= 0.2) & (t <= 0.9))[:, None]}
