@@ -3,8 +3,9 @@
 Low-thrust transfers around the Earth (`auto_optimal_control.orbits.low_thrust_transfer`):
 minimum-time, with the thrust always on at full strength and its direction a unit vector
 the solver steers, and minimum-fuel, where the solver also switches the engine on and
-off. The dynamics come from `orbitprop`, the package's symbolic
-propagator: Gauss's variational equations in modified equinoctial elements
+off. The dynamics come from
+[analytical-astro-prop](https://github.com/idm23/analytical-astro-prop), a
+symbolic propagator: Gauss's variational equations in modified equinoctial elements
 `p, f, g, h, k, L`, with the Earth's zonal harmonics from EGM2008 as a perturbation in
 the radial / transverse / normal frame. Everything is a SymPy expression, so the costate
 equations and the control law are derived, not hand-written, and adding a force (J3,
@@ -137,7 +138,7 @@ What comes next, in the order the results ask for it:
   10 to 75 s, in MINPACK solves of about 60 propagations each, and the exact structure
   comes near `eps = 1e-7`.
 - **More of minimum fuel:** the plane change and GTO to GEO.
-- **More forces** in `orbitprop`: higher zonals are a parameter away (`zonal_degree`),
+- **More forces** in analytical-astro-prop: higher zonals are a parameter away (`zonal_degree`),
   then drag, solar radiation pressure and third bodies.
 
 Pick a case to watch it. The spiral runs from blue at the start to gold at the end,

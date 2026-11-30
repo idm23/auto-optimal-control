@@ -38,11 +38,11 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+from analytical_astro_prop import EARTH, CanonicalUnits, keplerian_to_equinoctial
 
 from auto_optimal_control import rules
 from auto_optimal_control.homotopy import Homotopy
 from auto_optimal_control.orbits import low_thrust_transfer
-from orbitprop import EARTH, CanonicalUnits, keplerian_to_equinoctial
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
 from orbit_export import export_case, write_manifest  # noqa: E402
