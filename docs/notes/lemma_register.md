@@ -2177,6 +2177,30 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   evaluator), held bang-bang controls, riding past an edge.
 - **Used by.** R95, R2 and Lemma X's rates where Lemma WS does not apply.
 
+### Observation O22: vgoal 0 and 3 at 70% from their 80% answers (R102, R103) (2026-11-30)
+
+R102 starts the active-set route from a neighbour's answer at the offsets that make this
+problem the neighbour's (its limits' values differ by constants), and lowers them to zero
+with every rule of the route; R103 offers splits of an order-1 arc to the exact problem
+where its answer's only fault is a rising multiplier, and, where the rise is a jump at
+one instant, a short gap about it, a hand-over and a start there. On homebox-core:
+
+- **vgoal 0.** From 80% in one leg the route reaches the 70% limits (no route from the
+  unconstrained motion does). The exact answer converges (residual 1.4e-11, no
+  violation, no control past its bound) with one fault: tau5_max's multiplier jumps up
+  by 0.021 at t = 0.56107, where tau1_max enters. R103's gap there converges and takes
+  the jump away (2e-12), leaving one of 3.3e-5 on tau1_max's multiplier at the same
+  instant: the gap's width went to zero, so tau5_max's exit, tau1_max's entry and
+  tau5_max's re-entry coincide.
+- **A ladder of rungs** (80, 77.5, 75, 72.5, 70%, each from the last answer): vgoal 0
+  solves 77.5, 75 and 72.5% (7.1, 23.6 and 76.9 s) and fails at 70% (R103 448 times);
+  vgoal 3 solves 77.5% (95.5 s) and fails at 75%. Plain continuation with the
+  structure held fails for both.
+- **What it asks for.** The difficulty is one level of the limits, where the answer has
+  coincident junctions of two limits: a joint junction (one time, both limits' rows, one
+  jump with both multipliers), which neither R39's tie nor a gap represents. R102 and
+  R103 stay off.
+
 ### Observation O21: deciding junction meetings at first order (R101) does not pay yet (2026-11-29)
 
 R101 lands on a meeting of two junctions (Newton on $[R; t_b - t_a]$ in $(v, s)$, exact),

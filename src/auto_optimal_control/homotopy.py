@@ -548,6 +548,15 @@ class Homotopy:
         #: are decided at their meeting, from first-order conditions: the swapped order
         #: where its gap opens, else one instant (tied, R39's rows).
         self.degenerate_points = False
+        #: Rule R102: given a neighbour's answer whose limits are looser (its limits' values
+        #: differ by constants), the active-set route starts from it, at offsets that make
+        #: this problem the neighbour's, and lowers them to zero with every rule of the
+        #: route (births, splits, deaths): a continuation that may change the structure.
+        self.neighbour_route = False
+        #: Rule R103: an exact answer whose only fault is a rising multiplier on an order-1
+        #: arc is split there (the route's split candidates, offered to the exact problem).
+        self.exact_splits = False
+        self._route_start = None
         #: The exact solve starts with Newton steps (fresh Jacobians) from the path
         #: solution, and falls back to MINPACK only if they do not reach the tolerance.
         self.exact_newton = True
@@ -3582,6 +3591,91 @@ class Homotopy:
                     out.append((arcs, values[:i] + [(t_e, b, entering(t_e))] + values[i + 1:]))
         return out or None
 
+    def _jump_splits(self, shoot, v, n_points=4001):
+        """Rule R103: where an order-1 arc's multiplier jumps up at one instant (another
+        limit's junction), the structures that take the limit off there: a short gap
+        about the jump (three widths), the arc ending at it (a hand-over) and the arc
+        starting at it. The pieces' jumps continue the multiplier (as R5's: the first
+        leaves with mu = 0, the second enters with the multiplier after the jump). A list
+        of ``(arcs, values)``, or None."""
+        if not isinstance(shoot, MultiArcShooting):
+            return None
+        k, p = shoot.kernels, shoot.params
+        arcs, values = self._arcs_of(shoot, v)
+        tr = shoot.trajectory(v, n_points)
+        T = shoot.unpack(v)[3] - shoot.t0
+        best = None
+        for i, ((kind, c), val) in enumerate(zip(arcs, values)):
+            if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
+                continue
+            on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
+            if len(on) < 3:
+                continue
+            mu = []
+            for j in on:
+                aid = int(tr["arc"][j])
+                col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(aid)).index(c)
+                mu.append(float(np.atleast_1d(k.boundary_multiplier(aid, tr["t"][j], tr["z"][j], p))[col]))
+            mu = np.asarray(mu)
+            jumps = np.diff(mu)
+            j = int(np.argmax(jumps))
+            if not jumps[j] > 1e-6 * max(1.0, float(np.abs(mu).max())):
+                continue
+            if best is None or jumps[j] > best[0]:
+                best = (jumps[j], i, float(tr["t"][on[j + 1]]), mu[j], mu[j + 1])
+        if best is None:
+            return None
+        _, i, t_j, mu_lo, mu_hi = best
+        a, b, pi = values[i]
+        b_end = b if np.isfinite(b) else shoot.unpack(v)[3]    # an arc open to the end
+        pi1 = np.atleast_1d(np.asarray(pi, float)).copy()
+        pi1[0] -= mu_lo
+        pi2 = np.atleast_1d(np.asarray(mu_hi, float))
+        out = []
+        for w in (1e-3 * T, 3e-3 * T, 1e-2 * T):
+            if a < t_j - w and t_j + w < b_end:
+                out.append((arcs[:i] + [arcs[i], arcs[i]] + arcs[i + 1:],
+                            values[:i] + [(a, t_j - w, pi1), (t_j + w, b, pi2)] + values[i + 1:]))
+        if a < t_j:
+            out.append((arcs, values[:i] + [(a, t_j, pi1)] + values[i + 1:]))
+        if t_j < b_end:
+            out.append((arcs, values[:i] + [(t_j, b, pi2)] + values[i + 1:]))
+        return out or None
+
+    def _rise_report(self, shoot, v, n_points=4001):
+        """Where each order-1 arc's multiplier rises most: its window and the junctions
+        nearest it (a diagnostic of R103)."""
+        k, p = shoot.kernels, shoot.params
+        arcs, values = self._arcs_of(shoot, v)
+        tr = shoot.trajectory(v, n_points)
+        times = shoot.event_times(v)
+        labels = self._event_labels(shoot)
+        N = self.kr.CONSTRAINT_NAMES
+        out = []
+        for (kind, c), val in zip(arcs, values):
+            if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
+                continue
+            on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
+            if len(on) < 3:
+                continue
+            mu = []
+            for j in on:
+                aid = int(tr["arc"][j])
+                col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(aid)).index(c)
+                mu.append(float(np.atleast_1d(k.boundary_multiplier(aid, tr["t"][j], tr["z"][j], p))[col]))
+            mu = np.asarray(mu)
+            low = np.minimum.accumulate(mu)
+            rise = mu - low
+            jh = int(np.argmax(rise))
+            if rise[jh] <= 1e-6:
+                continue
+            jl = int(np.flatnonzero(mu[:jh + 1] == low[jh])[-1])
+            ta, tb = float(tr["t"][on[jl]]), float(tr["t"][on[jh]])
+            near = sorted(range(len(times)), key=lambda e: abs(times[e] - 0.5 * (ta + tb)))[:3]
+            out.append(f"{N[c]} by {rise[jh]:.3g} on [{ta:.5f}, {tb:.5f}] near "
+                       + ", ".join(f"{labels[e][0]}:{N[labels[e][1]]}@{times[e]:.5f}" for e in near))
+        return "; ".join(out)
+
     def _split_rising(self, shoot, v, n_points=801):
         """Structures with an order-1 boundary arc split where its multiplier rises.
 
@@ -3963,6 +4057,37 @@ class Homotopy:
                         hit = self._exact_jump(entries_x, seed, tol_in, reorders + 1)
                         if hit is not None:
                             return hit
+                if (getattr(self, "exact_splits", False) and arcs and reorders < 2 and sol.success
+                        and isinstance(shoot, MultiArcShooting)):
+                    # Rule R103: the exact answer's only fault is a multiplier that rises on
+                    # an order-1 arc (Lemma H): that arc leaves the limit there. The route's
+                    # splits of it (R5, R27's gap, R18's trim) are offered to the exact
+                    # problem, each solved from this answer and judged as any other.
+                    d = shoot.diagnostics(sol.v)
+                    clean = (not np.any(np.asarray(d["free_arc_violation"]) > 1e-8)
+                             and not np.any(np.asarray(d["boundary_bound_violation"]) > 1e-8))
+                    options_s = self._split_rising(shoot, sol.v) if clean else None
+                    if clean and not options_s:
+                        # The rise is a jump at one instant (another limit's junction moves
+                        # this one's multiplier up): the gap, the hand-over and the start
+                        # there are the candidates.
+                        self._detail("  exact solve: R103 rises " + self._rise_report(shoot, sol.v))
+                        options_s = self._jump_splits(shoot, sol.v)
+                    self._detail(f"  exact solve: R103 {'clean' if clean else 'not clean'}, "
+                                 f"{len(options_s or [])} splits offered")
+                    for arcs_s, vals_s in (options_s or [])[:6]:
+                        entries_s, ev_s = self._mas_entries(arcs_s, vals_s)
+                        self.diagnostics.fired("R103")
+                        self._detail(f"  exact solve: R103 split {self._names(arcs_s)}")
+                        try:
+                            seed = self._multi_arc(kx, px, entries_s, max_nfev=self.attempt_nfev,
+                                                   open_end=True, **self.options).pack_arcs(
+                                                       sol.v[:shoot.n_base], ev_s)
+                        except _FAILURES:
+                            continue
+                        hit = self._exact_jump(entries_s, seed, tol_in, reorders + 1)
+                        if hit is not None:
+                            return hit
             except _FAILURES as exc:
                 self._detail(f"  exact solve failed: {exc}")
         return None
@@ -3983,6 +4108,53 @@ class Homotopy:
                 f"{np.round(d['touch_nu'], 6).tolist()}, mu rises "
                 f"{[float(f'{x:.3g}') for x in d.get('boundary_mu_rise', [])]}, mu ranges "
                 f"{[(round(a, 6), round(b, 6)) for a, b in d['boundary_mu']]}")
+
+    def _neighbour_state(self, start, le, scale):
+        """Rule R102: ``(shoot, v, off0)``, the route's start at a neighbour's answer, or None.
+
+        ``start`` is an exact answer of this problem at other parameters. Where each
+        limit's ``g`` differs between them by a constant (the limits' values moved, and
+        nothing else), this problem at offsets ``off0 = g_here - g_there`` is the
+        neighbour's, so its answer solves the route's shooting there; it is polished by
+        Newton. Offsets must not be negative (the neighbour's limits are looser)."""
+        if start is None or not getattr(start, "exact", False) or start.solution is None:
+            return None
+        k = self.kr
+        n_own = len(self.params)
+        here = np.asarray(self.params, dtype=float).copy()
+        there = np.asarray(start.params, dtype=float)[:n_own]
+        if there.shape != here.shape:
+            return None
+        zero = np.zeros(self.nc)
+        p_here = np.asarray(self.regularized_params(self._eps_at(le), zero, zero), dtype=float)
+        try:
+            self.params = there
+            p_there = np.asarray(self.regularized_params(self._eps_at(le), zero, zero), dtype=float)
+        finally:
+            self.params = here
+        try:
+            tr = start.shooting.trajectory(start.solution.v, 7)
+        except _FAILURES:
+            return None
+        diffs = np.array([np.asarray(k.constraint(t, z, p_here), dtype=float)
+                          - np.asarray(k.constraint(t, z, p_there), dtype=float)
+                          for t, z in zip(tr["t"], tr["z"])])
+        off0 = diffs.mean(axis=0)
+        if np.max(np.abs(diffs - off0)) > 1e-9 * max(1.0, float(np.max(scale))):
+            return None                    # not the limits' values alone
+        if np.min(off0) < -1e-12 * float(np.max(scale)):
+            return None                    # the neighbour's limits are not all looser
+        off0 = np.maximum(off0, 0.0)
+        try:
+            entries = self._entries(start.shooting)
+            shoot = self._smoothed(list(entries), self._eps_at(le), off0)
+            r = shoot.solve_newton(np.asarray(start.solution.v, dtype=float),
+                                   tol=_scaled(1e-10, start.solution.v), max_iterations=12)
+        except _FAILURES:
+            return None
+        if not r.success:
+            return None
+        return shoot, np.asarray(r.v, dtype=float), off0
 
     def _active_set(self, sol, eps0, s_max, steps, tol, max_solves=1500):
         """The active-set route: from the unconstrained regularized solution ``sol``
@@ -4032,7 +4204,17 @@ class Homotopy:
             draw = np.random.default_rng(self.offset_seed).uniform(0.5, 1.5, self.nc)
             off0 = peaks * (1.0 + draw) + 1e-3 * scale
         peaks0 = g.max(axis=0)
-        state = {"shoot": shoot, "v": sol.v, "le": le_start, "off": off0.copy(), "solves": 0}
+        v_start = sol.v
+        if self._route_start is not None:
+            # Rule R102: the route from a neighbour's answer, at the offsets that make this
+            # problem the neighbour's (its structure, its solution polished there).
+            got = self._neighbour_state(self._route_start, le_start, scale)
+            if got is not None:
+                shoot, v_start, off0 = got
+                self.diagnostics.fired("R102")
+                self._say(f"  R102: the route starts from the neighbour's answer, offsets "
+                          f"up to {float(np.max(off0 / scale)):.3g} of their scales")
+        state = {"shoot": shoot, "v": v_start, "le": le_start, "off": off0.copy(), "solves": 0}
         log_eps_min = state["le"] - s_max
         state["best_tight"], state["progress_at"] = np.inf, time.perf_counter()
 
@@ -4638,6 +4820,19 @@ class Homotopy:
                     r = got
                 if r is not None and not least:
                     break
+            if r is None and starts and self.neighbour_route and self._stages is None:
+                # Rule R102: one route from each neighbour in turn, its structure free to
+                # change on the way (the fixed-structure continuation above failed).
+                for s in starts:
+                    saved = self.portfolio
+                    self._route_start, self.portfolio = s, []
+                    try:
+                        got = self._solve(params, costates, final_time, **options)
+                    finally:
+                        self._route_start, self.portfolio = None, saved
+                    if got.exact:
+                        r = got
+                        break
             if r is not None:
                 pass
             elif only:
