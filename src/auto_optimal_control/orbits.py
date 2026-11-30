@@ -1,9 +1,10 @@
-"""Low-thrust transfers between orbits around a body, on ``orbitprop``'s dynamics.
+"""Low-thrust transfers between orbits around a body, on the dynamics of
+``analytical_astro_prop`` (the analytical-astro-prop package).
 
 The states are the modified equinoctial elements ``p, f, g, h, k, L``
-(:mod:`orbitprop.elements`) and the mass ``m``; the thrust direction ``u`` is a unit
+(:mod:`analytical_astro_prop.elements`) and the mass ``m``; the thrust direction ``u`` is a unit
 vector in the radial / transverse / normal frame. Units are canonical
-(:class:`orbitprop.CanonicalUnits`): ``mu = 1``, lengths in body radii, and the mass in
+(:class:`analytical_astro_prop.CanonicalUnits`): ``mu = 1``, lengths in body radii, and the mass in
 units of the initial mass, so ``T_max`` is the initial thrust acceleration in units of
 surface gravity ``mu / R^2`` (9.80 m/s^2 for the Earth) and ``c`` the exhaust speed in
 units of the circular speed at the surface (7.905 km/s).
@@ -14,8 +15,8 @@ orbit: its ``p, f, g, h, k`` given, the longitude ``L`` free (any phase).
 
 import sympy as sp
 
-from orbitprop import equinoctial
-from orbitprop.forces import Gravity
+from analytical_astro_prop import equinoctial
+from analytical_astro_prop.forces import Gravity
 
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
 

@@ -17,8 +17,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-
-from orbitprop import EARTH, CanonicalUnits
+from analytical_astro_prop import EARTH, CanonicalUnits
 
 UNITS = CanonicalUnits.of(EARTH)
 N_PER_REV = 72          # position samples per revolution

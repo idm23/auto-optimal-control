@@ -132,7 +132,7 @@ def test_orbit_census_cases_ladder_down_in_thrust_between_fixed_orbits():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
     from orbit_census import (FAMILIES, FUEL_FACTORS, FUEL_RUNGS, all_neighbours, case,
                               case_names, neighbours)
-    from orbitprop import EARTH, equinoctial_to_keplerian
+    from analytical_astro_prop import EARTH, equinoctial_to_keplerian
 
     names = case_names()
     n_fuel = len(FUEL_RUNGS) * len(FUEL_FACTORS)
@@ -184,13 +184,14 @@ def test_orbit_census_cases_ladder_down_in_thrust_between_fixed_orbits():
 
 
 def test_orbit_export_draws_the_orbits_in_earth_radii():
-    """The census page's geometry (benchmarks/orbit_export.py) agrees with orbitprop's:
-    positions, the thrust frame, and the start and target orbits."""
+    """The census page's geometry (benchmarks/orbit_export.py) agrees with
+    analytical_astro_prop's: positions, the thrust frame, and the start and target
+    orbits."""
     import numpy as np
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
     from orbit_export import frames, keplerian, orbit_curve, positions
-    from orbitprop import equinoctial_to_cartesian, keplerian_to_equinoctial
+    from analytical_astro_prop import equinoctial_to_cartesian, keplerian_to_equinoctial
 
     rng = np.random.default_rng(3)
     z = np.array([keplerian_to_equinoctial(rng.uniform(1.1, 7), rng.uniform(0, 0.7),
