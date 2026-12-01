@@ -525,8 +525,9 @@ r = h.solve([T, *q0, *qf, *limits], ([-50] * 18, [50] * 18))
 ```
 
 Two things make that possible, and both are automatic. A path constraint longer than
-200 operations written out goes on a **tape** (`tape.py`), a straight-line program with
-shared steps and automatic differentiation, instead of being differentiated as a
+200 operations written out goes on a **tape** (a `Graph` of
+[hybrid-variational-compiler](https://github.com/idm23/hybrid-variational-compiler)), a
+straight-line program with shared steps and automatic differentiation, instead of being differentiated as a
 SymPy tree: the first torque is 97084 operations written out, and all six are 923
 steps. And its boundary arcs are **solved at run time** (`riding.py`): one kernel solves
 the linear conditions for whichever limits are ridden, instead of one symbolic

@@ -13,7 +13,8 @@ from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
 from auto_optimal_control.robot import (GRAVITY, SIX_JOINT_LINKS, jerk_controlled_arm,
                                         joint_torques, link_frames)
-from auto_optimal_control.tape import Outlined, Tape, Unsupported
+from hybrid_variational_compiler import Graph as Tape
+from hybrid_variational_compiler import Outlined, Unsupported
 
 
 # -- tapes ------------------------------------------------------------------------
@@ -59,7 +60,7 @@ def test_tape_merges_what_a_tree_writes_out():
 
 def test_tape_refuses_what_it_cannot_differentiate():
     with pytest.raises(Unsupported):
-        Tape().from_sympy(sp.Abs(x))
+        Tape().from_sympy(sp.floor(x))
 
 
 def test_outlined_differentiates_through_sympy():

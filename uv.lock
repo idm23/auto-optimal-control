@@ -78,6 +78,7 @@ dependencies = [
     { name = "analytical-astro-prop" },
     { name = "cython" },
     { name = "fast-numerical-integration" },
+    { name = "hybrid-variational-compiler" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "setuptools" },
@@ -126,6 +127,7 @@ requires-dist = [
     { name = "casadi", marker = "extra == 'direct'", specifier = ">=3.6" },
     { name = "cython", specifier = ">=3.0" },
     { name = "fast-numerical-integration", specifier = ">=0.5.0" },
+    { name = "hybrid-variational-compiler", specifier = ">=0.2.0" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "scipy", marker = "extra == 'shooting'", specifier = ">=1.13" },
     { name = "setuptools", specifier = ">=77" },
@@ -938,6 +940,23 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/77/cd/9be253869fc42e764de7f3dedd6969af7d44ff9c3375214a3442a6f3fc08/fsspec-2026.9.0.tar.gz", hash = "sha256:0f08147951c8cb31d844c3547d631053b127863b60be04cf06e121333ee0e2fe", size = 333545, upload-time = "2026-09-18T17:50:42.825Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl", hash = "sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f", size = 221738, upload-time = "2026-09-18T17:50:41.341Z" },
+]
+
+[[package]]
+name = "hybrid-variational-compiler"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cython" },
+    { name = "fast-numerical-integration" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "setuptools" },
+    { name = "sympy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/e0/f193357a4a1281be115b8ed12682721e9a3cef1bf09d4ccc5ae7644d619e/hybrid_variational_compiler-0.2.0.tar.gz", hash = "sha256:cb71483208c4b2f234ebb165264845fbee442aeb09f75d5076f385a71a61581c", size = 44988, upload-time = "2026-12-01T18:05:43.567Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1f/a9/1d5829843a7ae4e96ed31d2be46673c59528b448437162fe0f48dc339754/hybrid_variational_compiler-0.2.0-py3-none-any.whl", hash = "sha256:ddc7dd1a6e8236e3f4f8f7c16e4068541ec3b5da26a5f09daf1bc945715a9b0b", size = 36044, upload-time = "2026-12-01T18:05:42.551Z" },
 ]
 
 [[package]]
