@@ -67,7 +67,7 @@ from sympy.printing.c import C99CodePrinter
 
 from auto_optimal_control.functions import greater, lesser
 from auto_optimal_control.riding import riding_kernels
-from hybrid_variational_compiler import cgen
+from hybrid_variational_compiler import Graph, Unsupported, cgen
 from hybrid_variational_compiler.symbolic import OUTLINED_PREFIX, Outlined
 
 
@@ -164,6 +164,8 @@ class _Function:
         self.mapping = mapping
         self.helpers = []
         self.post = []
+        self.graph = None          # outputs that are steps of a graph: see out_step
+        self.steps = []
 
     def zero_fill(self, array, size):
         if size:
@@ -171,6 +173,10 @@ class _Function:
 
     def out(self, lhs, expr):
         self.outputs.append((lhs, expr))
+
+    def out_step(self, lhs, step):
+        """Assign step ``step`` of ``self.graph`` (an :class:`_ArcGraph`) to ``lhs``."""
+        self.steps.append((lhs, step))
 
     def render(self, mapping):
         mapping = self.mapping or mapping
@@ -187,10 +193,25 @@ class _Function:
                 lines.append(f"    const double {s} = {_c(e)};")
             for (lhs, _), e in zip(keep, reduced):
                 lines.append(f"    {lhs} = {_c(e)};")
+        if self.steps:
+            lines += self._step_lines()
         lines += self.post
         lines.append("    return 0;")
         lines.append("}")
         return "\n".join(self.helpers + ["\n".join(lines)])
+
+    def _step_lines(self):
+        """Statements computing the outputs given as graph steps."""
+        arc = self.graph
+        zero = arc.graph.zero
+        keep = [(lhs, k) for lhs, k in self.steps if not (self.zero and k == zero)]
+        if not keep:
+            return []
+        prefix = "g_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
+        helpers, body, operand = cgen.block(arc.graph, [k for _, k in keep], arc.names,
+                                            prefix, arc.c_params)
+        self.helpers += helpers
+        return body + [f"    {lhs} = {operand(k)};" for lhs, k in keep]
 
     def _outlined_lines(self, exprs):
         """Statements computing the :class:`~hybrid_variational_compiler.symbolic.Outlined` steps used.
@@ -219,27 +240,118 @@ class _Function:
                               f"(void){OUTLINED_PREFIX}{k};" for k in steps]
 
 
+class _ArcGraph:
+    """The state-costate dynamics on an arc, ``F = [f, -dH/dx]``, built on a graph.
+
+    ``H`` is recorded once with the controls as inputs, and the costate rates
+    are its gradient in the states, one reverse pass; the arc's control laws
+    are substituted after. SymPy's ``diff`` writes each ``dH/dx`` out and its
+    Jacobian takes most of code generation on large dynamics; here ``F`` and its
+    derivatives take milliseconds and are about half the size. The steps are
+    printed with :func:`hybrid_variational_compiler.cgen.block`.
+
+    The graph is the one the problem's :class:`Outlined` steps belong to, if
+    there are any. Input names are the symbols' names; ``names`` gives the C
+    text of each in a kernel ``(t, z, p, arc)``. Raises :class:`Unsupported`
+    where a graph cannot record the problem.
+    """
+
+    c_params = _TZP + [("const int*", "arc")]
+
+    def __init__(self, pmp, flags):
+        laws = _arc_laws(pmp, flags)
+        penalties = _arc_penalties(pmp, flags)
+        H = pmp.hamiltonian_full - pmp.penalty
+        exprs = [H, *laws, *pmp.problem.dynamics, *(c.expr for _, c in penalties),
+                 *(c.penalty for _, c in penalties)]
+        graphs = {node.graph for e in exprs for node in sp.sympify(e).atoms(Outlined)}
+        if len(graphs) > 1:
+            raise Unsupported("outlined steps of more than one graph")
+        g = self.graph = graphs.pop() if graphs else Graph()
+        self.names = {pmp.time.name: "t"}
+        self.names.update({s.name: f"z[{i}]" for i, s in enumerate(pmp.z)})
+        self.names.update({s.name: f"p[{j}]" for j, s in enumerate(pmp.params)})
+        self.names.update({s.name: f"(arc[{k}] ? 1.0 : 0.0)" for k, s in enumerate(flags)})
+        taken = [pmp.time, *pmp.z, *pmp.params, *flags]
+        if len({s.name for s in (*taken, *pmp.control_law)}) != len(taken) + len(pmp.control_law):
+            raise Unsupported("two symbols share a name")
+
+        states = [x.name for x in pmp.states]
+        n = len(states)
+        F = [g.from_sympy(f) for f in pmp.problem.dynamics]
+        F += [g.neg(d) for d in g.gradient(g.from_sympy(H), states)]
+        for flag, c in penalties:
+            gq = g.from_sympy(c.expr)
+            w = g.mul(g.from_sympy(flag * c.penalty), gq)
+            F[n:] = [g.sub(e, g.mul(w, d)) for e, d in zip(F[n:], g.gradient(gq, states))]
+        self.F = g.substitute(F, {u.name: g.from_sympy(law)
+                                  for u, law in zip(pmp.control_law, laws)})
+        for k in self.F:
+            if not set(g.input_names(k)) <= self.names.keys():
+                raise Unsupported(f"F depends on {set(g.input_names(k)) - self.names.keys()}")
+        self.time, self.z = pmp.time.name, [s.name for s in pmp.z]
+        self.params = [s.name for s in pmp.params]
+        self._free = {}
+        self._cache = {}
+
+    def uses(self, k, name):
+        """Whether ``F[k]`` depends on input ``name``."""
+        return self.graph.depends_on(self.F[k], name)
+
+    def outputs(self, off):
+        """``F``'s steps with the flags in ``off`` (symbols) set to zero."""
+        key = frozenset(s.name for s in off)
+        if key not in self._free:
+            zero = {name: self.graph.zero for name in key}
+            self._free[key] = self.graph.substitute(self.F, zero) if zero else self.F
+        return self._free[key]
+
+    def jacobian(self, off, wrt):
+        """``dF/dz``, ``dF/dp`` or ``dF/dt`` (``wrt``: ``"z"``, ``"p"``, ``"t"``) as rows of steps."""
+        key = (frozenset(s.name for s in off), wrt)
+        if key not in self._cache:
+            F = self.outputs(off)
+            if wrt == "t":
+                self._cache[key] = [[self.graph.diff(e, self.time)] for e in F]
+            else:
+                names = self.z if wrt == "z" else self.params
+                self._cache[key] = self.graph.jacobian(F, names)
+        return self._cache[key]
+
+
+def _arc_penalties(pmp, flags):
+    """``(flag, constraint)`` for each path constraint with a penalty."""
+    nsw = len(pmp.switching_functions)
+    return [(flag, c) for c, flag in zip(pmp.path_constraints, flags[nsw:])
+            if c.penalty is not None]
+
+
 def _arc_dynamics(pmp, flags):
-    """Dynamics and running cost with each mode fixed by a 0/1 flag.
+    """State rates and running cost with each mode fixed by a 0/1 flag.
 
     On an arc, bang-bang control k equals ``flag_k * upper + (1 - flag_k) *
     lower``, a smooth expression, so derivatives with respect to parameters in
     the bounds come out right. Path constraint c's penalty is
-    ``flag_{NSW + c} * w / 2 * g**2``.
+    ``flag_{NSW + c} * w / 2 * g**2``. The costate rates are
+    :func:`_arc_costate_rates`, or :class:`_ArcGraph`'s.
     """
-    nsw = len(pmp.switching_functions)
+    law = {u: _smooth(e) for u, e in zip(pmp.control_law, _arc_laws(pmp, flags))}
+    xdot = [f.subs(law) for f in pmp.problem.dynamics]
+    cost = pmp.problem.running_cost.subs(law)
+    for flag, c in _arc_penalties(pmp, flags):
+        cost += flag * c.penalty / 2 * c.expr ** 2
+    return [_smooth(e) for e in xdot], _smooth(cost)
+
+
+def _arc_costate_rates(pmp, flags):
+    """``-dH/dx`` at the arc's laws, in SymPy (where :class:`_ArcGraph` cannot record ``H``)."""
     law = {u: _smooth(e) for u, e in zip(pmp.control_law, _arc_laws(pmp, flags))}
     H = pmp.hamiltonian_full - pmp.penalty      # the penalty is added per arc below
-    xdot = [f.subs(law) for f in pmp.problem.dynamics]
     lamdot = [-sp.diff(H, x).subs(law) for x in pmp.states]
-    cost = pmp.problem.running_cost.subs(law)
-    for c, flag in zip(pmp.path_constraints, flags[nsw:]):
-        if c.penalty is None:
-            continue
-        cost += flag * c.penalty / 2 * c.expr ** 2
+    for flag, c in _arc_penalties(pmp, flags):
         lamdot = [e - flag * c.penalty * c.expr * sp.diff(c.expr, x)
                   for e, x in zip(lamdot, pmp.states)]
-    return [_smooth(e) for e in xdot + lamdot], _smooth(cost)
+    return [_smooth(e) for e in lamdot]
 
 
 def _kinks(laws):
@@ -263,6 +375,7 @@ def _kinks(laws):
 def _stm_pattern(F, S, flags, z):
     """What ``Phi`` can hold on the fixed arcs of ``propagate``.
 
+    ``F`` is the symbols each ``F[i]`` involves.
     ``(depends, reach)``, both ``NZ x NZ``: ``depends[i, k]`` when ``F[i]`` involves ``z[k]``,
     and ``reach[i, j]`` when ``z[i]`` can respond to its start ``z[j]``: by the flow, or by the
     jump at switch ``k``, which adds ``dF @ grad S_k`` to ``Phi`` wherever ``F`` holds flag ``k``.
@@ -271,11 +384,11 @@ def _stm_pattern(F, S, flags, z):
     index = {s: i for i, s in enumerate(z)}
     n = len(z)
     depends = np.zeros((n, n), dtype=bool)
-    for i, e in enumerate(F):
-        depends[i, [index[s] for s in e.free_symbols if s in index]] = True
+    for i, used in enumerate(F):
+        depends[i, [index[s] for s in used if s in index]] = True
     edges = depends | np.eye(n, dtype=bool)
     for flag, e in zip(flags, S):
-        rows = [i for i, f in enumerate(F) if flag in f.free_symbols]
+        rows = [i for i, used in enumerate(F) if flag in used]
         edges[np.ix_(rows, [index[s] for s in e.free_symbols if s in index])] = True
     reach = edges
     while True:
@@ -390,7 +503,15 @@ def generate_c(pmp, name=None):
                   (f"    const double on{k} = arc[{k}] ? 1.0 : 0.0;", f"    (void)on{k};")]
 
     F = [_smooth(e) for e in pmp.dynamics]
-    F_arc, L_arc = _arc_dynamics(pmp, flags)
+    xdot_arc, L_arc = _arc_dynamics(pmp, flags)
+    # F on an arc and its derivatives on a graph (see _ArcGraph); in SymPy where a graph
+    # cannot record the problem.
+    try:
+        arc_graph = _ArcGraph(pmp, flags)
+        F_arc = None
+    except Unsupported:
+        arc_graph = None
+        F_arc = xdot_arc + _arc_costate_rates(pmp, flags)
     K_arc = _kinks(_arc_laws(pmp, flags))
     NK = len(K_arc)
     z_c = [mapping[s] for s in pmp.z]
@@ -409,7 +530,11 @@ def generate_c(pmp, name=None):
     # A path constraint's penalty is ``flag * w * g * dg``: its whole tape, Hessian and all, for
     # a flag that is usually zero. So each arc kernel comes in two, chosen by the flags.
     no_penalty = {flag: sp.Integer(0) for flag in flags[NSW:]}
-    penalty_flags = any(flag in e.free_symbols for flag in flags[NSW:] for e in F_arc)
+    if arc_graph is not None:
+        penalty_flags = any(arc_graph.uses(i, flag.name) for flag in flags[NSW:]
+                            for i in range(NZ))
+    else:
+        penalty_flags = any(flag in e.free_symbols for flag in flags[NSW:] for e in F_arc)
     penalty_guard = " || ".join(f"arc[{NSW + c}]" for c in range(NC))
     arc_kernels = []
 
@@ -432,27 +557,33 @@ def generate_c(pmp, name=None):
                                  f"{P}{name}_free(t, z, p, arc, {out});\n}}\n"))
 
     def write_rhs(f, off):
+        if arc_graph is not None:
+            f.graph = arc_graph
+            for i, k in enumerate(arc_graph.outputs(off)):
+                f.out_step(f"dz[{i}]", k)
+            return
         for i, e in enumerate(F_arc):
             f.out(f"dz[{i}]", e.xreplace(off))
 
-    def write_jac(f, off):
-        f.zero_fill("A", NZ * NZ)
-        for i, e in enumerate(F_arc_c):
-            for j, zj in enumerate(z_c):
-                f.out(f"A[{i * NZ + j}]", sp.diff(e.xreplace(off), zj))
+    def write_derivative(array, wrt, symbols, width):
+        def write(f, off):
+            f.zero_fill(array, NZ * width)
+            if arc_graph is not None:
+                f.graph = arc_graph
+                for i, row in enumerate(arc_graph.jacobian(off, wrt)):
+                    for j, k in enumerate(row):
+                        f.out_step(f"{array}[{i * width + j}]", k)
+                return
+            for i, e in enumerate(F_arc_c):
+                for j, s in enumerate(symbols):
+                    f.out(f"{array}[{i * width + j}]", sp.diff(e.xreplace(off), s))
+        return write
 
-    def write_dfdp(f, off):
-        f.zero_fill("B", NZ * NP)
-        for i, e in enumerate(F_arc_c):
-            for j, pj in enumerate(p_c):
-                f.out(f"B[{i * NP + j}]", sp.diff(e.xreplace(off), pj))
+    write_jac = write_derivative("A", "z", z_c, NZ)
+    write_dfdp = write_derivative("B", "p", p_c, NP)
+    write_dfdt = write_derivative("Ft", "t", [t_sym], 1)
 
-    def write_dfdt(f, off):
-        f.zero_fill("Ft", NZ)
-        for i, e in enumerate(F_arc_c):
-            f.out(f"Ft[{i}]", sp.diff(e.xreplace(off), t_sym))
-
-    F_arc_c = [e.xreplace(mapping) for e in F_arc]
+    F_arc_c = None if F_arc is None else [e.xreplace(mapping) for e in F_arc]
     per_arc("rhs_arc", "dz", write_rhs)
     per_arc("jac_arc", "A", write_jac)
     per_arc("dfdp_arc", "B", write_dfdp)
@@ -489,7 +620,6 @@ def generate_c(pmp, name=None):
         f.out(f"K[{i}]", e)
     functions.append(f)
 
-    xdot_arc = F_arc[:n]
     Gdot = [_smooth(sp.diff(c.expr, pmp.time)
                     + sum(sp.diff(c.expr, x) * xd for x, xd in zip(pmp.states, xdot_arc)))
             for c in pmp.path_constraints]
@@ -930,8 +1060,15 @@ def generate_c(pmp, name=None):
                                              ("t", "z", "p", "g"), ("t", "z", "p", "k", "held"))))
 
     NSET = len(pmp.boundary_sets)
+    if arc_graph is not None:
+        c_symbol = {s.name: z_c[i] for i, s in enumerate(pmp.z)}
+        c_symbol.update({flag.name: flag for flag in flags})
+        used = [{c_symbol[name] for name in arc_graph.graph.input_names(k) if name in c_symbol}
+                for k in arc_graph.outputs(no_penalty)]
+    else:
+        used = [e.xreplace(no_penalty).free_symbols for e in F_arc_c]
     NPHI, SPARSE_STM, sparse_sigs, sparse_stm = _sparse_stm(
-        P, NZ, *_stm_pattern([e.xreplace(no_penalty) for e in F_arc_c], S_c, flags, z_c))
+        P, NZ, *_stm_pattern(used, S_c, flags, z_c))
     PENALTY_FLAGS = int(penalty_flags)
     macros = dict(NZ=NZ, NP=NP, NSW=NSW, NC=NC, NM=NM, NK=NK, NU=NU, NNU=NNU, NR=NR, QMAX=QMAX,
                   NSET=NSET, MSET=MSET, FREE_TF=int(free_tf), NPHI=NPHI, SPARSE_STM=SPARSE_STM,

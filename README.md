@@ -99,6 +99,14 @@ takes about 10 s and later ones load instantly, across processes too. The
 cache is in `~/.cache/auto-optimal-control`, or `$AUTO_OPTIMAL_CONTROL_CACHE`
 if set. Building needs a C compiler.
 
+The state–costate dynamics on an arc, which the STM integrates, and their
+Jacobians in `z`, `p` and `t` are built on a `Graph` of
+[hybrid-variational-compiler](https://github.com/idm23/hybrid-variational-compiler)
+rather than in SymPy. `H` is recorded once, the costate rates `-dH/dx` are one
+reverse pass through it, and the control law goes in afterwards. On the J2
+low-thrust transfer (`orbits.low_thrust_transfer()`), that takes generating the
+C from 168 s to 7 s, and the Jacobian kernel runs 25% faster.
+
 **The forward map (from an initial costate to an extremal):**
 
 | Call | Returns |
