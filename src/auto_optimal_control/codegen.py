@@ -67,7 +67,8 @@ from sympy.printing.c import C99CodePrinter
 
 from auto_optimal_control.functions import greater, lesser
 from auto_optimal_control.riding import riding_kernels
-from auto_optimal_control.tape import OUTLINED_PREFIX, Outlined
+from hybrid_variational_compiler import cgen
+from hybrid_variational_compiler.symbolic import OUTLINED_PREFIX, Outlined
 
 
 class _Printer(C99CodePrinter):
@@ -148,6 +149,9 @@ def _smooth(expr):
     return expr
 
 
+_TZP = [("double", "t"), ("const double*", "z"), ("const double*", "p")]
+
+
 class _Function:
     """One generated C function: outputs computed through common subexpressions."""
 
@@ -189,7 +193,7 @@ class _Function:
         return "\n".join(self.helpers + ["\n".join(lines)])
 
     def _outlined_lines(self, exprs):
-        """Statements computing the :class:`~auto_optimal_control.tape.Outlined` steps used.
+        """Statements computing the :class:`~hybrid_variational_compiler.symbolic.Outlined` steps used.
 
         What each input of the tape is called here comes from the functions' own
         arguments. The boundary residuals work on ``tf`` and ``zf``, which go by
@@ -198,7 +202,7 @@ class _Function:
         nodes = [node for e in exprs for node in sp.sympify(e).atoms(Outlined)]
         if not nodes:
             return []
-        tape = nodes[0].tape
+        tape = nodes[0].graph
         names = {}
         for node in nodes:
             names.update(zip(tape.input_names(int(node.args[0])), map(str, node.args[1:])))
@@ -208,7 +212,7 @@ class _Function:
                      for name, text in names.items()}
         steps = sorted({int(node.args[0]) for node in nodes})
         prefix = "h_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
-        helpers, body, operand = tape.c_block(steps, names, prefix, args="t, z, p, 0, 0")
+        helpers, body, operand = cgen.block(tape, steps, names, prefix, _TZP)
         self.helpers = helpers
         head = ["    const double t = tf; const double* z = zf; (void)t; (void)z;"] if boundary else []
         return head + body + [f"    const double {OUTLINED_PREFIX}{k} = {operand(k)}; "

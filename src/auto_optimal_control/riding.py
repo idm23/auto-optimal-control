@@ -20,14 +20,15 @@ their bounds and solving the same system with those rows added, until the contro
 in bounds and the bounds' multipliers have the right signs. A held control does not
 move with ``z``, so the rule for ``dy/dz`` is unchanged.
 
-Everything about the limits comes from :class:`~auto_optimal_control.tape.Tape`
-steps of their state parts, the *roots* (``tau`` for both ``tau - tau_max`` and
+Everything about the limits comes from steps of a
+:class:`hybrid_variational_compiler.Graph`, the tape of of their state parts, the *roots* (``tau`` for both ``tau - tau_max`` and
 ``-tau - tau_max``): the rate along the dynamics in one forward pass, its
 gradient in one reverse pass, and the second derivatives of
 ``sum_k mu_k h_k^(q_k)``, one scalar however many limits are active.
 """
 
 import sympy as sp
+from hybrid_variational_compiler import cgen
 
 # Slots in the riding's warm-start cache (per thread): see ``r_warm`` in the C.
 WARM_SLOTS = 64
@@ -39,9 +40,14 @@ def _names(pmp, mapping, extra=()):
     return names
 
 
+_HELPER_ARGS = [("double", "t"), ("const double*", "z"), ("const double*", "p"),
+                ("const double*", "u"), ("const double*", "mu")]
+
+
 def _tape_function(tape, name, args, outputs, names, zero=()):
     """A C function of ``outputs``, pairs of a left-hand side and a tape step."""
-    helpers, body, operand = tape.c_block([s for _, s in outputs], names, f"h_{name}")
+    helpers, body, operand = cgen.block(tape, [s for _, s in outputs], names, f"h_{name}",
+                                        _HELPER_ARGS)
     lines = [f"static void {name}({args}) {{",
              "    (void)t; (void)z; (void)p; (void)u; (void)mu;"]
     lines += [f"    for (int i_ = 0; i_ < {size}; ++i_) {array}[i_] = 0.0;" for array, size in zero]

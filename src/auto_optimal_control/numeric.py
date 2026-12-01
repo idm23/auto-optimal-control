@@ -13,7 +13,7 @@ vector ``p``, in the orders of ``system.z`` and ``system.params``.
 import numpy as np
 import sympy as sp
 
-from auto_optimal_control.tape import Outlined
+from hybrid_variational_compiler import Outlined
 
 
 def _vector(fn):

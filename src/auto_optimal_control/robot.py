@@ -4,7 +4,7 @@
 Paul, 1980) and works on symbols without simplifying anything. Written out,
 its result for six joints has about a hundred thousand operations; as a graph
 it has about a thousand, which is how :func:`~auto_optimal_control.pontryagin.derive`
-then treats it (:mod:`~auto_optimal_control.tape`). :func:`jerk_controlled_arm`
+then treats it (a :class:`hybrid_variational_compiler.Graph`). :func:`jerk_controlled_arm`
 turns a link table into an optimal control problem.
 """
 

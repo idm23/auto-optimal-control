@@ -26,6 +26,8 @@ dependencies = [
     "analytical-astro-prop>=0.1.0",
     "cython>=3.0",
     "fast-numerical-integration>=0.5.0",
+    # Large expressions as graphs (tapes) and their derivatives.
+    "hybrid-variational-compiler>=0.2.0",
     "numpy>=2.0",
     "setuptools>=77",
     "sympy>=1.12",

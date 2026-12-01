@@ -52,7 +52,7 @@ import sympy as sp
 
 from auto_optimal_control.functions import greater, lesser
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
-from auto_optimal_control.tape import Outlined, Tape, Unsupported
+from hybrid_variational_compiler import Graph, Outlined, Unsupported
 
 
 @dataclass(frozen=True)
@@ -204,7 +204,7 @@ class RidingSystem:
     kernel for all of them.
     """
 
-    tape: Tape
+    tape: Graph
     roots: tuple
     root_of: tuple
     sign_of: tuple
@@ -758,7 +758,7 @@ def _outline(problem, above):
     if above is None or not any(sp.count_ops(c.expr) > above for c in limits):
         return None
     variables = {problem.time, *problem.states}
-    tape, rng = Tape(), np.random.default_rng(0)
+    tape, rng = Graph(), np.random.default_rng(0)
     points = [{}, {}]
 
     def values(i):
@@ -938,8 +938,8 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
     1 derives single limits only; by default it is 2, or, when the arcs are
     solved at run time, as many as the controls allow while the sets number at
     most :data:`MAX_RUN_TIME_SETS`. A path constraint with more than
-    ``outline_above`` operations written out goes on a tape
-    (:mod:`~auto_optimal_control.tape`), and its arcs, when they qualify, are
+    ``outline_above`` operations written out goes on a tape (a
+    :class:`hybrid_variational_compiler.Graph`), and its arcs, when they qualify, are
     solved at run time (:mod:`~auto_optimal_control.riding`); ``None`` keeps
     everything symbolic. Returns a :class:`PontryaginSystem`.
     """
