@@ -7,8 +7,10 @@ import time
 
 import numpy as np
 import pytest
+import sympy as sp
 
 from auto_optimal_control.build import build_kernels
+from auto_optimal_control.codegen import _ArcGraph
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.examples import all_examples, double_integrator_min_energy
 from fast_numerical_integration.integrators import integrate, solve_ivp
@@ -94,6 +96,16 @@ def test_derivative_kernels_match_finite_differences(compiled, name):
             np.testing.assert_allclose(J["tf"], fd(lambda a: k.residual(z0, zf, nu, a[0], p), [tf])[:, 0],
                                        rtol=1e-6, atol=1e-7)
         np.testing.assert_allclose(J["p"], fd(lambda a: k.residual(z0, zf, nu, tf, a), p), rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_arc_derivatives_are_taken_on_a_graph(compiled, name):
+    """Every example's arc dynamics record on a graph: none falls back to SymPy's diff."""
+    pmp = compiled[name][0]
+    flags = sp.symbols(f"on0:{len(pmp.switching_functions) + len(pmp.path_constraints)}")
+    arc = _ArcGraph(pmp, list(flags))
+    J = arc.jacobian({}, "z")
+    assert len(J) == len(J[0]) == len(pmp.z)
 
 
 @pytest.mark.parametrize("name", NAMES)
