@@ -61,13 +61,17 @@ def test_lemma_ws_the_exact_tangent_is_the_paths(kernel_cache):
     decade) and along the offsets is the path's own. From ``v`` the Euler step
     ``v + d t`` is within O(d^2) of the solution at ``d``, so its relative error falls
     with ``d``. (Below ``d = 1e-3`` the order-2 arc's exit time, nearly free at the
-    solver's tolerance, wanders by more than the error.)"""
+    solver's tolerance, wanders by more than the error. For the same reason ``v`` is
+    first polished by the Newton solve the moved points get: where the solve stopped
+    along that direction differs by a few 1e-6 from one machine's rounding to
+    another's, which at ``d = 1e-3`` is as large as the error itself.)"""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
     assert r.exact, r.message
     assert h.weight_scales and ("boundary", "v_max") in r.arcs
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert len(sh.params) == len(h.params) + 1 + 2 * h.nc
+    v = h._moved(sh, 0.0, np.zeros(h.nc)).solve_newton(v, tol=1e-12, max_iterations=10).v
     for dle, doff in ((1.0, np.zeros(h.nc)), (0.0, np.full(h.nc, 0.05))):
         t = h._exact_tangent(sh, v, dle, doff)
         assert t is not None
