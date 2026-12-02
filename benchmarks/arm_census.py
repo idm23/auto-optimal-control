@@ -10,9 +10,10 @@ and 15 rest-to-rest motions with fixed limits (``rest<i>``). Then each of these 
 with joint rate limits (order 2) at 90%, 80% or 70% of the jerk-limited motion's peak
 rates (``vgoal<i>@<pct>``, ``vrest<i>``), frozen in ``rate_cases.json``
 (``rate_cases.py``); their rows say which limits the answer holds, and which at once.
-The position cases (``position_cases.json``) cap the joints that overshoot, and the
+The position cases (``position_cases.json``) cap the joints that overshoot. The
 obstacle cases (``ograze<i>``, ``oblock<i>``, ``owall<i>``; ``obstacle_cases.json``) put
-a sphere or a wall in a rest case's way. Each row records the
+a sphere or a wall in a rest case's way; they are no longer in the census, and run only
+with ``--obstacles`` or by name with ``--cases``. Each row records the
 outcome, the time, and ``HomotopyResult.diagnostics``: failed evaluations by class,
 route steps by outcome, converged answers rejected by check, and rules fired.
 
@@ -260,11 +261,15 @@ def main(argv=None):
                          "(docs/_static/census/data)")
     ap.add_argument("--parallel-routes", action="store_true",
                     help="run R15's routes at once (each case then uses one core per route)")
+    ap.add_argument("--obstacles", action="store_true",
+                    help="add the obstacle cases (obstacle_cases.json), which the census "
+                         "and its page leave out")
     args = ap.parse_args(argv)
     setup(args)
     names = args.cases or ([f"goal{i}@{p}" for i in range(10) for p in (90, 80, 70)]
                            + [f"rest{i}" for i in range(15)] + list(RATE_CASES)
-                           + list(POSITION_CASES) + list(OBSTACLE_CASES))
+                           + list(POSITION_CASES)
+                           + (list(OBSTACLE_CASES) if args.obstacles else []))
     # Every arm the cases need is built before the workers fork.
     for n in names:
         homotopy_for(n)
