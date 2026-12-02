@@ -554,6 +554,27 @@ margin is zero exactly when the corner is the only control that holds $g$.
   outside the box on $(t_c, t_c + h)$.
 - **Used by.** Refutes R12.
 
+### CJ. Conjugate times are where the Jacobi fields' state parts become dependent — proved (classical)
+
+- **Statement.** Let a single-arc extremal have a fixed final time, no switches and a
+  control law along which $H_{uu} > 0$. Let $Y_0$ span the initial Lagrangian subspace
+  ($\delta\lambda_i$ free on the fixed initial states, $\delta x_i$ free on the free ones)
+  and $X(t)$ be the state rows of $\Phi(t, t_0) Y_0$. A time $t_c \in (t_0, t_f)$ with
+  $\det X(t_c) = 0$ is conjugate to $t_0$. With the final state fixed, the extremal is not
+  a local minimum if there is one, and is a strong local minimum if there is none.
+- **Proof.** The Jacobi fields of the accessory problem are the solutions of the
+  variational equation of the state–costate flow, $\Phi(t, t_0) Y_0$; a conjugate time is
+  where one of them returns to $\delta x = 0$ (Bonnard, Caillau & Trélat 2007; Agrachev &
+  Sachkov 2004, ch. 21).
+- **Consequence.** The second-order check costs the STM the shooting already integrates,
+  chained over a grid, and Brent's method on $\det X$ between bracketing grid times
+  (`conjugate.conjugate_times`); on $\min \int (u^2 - x^2)$ it finds the multiples of
+  $\pi$ to $10^{-13}$.
+- **Gaps.** A free final state needs the focal test against the terminal manifold (the
+  fixed-endpoint test is then only necessary); a free final time, switching times and
+  constrained arcs are not covered.
+- **Used by.** `docs/zoo.md` (a diagnostic on accepted answers; no rule).
+
 ## Entries in progress
 
 ### L2. A touch of an order-2 limit at its own control's bound is ill-conditioned — sketch, with evidence
