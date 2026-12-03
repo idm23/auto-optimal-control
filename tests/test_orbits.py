@@ -47,3 +47,18 @@ def test_the_fuel_transfers_direction_does_not_depend_on_the_throttle():
         assert "lam_p" in names
         # and the throttle's own law is free of every control
         assert not D.control_law[P.controls[3]].free_symbols & set(P.controls)
+
+
+def test_a_free_node_target_keeps_the_inclination_not_the_node():
+    """With ``free_node`` the target fixes ``p, f, g`` and ``h^2 + k^2`` (the inclination):
+    any node is on it."""
+    P = low_thrust_transfer(objective="time", zonal_degree=2, free_node=True)
+    p, f, g, h, k = P.states[:5]
+    assert len(P.terminal_constraints) == 4
+    hf, kf = P.params[-2:]
+    values = {h: 0.3, k: 0.4, hf: 0.5, kf: 0.0}
+    psi, = [c for c in P.terminal_constraints if h in c.free_symbols]
+    assert float(psi.subs(values)) == pytest.approx(0.0, abs=1e-15)
+    assert float(psi.subs({**values, h: 0.0, k: 0.5})) == pytest.approx(0.0, abs=1e-15)
+    assert float(psi.subs({**values, h: 0.0, k: 0.6})) != pytest.approx(0.0)
+    derive(P)
