@@ -48,5 +48,6 @@ notes/lemma_register
 notes/route_family
 census
 orbit_census
+full_force_raise
 zoo
 ```

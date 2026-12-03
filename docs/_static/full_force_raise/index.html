@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A raise optimal under J2, flown through the full forces</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1f; --muted: #6b6b70; --line: #e4e4e2; --grid: #ececea;
+  --earth: #d9e4ee; --earth-line: #b7c7d6; --path0: #2f5d8a; --path1: #c9a227; --start: #2f5d8a;
+  --target: #8a8a8f; --craft: #1d1d1f; --thrust: #c0392b; --accent: #2f5d8a;
+  --s-all: #257de0; --s-drag: #f47230; --s-field: #00b894;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --bg: #141416; --panel: #1c1c1f; --ink: #ececef; --muted: #9a9aa2; --line: #2c2c31; --grid: #26262a;
+    --earth: #22303d; --earth-line: #34495c; --path0: #7fb0e0; --path1: #e0c060; --start: #7fb0e0;
+    --target: #77777e; --craft: #ececef; --thrust: #ff6b5e; --accent: #7fb0e0;
+    --s-all: #338ced; --s-drag: #e76624; --s-field: #00a888;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #141416; --panel: #1c1c1f; --ink: #ececef; --muted: #9a9aa2; --line: #2c2c31; --grid: #26262a;
+  --earth: #22303d; --earth-line: #34495c; --path0: #7fb0e0; --path1: #e0c060; --start: #7fb0e0;
+  --target: #77777e; --craft: #ececef; --thrust: #ff6b5e; --accent: #7fb0e0;
+  --s-all: #338ced; --s-drag: #e76624; --s-field: #00a888;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 24px; margin: 0 0 4px; }
+h2 { font-size: 18px; margin: 0 0 4px; }
+.lede { color: var(--muted); margin: 0 0 16px; max-width: 800px; }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+button, select { font: inherit; font-size: 13px; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button.on { background: var(--accent); color: var(--panel); border-color: var(--accent); }
+.summary { display: flex; gap: 26px; flex-wrap: wrap; margin: 0 0 16px; }
+.stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font-size: 13px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 18px; }
+.viewer { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+@media (max-width: 760px) { .viewer { grid-template-columns: 1fr; } }
+.meta { color: var(--muted); font-size: 13px; margin: 0 0 8px; font-variant-numeric: tabular-nums; }
+#orbit, #offset { width: 100%; aspect-ratio: 1 / 1; display: block; border-radius: 6px; }
+#orbit { touch-action: none; cursor: grab; }
+#strips { width: 100%; height: 330px; display: block; }
+.controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+input[type=range] { flex: 1; min-width: 140px; accent-color: var(--accent); }
+.hint { color: var(--muted); font-size: 12px; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 6px; }
+.sw { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 4px; border-radius: 2px; }
+.dot { display: inline-block; width: 9px; height: 9px; vertical-align: middle; margin-right: 4px; border-radius: 50%; }
+.readout { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 6px; }
+.readout td { padding: 1px 10px 1px 0; }
+.readout td.n { text-align: right; color: var(--ink); }
+table.data { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+table.data th, table.data td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: right; }
+table.data th:first-child, table.data td:first-child { text-align: left; }
+table.data th { color: var(--muted); font-weight: 600; }
+table.data tr.headline td { font-weight: 600; }
+table.data tr.diag td { color: var(--muted); font-style: italic; }
+.tbd { color: var(--muted); font-style: italic; }
+.wrap { position: relative; }
+#tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 8px; font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.note { color: var(--muted); font-size: 13px; max-width: 800px; }
+</style>
+</head>
+<body>
+<main>
+<h1>A raise optimal under J2, flown through the full forces</h1>
+<p class="lede">An electric spacecraft (1 mN/kg, Isp 3000 s) raises its circular orbit from 400 to 550 km at 53°,
+the node free, from 0h UTC on 1 June 2026. AOC solves the transfer under J2, the model it optimizes with. Here
+its thrust, as a function of time, is flown open loop by analytical-astro-prop's propagator under the full force
+models: the EIGEN-6S field to 30 × 30 turning with the Earth, the Sun and Moon, NRLMSISE-00 drag, solar
+radiation pressure with the Earth's and Moon's shadows, and the relativistic terms. Flown under J2 alone it lands
+on AOC's answer to under a millimetre; everything below is measured against that plan. <b>Step 2</b>, the
+transfer re-solved by AOC under the full forces, is to come.</p>
+
+<div class="filters" id="filters"></div>
+<div class="summary" id="summary"></div>
+
+<section class="panel">
+  <div class="viewer">
+    <div>
+      <h2>The plan</h2>
+      <div class="meta" id="plan-meta"></div>
+      <canvas id="orbit" aria-label="The planned transfer around the Earth"></canvas>
+      <div class="legend">
+        <span><i class="sw" style="background:var(--start)"></i>start orbit</span>
+        <span><i class="sw" style="background:var(--target)"></i>target orbit</span>
+        <span><i class="sw" style="background:linear-gradient(90deg,var(--path0),var(--path1))"></i>transfer</span>
+        <span><i class="sw" style="background:var(--thrust)"></i>thrust</span>
+      </div>
+    </div>
+    <div>
+      <h2>Where the spacecraft really is</h2>
+      <div class="meta">Its offset from the plan, seen from behind the planned spacecraft (at the cross):
+        along-track to the right, cross-track up, in kilometres. The two axes have their own scales: the
+        spacecraft drifts along-track tens of times farther than across.</div>
+      <canvas id="offset" aria-label="The offset of each force set's spacecraft from the plan"></canvas>
+      <div class="legend" id="offset-legend"></div>
+      <table class="readout" id="readout"></table>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="play">Pause</button>
+    <input type="range" id="scrub" min="0" max="1000" value="0" aria-label="Time">
+    <select id="speed" aria-label="Speed">
+      <option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option>
+    </select>
+    <span class="hint" id="clock"></span>
+  </div>
+  <div class="hint">Drag the orbit to turn it.</div>
+</section>
+
+<section class="panel">
+  <h2>The elements against the plan's</h2>
+  <div class="meta">Each averaged over a revolution, so what is left is the drift, not the wobble within an orbit.
+    Hover for values.</div>
+  <div class="wrap"><canvas id="strips" aria-label="Semi-major axis, eccentricity and inclination against the plan's"></canvas>
+    <div id="tip" hidden></div></div>
+</section>
+
+<section class="panel">
+  <h2>The miss at arrival</h2>
+  <div class="meta">The elements averaged over one more revolution, coasting, against the plan's. The force sets
+    in colour are drawn above; the rest move the orbit by under a metre.</div>
+  <table class="data" id="final"></table>
+  <p class="note">Most of the inclination's miss is not a force: AOC's J2 acts about the GCRF's pole, while the
+    Earth's pole of date stands 0.15° from it in 2026. Flying the plan under J2 about the real pole (the
+    diagnostic row) gives most of it.</p>
+</section>
+
+<section class="panel">
+  <h2>Step 2: re-solved under the full forces</h2>
+  <div class="meta">AOC solving the same transfer with every force above in its dynamics, and the answer against
+    the J2 plan's.</div>
+  <table class="data" id="resolve"></table>
+</section>
+</main>
+
+<script>
+"use strict";
+const DATA = "data/";
+const PLAY_SECONDS = 20;
+const SHOWN = [["all", "all forces", "--s-all"], ["drag", "drag", "--s-drag"], ["field", "field 30 × 30", "--s-field"]];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let colors = {};
+function readColors() {
+  for (const k of ["ink", "muted", "line", "grid", "earth", "earth-line", "path0", "path1", "start", "target",
+                   "craft", "thrust", "panel", "s-all", "s-drag", "s-field"]) colors[k] = css("--" + k);
+}
+readColors();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); draw(); });
+
+const cache = new Map();
+const load = f => { if (!cache.has(f)) cache.set(f, fetch(DATA + f).then(r => r.json())); return cache.get(f); };
+function sizeCanvas(cv) {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  const W = Math.max(1, Math.round(r.width * d)), H = Math.max(1, Math.round(r.height * d));
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  return [W, H, d];
+}
+function hexRgb(c) {
+  const m = c.match(/^#([0-9a-f]{6})$/i);
+  if (!m) return [128, 128, 128];
+  const v = parseInt(m[1], 16); return [v >> 16, (v >> 8) & 255, v & 255];
+}
+const mix = (a, b, f) => { const A = hexRgb(a), B = hexRgb(b);
+  return `rgb(${A.map((v, k) => Math.round(v + (B[k] - v) * f)).join(",")})`; };
+const fmt = (v, d) => (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d);
+
+// ---- the plan, in 3D (orthographic, z up) -------------------------------------
+const view = { yaw: 1.4, pitch: 0.45 };
+function project(p, w, h, sc) {
+  const [x, y, z] = p, c = Math.cos(view.yaw), s = Math.sin(view.yaw);
+  const xr = x * c - y * s, yr = x * s + y * c;
+  return [w / 2 + xr * sc, h / 2 - (z * Math.cos(view.pitch) + yr * Math.sin(view.pitch)) * sc];
+}
+function depth(p) {
+  const [x, y, z] = p, yr = x * Math.sin(view.yaw) + y * Math.cos(view.yaw);
+  return yr * Math.cos(view.pitch) - z * Math.sin(view.pitch);
+}
+function runs(ctx, pts, w, h, sc, pick, i0 = 0, i1 = pts.length) {
+  let on = false; ctx.beginPath();
+  for (let i = i0; i < i1; i++) {
+    const [u, v] = project(pts[i], w, h, sc);
+    if (pick(i)) { on ? ctx.lineTo(u, v) : ctx.moveTo(u, v); on = true; } else on = false;
+  }
+  ctx.stroke();
+}
+function drawEarth(ctx, w, h, sc, dpr) {
+  const [cx, cy] = project([0, 0, 0], w, h, sc);
+  ctx.fillStyle = colors.earth; ctx.beginPath(); ctx.arc(cx, cy, sc, 0, 2 * Math.PI); ctx.fill();
+  ctx.strokeStyle = colors["earth-line"]; ctx.lineWidth = 0.8 * dpr;
+  const N = 72, line = pts => runs(ctx, pts, w, h, sc, i => depth(pts[i]) <= 0);
+  for (let lat = -60; lat <= 60; lat += 30) {
+    const r = Math.cos(lat * Math.PI / 180), z = Math.sin(lat * Math.PI / 180);
+    line(Array.from({ length: N + 1 }, (_, k) => [r * Math.cos(2 * Math.PI * k / N), r * Math.sin(2 * Math.PI * k / N), z]));
+  }
+  for (let lon = 0; lon < 180; lon += 30) {
+    const c = Math.cos(lon * Math.PI / 180), s = Math.sin(lon * Math.PI / 180);
+    line(Array.from({ length: N + 1 }, (_, k) => { const a = 2 * Math.PI * k / N; return [c * Math.cos(a), s * Math.cos(a), Math.sin(a)]; }));
+  }
+}
+function drawOrbit(d, tau) {
+  const cv = document.getElementById("orbit"), [w, h, dpr] = sizeCanvas(cv), ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  const sc = 0.44 * Math.min(w, h) / 1.1, r = d.r, n = r.length, upto = Math.round(tau * (n - 1));
+  for (const front of [false, true]) {
+    const side = p => front ? depth(p) <= 0 : depth(p) > 0;
+    if (front) drawEarth(ctx, w, h, sc, dpr);
+    for (const [pts, col, dash] of [[d.start_orbit, colors.start, false], [d.target_orbit, colors.target, true]]) {
+      ctx.strokeStyle = col; ctx.lineWidth = 1.2 * dpr; ctx.globalAlpha = front ? 0.9 : 0.4;
+      ctx.setLineDash(dash ? [5 * dpr, 4 * dpr] : []);
+      runs(ctx, pts, w, h, sc, i => side(pts[i])); ctx.setLineDash([]);
+    }
+    const chunks = 32;
+    for (let c = 0; c < chunks; c++) {
+      const a = Math.floor(c * (n - 1) / chunks), b = Math.floor((c + 1) * (n - 1) / chunks) + 1;
+      ctx.strokeStyle = mix(colors.path0, colors.path1, c / (chunks - 1));
+      const pick = i => side(r[i]) && d.throttle[i] > 0.5 || (side(r[i]) && i > 0 && d.throttle[i - 1] > 0.5);
+      const coast = i => side(r[i]) && !(d.throttle[i] > 0.5);
+      if (a < upto) {
+        ctx.globalAlpha = front ? 1 : 0.55; ctx.lineWidth = 1.4 * dpr;
+        runs(ctx, r, w, h, sc, pick, a, Math.min(b, upto + 1));
+        ctx.setLineDash([2.5 * dpr, 3 * dpr]); ctx.lineWidth = 1.1 * dpr;
+        runs(ctx, r, w, h, sc, coast, a, Math.min(b, upto + 1)); ctx.setLineDash([]);
+      }
+      if (b > upto) { ctx.globalAlpha = 0.12; ctx.lineWidth = dpr; runs(ctx, r, w, h, sc, i => side(r[i]), Math.max(a, upto), b); }
+    }
+    ctx.globalAlpha = 1;
+  }
+  const p = r[upto], u = d.u[upto], len = 0.18;
+  const [x0, y0] = project(p, w, h, sc), [x1, y1] = project(p.map((v, k) => v + len * u[k]), w, h, sc);
+  ctx.globalAlpha = depth(p) > 0 && Math.hypot(x0 - w / 2, y0 - h / 2) < sc ? 0.35 : 1;
+  if (d.throttle[upto] > 0.5) {
+    ctx.strokeStyle = colors.thrust; ctx.lineWidth = 2 * dpr;
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+  }
+  ctx.fillStyle = colors.craft; ctx.beginPath(); ctx.arc(x0, y0, 3.2 * dpr, 0, 2 * Math.PI); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+// ---- the offsets from the plan, along-track and cross-track -----------------
+function niceStep(span) {
+  const raw = span / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+  return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
+}
+function drawOffset(d, tau) {
+  const cv = document.getElementById("offset"), [w, h, dpr] = sizeCanvas(cv), ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  const n = d.t_days.length, k = Math.round(tau * (n - 1));
+  // along-track from its least to its most (the origin included), cross-track symmetric
+  let lo = 0, hi = 0, rc = 0.05;
+  for (const [key] of SHOWN) {
+    const s = d.series[key];
+    for (let i = 0; i < n; i++) { lo = Math.min(lo, s.along_km[i]); hi = Math.max(hi, s.along_km[i]);
+      rc = Math.max(rc, Math.abs(s.cross_km[i])); }
+  }
+  const m = 0.06 * Math.max(hi - lo, 0.1); lo -= m; hi += m; rc *= 1.08;
+  const padL = 44 * dpr, padB = 34 * dpr, padR = 14 * dpr, padT = 10 * dpr;
+  const cy = padT + (h - padT - padB) / 2, sy = (h - padT - padB) / 2 / rc;
+  const X = v => padL + (v - lo) / (hi - lo) * (w - padL - padR), Y = v => cy - v * sy;
+  const cx = X(0);
+  // grid and axes, recessive, each axis its own ticks
+  ctx.strokeStyle = colors.grid; ctx.lineWidth = dpr; ctx.fillStyle = colors.muted;
+  ctx.font = `${11 * dpr}px system-ui, sans-serif`;
+  const sa = niceStep(hi - lo), sc_ = niceStep(2 * rc), lab = v => `${+v.toPrecision(3)}`;
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (let g = Math.ceil(lo / sa) * sa; g <= hi + 1e-12; g += sa) {
+    ctx.beginPath(); ctx.moveTo(X(g), Y(rc)); ctx.lineTo(X(g), Y(-rc)); ctx.stroke();
+    ctx.fillText(lab(g), X(g), Y(-rc) + 4 * dpr);
+  }
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let g = -Math.floor(rc / sc_) * sc_; g <= rc + 1e-12; g += sc_) {
+    ctx.beginPath(); ctx.moveTo(X(lo), Y(g)); ctx.lineTo(X(hi), Y(g)); ctx.stroke();
+    ctx.fillText(lab(g), X(lo) - 4 * dpr, Y(g));
+  }
+  ctx.textAlign = "right"; ctx.textBaseline = "top"; ctx.fillText("along-track, km →", X(hi), Y(-rc) + 18 * dpr);
+  ctx.save(); ctx.translate(10 * dpr, Y(rc)); ctx.rotate(-Math.PI / 2); ctx.textAlign = "right"; ctx.textBaseline = "top";
+  ctx.fillText("cross-track, km →", 0, 0); ctx.restore();
+  // the plan: a cross at the origin
+  ctx.strokeStyle = colors.ink; ctx.lineWidth = 1.5 * dpr; const c = 6 * dpr;
+  ctx.beginPath(); ctx.moveTo(cx - c, cy); ctx.lineTo(cx + c, cy); ctx.moveTo(cx, cy - c); ctx.lineTo(cx, cy + c); ctx.stroke();
+  // each force set: its trail so far (faint), its last revolution, and a dot
+  const perRev = Math.max(2, Math.round((n - 1) / d.revolutions)), labels = [];
+  for (const [key, label, v] of SHOWN) {
+    const s = d.series[key], col = colors[v.slice(2)];
+    ctx.strokeStyle = col; ctx.lineWidth = dpr; ctx.globalAlpha = 0.25; ctx.beginPath();
+    for (let i = 0; i <= k; i++) { const x = X(s.along_km[i]), y = Y(s.cross_km[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    ctx.stroke();
+    ctx.globalAlpha = 0.9; ctx.lineWidth = 2 * dpr; ctx.beginPath();
+    for (let i = Math.max(0, k - perRev); i <= k; i++) { const x = X(s.along_km[i]), y = Y(s.cross_km[i]); i > k - perRev ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    ctx.stroke(); ctx.globalAlpha = 1;
+    labels.push([X(s.along_km[k]), Y(s.cross_km[k]), label, col]);
+  }
+  for (const [x, y, , col] of labels) {
+    ctx.fillStyle = colors.panel; ctx.beginPath(); ctx.arc(x, y, 6 * dpr, 0, 2 * Math.PI); ctx.fill();   // surface ring
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4.5 * dpr, 0, 2 * Math.PI); ctx.fill();
+  }
+  // labels to the side of their dots, nudged apart where the dots crowd
+  ctx.fillStyle = colors.ink; ctx.font = `${12 * dpr}px system-ui, sans-serif`; ctx.textBaseline = "middle";
+  const placed = labels.map(([x, y, label]) => ({ x, y, ly: y, label })).sort((a, b) => a.y - b.y);
+  for (let i = 1; i < placed.length; i++) placed[i].ly = Math.max(placed[i].ly, placed[i - 1].ly + 15 * dpr);
+  const shift = (placed[placed.length - 1].ly - placed[placed.length - 1].y) / 2;
+  for (const p of placed) {
+    const ly = p.ly - shift, right = p.x > w - 110 * dpr, lx = p.x + (right ? -12 : 12) * dpr;
+    ctx.textAlign = right ? "right" : "left";
+    if (Math.abs(ly - p.y) > 2 * dpr) {
+      ctx.strokeStyle = colors.muted; ctx.lineWidth = 0.8 * dpr; ctx.beginPath();
+      ctx.moveTo(p.x + (right ? -6 : 6) * dpr, p.y); ctx.lineTo(lx, ly); ctx.stroke();
+    }
+    ctx.fillText(p.label, lx + (right ? -2 : 2) * dpr, ly);
+  }
+  // the readout: every shown set's offsets now
+  document.getElementById("readout").innerHTML = `<tr><td></td><td class="n">radial</td><td class="n">along-track</td><td class="n">cross-track</td></tr>`
+    + SHOWN.map(([key, label, v]) => { const s = d.series[key];
+      return `<tr><td><i class="dot" style="background:var(${v})"></i>${label}</td><td class="n">${fmt(s.radial_km[k], 3)} km</td>`
+        + `<td class="n">${fmt(s.along_km[k], 3)} km</td><td class="n">${fmt(s.cross_km[k], 3)} km</td></tr>`; }).join("");
+  const t = d.t_days[k];
+  document.getElementById("clock").textContent = `${(t * 24).toFixed(1)} h of ${(d.tf_days * 24).toFixed(1)} h`;
+}
+
+// ---- the elements over time: small multiples, one axis each ----------------
+const STRIPS = [["da_m", "semi-major axis, m", 1], ["de_1e6", "eccentricity, ×10⁻⁶", 1], ["di_mdeg", "inclination, mdeg", 2]];
+let stripGeom = null;
+function drawStrips(d, tau, hover) {
+  const cv = document.getElementById("strips"), [w, h, dpr] = sizeCanvas(cv), ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  const left = 150 * dpr, right = 96 * dpr, bottom = 20 * dpr, gap = 14 * dpr, t = d.t_days, n = t.length, T = t[n - 1];
+  const rh = (h - bottom - gap * (STRIPS.length - 1)) / STRIPS.length, X = s => left + (w - left - right) * s / T;
+  stripGeom = { left, right, w, T, dpr };
+  ctx.font = `${12 * dpr}px system-ui, sans-serif`; ctx.textBaseline = "middle";
+  STRIPS.forEach(([key, label, dec], j) => {
+    const top = j * (rh + gap);
+    let lo = 0, hi = 0;
+    for (const [s] of SHOWN) for (const v of d.series[s][key]) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+    const Y = v => top + rh - (v - lo) / (hi - lo) * rh;
+    ctx.fillStyle = colors.muted; ctx.textAlign = "left"; ctx.fillText(label, 0, top + rh / 2);
+    ctx.textAlign = "right"; ctx.fillText(fmt(hi, dec), left - 6 * dpr, top + 6 * dpr); ctx.fillText(fmt(lo, dec), left - 6 * dpr, top + rh - 6 * dpr);
+    ctx.strokeStyle = colors.grid; ctx.lineWidth = dpr; ctx.beginPath();
+    ctx.moveTo(left, Y(0)); ctx.lineTo(w - right, Y(0)); ctx.stroke();
+    for (const [s, name, v] of SHOWN) {
+      const ys = d.series[s][key];
+      ctx.strokeStyle = colors[v.slice(2)]; ctx.lineWidth = 2 * dpr; ctx.lineJoin = "round"; ctx.beginPath();
+      ys.forEach((y, i) => i ? ctx.lineTo(X(t[i]), Y(y)) : ctx.moveTo(X(t[i]), Y(y))); ctx.stroke();
+    }
+    // direct labels at the ends, nudged apart
+    const ends = SHOWN.map(([s, name]) => [Y(d.series[s][key][n - 1]), name]).sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < ends.length; i++) ends[i][0] = Math.max(ends[i][0], ends[i - 1][0] + 13 * dpr);
+    ctx.fillStyle = colors.ink; ctx.textAlign = "left"; ctx.font = `${11 * dpr}px system-ui, sans-serif`;
+    for (const [y, name] of ends) ctx.fillText(name, w - right + 6 * dpr, y);
+    ctx.font = `${12 * dpr}px system-ui, sans-serif`;
+  });
+  ctx.fillStyle = colors.muted; ctx.textAlign = "left"; ctx.fillText("0 h", left, h - bottom / 2);
+  ctx.textAlign = "right"; ctx.fillText(`${(T * 24).toFixed(1)} h`, w - right, h - bottom / 2);
+  for (const [f, alpha] of [[tau, 0.5], ...(hover != null ? [[hover, 0.8]] : [])]) {
+    const x = left + (w - left - right) * f;
+    ctx.strokeStyle = colors.ink; ctx.lineWidth = dpr; ctx.globalAlpha = alpha;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h - bottom); ctx.stroke(); ctx.globalAlpha = 1;
+  }
+}
+(() => {
+  const cv = document.getElementById("strips"), tip = document.getElementById("tip");
+  cv.addEventListener("pointermove", e => {
+    if (!current || !stripGeom) return;
+    const { left, right, w, dpr } = stripGeom, rect = cv.getBoundingClientRect();
+    const f = ((e.clientX - rect.left) * dpr - left) / (w - left - right);
+    if (f < 0 || f > 1) { tip.hidden = true; hoverF = null; draw(); return; }
+    hoverF = f; const d = current, k = Math.round(f * (d.t_days.length - 1));
+    tip.innerHTML = `<b>${(d.t_days[k] * 24).toFixed(1)} h</b><br>` + SHOWN.map(([s, name, v]) =>
+      `<i class="dot" style="background:var(${v})"></i>${name}: a ${fmt(d.series[s].da_m[k], 1)} m, `
+      + `e ${fmt(d.series[s].de_1e6[k], 1)}×10⁻⁶, i ${fmt(d.series[s].di_mdeg[k], 2)} mdeg`).join("<br>");
+    tip.hidden = false;
+    const x = e.clientX - rect.left;
+    tip.style.left = `${Math.min(x + 12, rect.width - tip.offsetWidth - 4)}px`; tip.style.top = `${e.clientY - rect.top + 12}px`;
+    draw();
+  });
+  cv.addEventListener("pointerleave", () => { tip.hidden = true; hoverF = null; draw(); });
+})();
+
+// ---- the tables ---------------------------------------------------------------
+const ROWS = ["all", "field", "drag", "sunmoon", "radiation", "relativity", "j2_pole"];
+function finalTable(all) {
+  const objs = ["time", "fuel"].filter(o => all[o]);
+  const head = `<tr><th>force set</th>` + objs.map(o => `<th>${all[o].label}: a</th><th>e</th><th>i</th>`).join("") + `</tr>`;
+  const cell = (f) => `<td>${fmt(f.a_m, Math.abs(f.a_m) < 1 ? 3 : 1)} m</td><td>${fmt(f.e * 1e6, 2)}×10⁻⁶</td>`
+    + `<td>${fmt(f.i_mdeg, Math.abs(f.i_mdeg) < 0.1 ? 4 : 2)} mdeg</td>`;
+  const body = ROWS.map(k => {
+    const first = all[objs[0]].final[k];
+    if (!first) return "";
+    const swatch = SHOWN.find(s => s[0] === k);
+    const name = (swatch ? `<i class="dot" style="background:var(${swatch[2]})"></i>` : "") + first.label;
+    return `<tr class="${k === "all" ? "headline" : k === "j2_pole" ? "diag" : ""}"><td>${name}</td>`
+      + objs.map(o => cell(all[o].final[k])).join("") + `</tr>`;
+  }).join("");
+  document.getElementById("final").innerHTML = head + body;
+  const r = (label, f) => `<tr><td>${label}</td>` + objs.map(o => `<td>${f(all[o])}</td><td class="tbd">TBD</td>`).join("") + `</tr>`;
+  document.getElementById("resolve").innerHTML =
+    `<tr><th></th>` + objs.map(o => `<th>${all[o].label}: under J2</th><th>under the full forces</th>`).join("") + `</tr>`
+    + r("transfer time", d => `${(d.tf_days * 24).toFixed(2)} h`)
+    + r("propellant", d => `${d.propellant_pct.toFixed(3)}% of the mass`)
+    + r("throttle switches", d => `${d.switches}`)
+    + r("miss with all forces flown, a / i", d => `${fmt(d.final.all.a_m, 0)} m / ${fmt(d.final.all.i_mdeg, 1)} mdeg`)
+    + r("AOC's solve time", d => `${d.solve_sec.toFixed(0)} s`);
+}
+
+// ---- state and playback -------------------------------------------------------
+let all = {}, current = null, objective = "time", tau = 0, playing = true, speed = 1, last = performance.now(), hoverF = null;
+function buildFilters() {
+  const el = document.getElementById("filters");
+  el.innerHTML = ["time", "fuel"].filter(o => all[o]).map(o =>
+    `<button data-o="${o}" class="${o === objective ? "on" : ""}">${all[o].label[0].toUpperCase() + all[o].label.slice(1)}</button>`).join("");
+  el.querySelectorAll("button").forEach(b => b.onclick = () => { objective = b.dataset.o; select(); });
+}
+function select() {
+  current = all[objective]; tau = 0; buildFilters();
+  const d = current, f = d.final.all;
+  document.getElementById("summary").innerHTML = [
+    [`${(d.tf_days * 24).toFixed(1)} h`, "transfer time"], [d.revolutions.toFixed(1), "revolutions"],
+    [`${d.propellant_pct.toFixed(3)}%`, "of the mass spent"], [`${d.solve_sec.toFixed(0)} s`, "AOC's solve, under J2"],
+    [`${fmt(f.a_m, 0)} m`, "semi-major axis, all forces flown"], [`${fmt(f.i_mdeg, 1)} mdeg`, "inclination, all forces flown"]]
+    .map(([b, s]) => `<div class="stat"><b>${b}</b><span>${s}</span></div>`).join("");
+  document.getElementById("plan-meta").textContent = `${d.label}` + (d.tf_factor ? `, its time fixed at ${d.tf_factor}× the minimum` : "")
+    + ` · ${d.switches ? d.switches + " throttle switches, coasts dashed" : "thrust always on"}`;
+  document.getElementById("offset-legend").innerHTML = `<span>+ the plan</span>` + SHOWN.map(([, label, v]) =>
+    `<span><i class="dot" style="background:var(${v})"></i>${label}</span>`).join("");
+  draw();
+}
+function draw() {
+  if (!current) return;
+  const f = Math.min(1, tau);
+  drawOrbit(current, f); drawOffset(current, f); drawStrips(current, f, hoverF);
+  document.getElementById("scrub").value = Math.round(f * 1000);
+}
+document.getElementById("play").onclick = e => { playing = !playing; e.target.textContent = playing ? "Pause" : "Play"; };
+document.getElementById("scrub").oninput = e => { tau = e.target.value / 1000; playing = false;
+  document.getElementById("play").textContent = "Play"; draw(); };
+document.getElementById("speed").onchange = e => speed = +e.target.value;
+(() => {
+  const cv = document.getElementById("orbit"); let drag = null;
+  cv.addEventListener("pointerdown", e => { drag = [e.clientX, e.clientY, view.yaw, view.pitch]; cv.setPointerCapture(e.pointerId); cv.style.cursor = "grabbing"; });
+  cv.addEventListener("pointermove", e => { if (!drag) return;
+    view.yaw = drag[2] + (e.clientX - drag[0]) * 0.01;
+    view.pitch = Math.max(-1.5, Math.min(1.5, drag[3] + (e.clientY - drag[1]) * 0.01)); draw(); });
+  cv.addEventListener("pointerup", () => { drag = null; cv.style.cursor = "grab"; });
+})();
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (current && playing) { tau += dt * speed / PLAY_SECONDS; if (tau > 1.12) tau = 0; draw(); }
+  requestAnimationFrame(tick);
+}
+window.addEventListener("resize", draw);
+Promise.all(["time", "fuel"].map(o => load(o + ".json").then(d => [o, d]).catch(() => [o, null]))).then(list => {
+  for (const [o, d] of list) if (d) all[o] = d;
+  if (!all.time) objective = "fuel";
+  // #fuel and #t=0.7 open an objective, paused at that fraction of the transfer
+  const hash = new URLSearchParams(location.hash.slice(1).replace(/^(time|fuel)&?/, (m, o) => { objective = all[o] ? o : objective; return ""; }));
+  finalTable(all); select();
+  if (hash.has("t")) { tau = Math.min(1, Math.max(0, +hash.get("t"))); playing = false;
+    document.getElementById("play").textContent = "Play"; draw(); }
+  requestAnimationFrame(tick);
+});
+</script>
+</body>
+</html>
