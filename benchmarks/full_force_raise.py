@@ -1,6 +1,7 @@
 """A rideshare raise, optimal under J2, flown through the full force models.
 
     python benchmarks/full_force_raise.py OUT_DIR [--objective time fuel] [--cache DIR]
+        [--export docs/_static/full_force_raise/data]
 
 The transfer: from a circular orbit 400 km up at 53 degrees to one 550 km up, the node
 free (:func:`auto_optimal_control.orbits.low_thrust_transfer` with ``free_node``), with
@@ -19,7 +20,11 @@ compiled propagator from the same initial state:
 - under J2 plus each of those alone, to see which one moves the answer.
 
 The miss is the final orbit's semi-major axis, eccentricity and inclination against
-the target's.
+the J2 replay's, averaged over one more revolution coasting. ``--export`` writes the
+page's data (``docs/full_force_raise.md``): the plan's path and each force set's
+offset from it over the transfer.
+
+Step 2, the transfer re-solved by AOC under the full forces, is to come.
 """
 
 import argparse
@@ -148,8 +153,14 @@ class ScheduledThrust:
         return [(a[0] * ir[k] + a[1] * it[k] + a[2] * i_n[k]).id for k in range(3)]
 
 
+# The force sets flown, by key: (label, the forces besides the thrust).
+LABELS = {"j2": "J2 (AOC's model)", "field": "J2 + field 30x30", "sunmoon": "J2 + Sun, Moon",
+          "drag": "J2 + drag", "radiation": "J2 + radiation pressure", "relativity": "J2 + relativity",
+          "all": "all", "j2_pole": "J2 about the Earth's pole (diagnostic)"}
+
+
 def force_sets():
-    """``{name: [force models]}`` besides the thrust, in km and s."""
+    """``{key: [force models]}`` besides the thrust, in km and s (:data:`LABELS`)."""
     from analytical_astro_prop import gravity
     from analytical_astro_prop.atmosphere import Drag, IsotropicDrag
     from analytical_astro_prop.ephemerides import ThirdBody
@@ -158,33 +169,43 @@ def force_sets():
     from analytical_astro_prop.radiation import IsotropicRadiation, SolarRadiationPressure
     from analytical_astro_prop.relativity import DeSitter, LenseThirring, Schwarzschild
     j2 = Gravity(EARTH.mu, EARTH.radius, {2: EARTH.J[2]})
-    field = gravity.eigen6s(30)
+    field = gravity.GravityField(gravity.eigen6s(30))
     extra = {
-        "field 30x30": None,
-        "sun, moon": [ThirdBody("sun"), ThirdBody("moon")],
+        "sunmoon": [ThirdBody("sun"), ThirdBody("moon")],
         "drag": [Drag(NRLMSISE00(), IsotropicDrag(area=AREA, cd=CD, mass=MASS))],
         "radiation": [SolarRadiationPressure(IsotropicRadiation(area=AREA, cr=CR, mass=MASS), occulting=("moon",))],
         "relativity": [Schwarzschild(EARTH.mu), LenseThirring(EARTH.mu), DeSitter()],
     }
-    sets = {"J2 (AOC's model)": [j2]}
-    for name, fs in extra.items():
-        sets[f"J2 + {name}"] = [gravity.GravityField(field)] if fs is None else [j2, *fs]
-    sets["all"] = [gravity.GravityField(field), *[f for fs in extra.values() if fs for f in fs]]
+    sets = {"j2": [j2], "field": [field]}
+    sets.update({k: [j2, *fs] for k, fs in extra.items()})
+    sets["all"] = [field, *[f for fs in extra.values() for f in fs]]
+    # J2 alone, but about the Earth's pole of date (EIGEN-6S's C20): AOC's J2 is about
+    # the GCRF's pole, 0.15 degrees from it in 2026
+    sets["j2_pole"] = [gravity.GravityField(gravity.eigen6s().truncated(2, 0))]
     return sets
 
 
-def replay(schedule, x0, forces, name, samples=96):
-    """The state at ``t_f`` (equinoctial), and the elements averaged over the next
-    revolution, coasting under the same forces: ``(a, e, i)`` from the mean of ``a``,
-    of the eccentricity vector ``(f, g)`` and of ``i`` (the short-period terms of each
-    force mostly average out, and J2's are the same in every replay)."""
+def replay(schedule, x0, forces, name, times, samples=96):
+    """The schedule flown under ``forces``: the states ``(r, v)`` (km, km/s) at
+    ``times`` (s, increasing, from 0), the state at ``t_f`` (equinoctial), and the
+    elements averaged over the next revolution, coasting under the same forces:
+    ``(a, e, i)`` from the mean of ``a``, of the eccentricity vector ``(f, g)`` and of
+    ``i`` (the short-period terms of each force mostly average out, and J2's are the
+    same in every replay)."""
     from analytical_astro_prop.propagation import Propagator
     from analytical_astro_prop.timescales import Epoch
     r0, v0 = equinoctial_to_cartesian(np.asarray(x0, float), 1.0)
-    r0, v0 = np.asarray(r0) * UNITS.length, np.asarray(v0) * UNITS.speed
+    r, v = np.asarray(r0) * UNITS.length, np.asarray(v0) * UNITS.speed
     prop = Propagator([*forces, ScheduledThrust(schedule)], epoch=Epoch.from_utc(*EPOCH), name=name)
     t0 = time.time()
-    r, v = prop.propagate(0.0, r0, v0, schedule.tf, rtol=1e-12, atol=1e-12)
+    t, states = 0.0, []
+    for t_next in times:
+        if t_next > t:
+            r, v = prop.propagate(t, r, v, t_next, rtol=1e-12, atol=1e-12)
+            t = t_next
+        states.append(np.concatenate([r, v]))
+    if t < schedule.tf:
+        r, v = prop.propagate(t, r, v, schedule.tf, rtol=1e-12, atol=1e-12)
     mee = cartesian_to_equinoctial(r / UNITS.length, v / UNITS.speed, 1.0)
     a_end = equinoctial_to_keplerian(mee)[0] * UNITS.length
     period = 2 * math.pi * math.sqrt(a_end ** 3 / EARTH.mu)
@@ -193,12 +214,17 @@ def replay(schedule, x0, forces, name, samples=96):
         t_next = schedule.tf + (k + 0.5) * period / samples
         r, v = prop.propagate(t, r, v, t_next, rtol=1e-12, atol=1e-12)
         t = t_next
-        x = cartesian_to_equinoctial(r / UNITS.length, v / UNITS.speed, 1.0)
-        kep = equinoctial_to_keplerian(x)
-        rows.append((kep[0], x[1], x[2], kep[2]))
+        rows.append(_aefgi(r, v))
     m = np.mean(rows, axis=0)
     mean = {"a": (m[0] - 1) * R, "e": float(math.hypot(m[1], m[2])), "i_deg": math.degrees(m[3])}
-    return mee, mean, time.time() - t0
+    return np.array(states), mee, mean, time.time() - t0
+
+
+def _aefgi(r, v):
+    """``(a, f, g, i)`` (a in Earth radii, i in rad) of the state (km, km/s)."""
+    x = cartesian_to_equinoctial(np.asarray(r) / UNITS.length, np.asarray(v) / UNITS.speed, 1.0)
+    kep = equinoctial_to_keplerian(x)
+    return kep[0], x[1], x[2], kep[2]
 
 
 def summary(mee, xf):
@@ -208,11 +234,103 @@ def summary(mee, xf):
             "a": a * R - R, "raan_deg": math.degrees(raan)}
 
 
+# ------------------------------------------------------------------ the page's data
+
+
+def _smooth(t, y, period):
+    """``y`` averaged over a window of one ``period`` (a number, or one per sample)
+    about each sample (shorter at the ends): the elements without their terms of once
+    and twice a revolution."""
+    c = np.concatenate([[0.0], np.cumsum((y[1:] + y[:-1]) / 2 * np.diff(t))])
+    lo = np.clip(t - period / 2, t[0], t[-1])
+    hi = np.clip(t + period / 2, t[0], t[-1])
+    return (np.interp(hi, t, c) - np.interp(lo, t, c)) / np.maximum(hi - lo, 1e-9)
+
+
+def _rtn(ref):
+    """The radial, transverse and normal unit vectors at each reference state."""
+    r, v = ref[:, :3], ref[:, 3:]
+    ir = r / np.linalg.norm(r, axis=1)[:, None]
+    n = np.cross(r, v)
+    i_n = n / np.linalg.norm(n, axis=1)[:, None]
+    return ir, np.cross(i_n, ir), i_n
+
+
+def _orbit(a, i, raan, n=181):
+    """A circular orbit's polyline (Earth radii)."""
+    out = []
+    for nu in np.linspace(0, 2 * np.pi, n):
+        r, _ = equinoctial_to_cartesian(keplerian_to_equinoctial(a, 0.0, i, raan, 0.0, nu), 1.0)
+        out.append([round(float(c), 5) for c in r])
+    return out
+
+
+def export(path, objective, row, c, sched, times, states):
+    """The page's data for ``objective``: the J2 plan's path and steering, each force
+    set's offset from it (radial, along-track, cross-track) and its revolution-averaged
+    elements against the plan's, over the transfer."""
+    ref = states["j2"]
+    ir, it, i_n = _rtn(ref)
+    t = np.asarray(times)
+    period = 2 * math.pi * math.sqrt(((R + FROM + TO) / 2) ** 3 / EARTH.mu)
+    acc = sched(t).T                                     # RTN, km/s^2
+    amax = T * UNITS.acceleration
+    u_in = acc[:, :1] * ir + acc[:, 1:2] * it + acc[:, 2:3] * i_n
+    mag = np.linalg.norm(u_in, axis=1)
+    u_in = u_in / np.maximum(mag, 1e-30)[:, None]
+    el = {k: np.array([_aefgi(s[:3], s[3:]) for s in st]) for k, st in states.items()}
+    # the window: the local period, from the plan's semi-major axis averaged once (the
+    # period grows 3% over the raise, and a window off by that lets J2's terms of
+    # twice a revolution, kilometres in a, through)
+    a_mean = _smooth(t, el["j2"][:, 0], period) * R
+    local = 2 * np.pi * np.sqrt(_smooth(t, el["j2"][:, 0], 2 * np.pi * np.sqrt(a_mean ** 3 / EARTH.mu)) ** 3
+                                * R ** 3 / EARTH.mu)
+    sm = {k: np.array([_smooth(t, e[:, j], local) for j in range(4)]).T for k, e in el.items()}
+
+    def r3(a, d=3):
+        return [round(float(x), d) for x in a]
+    series = {}
+    for k, st in states.items():
+        d = st[:, :3] - ref[:, :3]
+        e_k = np.hypot(sm[k][:, 1], sm[k][:, 2])
+        e_0 = np.hypot(sm["j2"][:, 1], sm["j2"][:, 2])
+        series[k] = {"radial_km": r3(np.sum(d * ir, axis=1), 4), "along_km": r3(np.sum(d * it, axis=1), 4),
+                     "cross_km": r3(np.sum(d * i_n, axis=1), 4),
+                     "da_m": r3((sm[k][:, 0] - sm["j2"][:, 0]) * R * 1e3, 2),
+                     "di_mdeg": r3(np.degrees(sm[k][:, 3] - sm["j2"][:, 3]) * 1e3, 3),
+                     "de_1e6": r3((e_k - e_0) * 1e6, 2)}
+    i = math.radians(INCLINATION)
+    raan_end = math.radians(row["aoc_end"]["raan_deg"])
+    data = {
+        "objective": objective, "label": "minimum time" if objective == "time" else "minimum fuel",
+        "epoch_utc": "%04d-%02d-%02d 00:00" % EPOCH, "from_km": FROM, "to_km": TO, "inclination_deg": INCLINATION,
+        "thrust_mN_per_kg": T * UNITS.acceleration * 1e6, "isp_s": 3000,
+        "spacecraft": {"mass_kg": MASS, "area_m2": AREA, "cd": CD, "cr": CR},
+        "tf_days": row["tf_days"], "revolutions": row["revolutions"], "solve_sec": row["solve_sec"],
+        "propellant_pct": 100 * (1 - row["mass_final"]), "switches": row["switches"],
+        "tf_factor": FUEL_FACTOR if objective == "fuel" else None,
+        "labels": LABELS,
+        "t_days": r3(t / 86400, 5),
+        "r": [r3(p / R, 5) for p in ref[:, :3]],
+        "u": [r3(q, 3) for q in u_in], "throttle": r3(mag / amax, 3),
+        "start_orbit": _orbit((R + FROM) / R, i, 0.0), "target_orbit": _orbit((R + TO) / R, i, raan_end),
+        "series": series,
+        "final": {k: {"label": LABELS[k], **v["mean_vs_J2"],
+                      "osc_a_m": v["a_km"] * 1e3, "osc_i_mdeg": v["i_deg"] * 1e3}
+                  for k, v in row["replays"].items()},
+        "resolve": None,      # step 2: the transfer re-solved under the full forces (TBD)
+    }
+    path.mkdir(parents=True, exist_ok=True)
+    (path / f"{objective}.json").write_text(json.dumps(data, separators=(",", ":")))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--objective", nargs="+", default=["time", "fuel"])
     ap.add_argument("--cache", default=None)
+    ap.add_argument("--export", default=None, help="write the page's data here")
+    ap.add_argument("--samples", type=int, default=1500)
     args = ap.parse_args()
     warnings.simplefilter("ignore")
     out = Path(args.out)
@@ -239,18 +357,22 @@ def main():
         print(json.dumps({k: v for k, v in row.items() if k != "replays"}), flush=True)
         np.savez(out / f"{objective}_extremal.npz", t=np.asarray(tr["t"]), z=z, u=np.asarray(tr["u"]),
                  switch_times=np.asarray(tr.get("switch_times", []), float))
-        for name, forces in force_sets().items():
-            tag = "ffr_" + objective + "_" + "".join(ch for ch in name if ch.isalnum())
-            mee, mean, s = replay(sched, c["x0"], forces, tag)
-            row["replays"][name] = {**summary(mee, c["xf"]), "mean": mean, "sec": s}
-            if name.startswith("J2 (AOC"):
-                ref = mean
-            row["replays"][name]["mean_vs_J2"] = {
+        times = np.linspace(0.0, sched.tf, args.samples + 1)
+        states = {}
+        for key, forces in force_sets().items():
+            st, mee, mean, s = replay(sched, c["x0"], forces, f"ffr_{objective}_{key}", times)
+            states[key] = st
+            row["replays"][key] = {**summary(mee, c["xf"]), "mean": mean, "sec": s}
+            ref = row["replays"]["j2"]["mean"]
+            row["replays"][key]["mean_vs_J2"] = {
                 "a_m": (mean["a"] - ref["a"]) * 1e3, "e": mean["e"] - ref["e"],
                 "i_mdeg": (mean["i_deg"] - ref["i_deg"]) * 1e3}
-            print(f"  {name:22s} {json.dumps(row['replays'][name])}", flush=True)
+            print(f"  {LABELS[key]:40s} {json.dumps(row['replays'][key])}", flush=True)
         results[objective] = row
         (out / "results.json").write_text(json.dumps(results, indent=1))
+        np.savez(out / f"{objective}_states.npz", t=times, **states)
+        if args.export:
+            export(Path(args.export), objective, row, c, sched, times, states)
 
 
 if __name__ == "__main__":
