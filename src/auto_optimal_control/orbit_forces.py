@@ -14,7 +14,10 @@ orientation, the ephemerides, the space weather) come as numbers per segment of 
 (:meth:`analytical_astro_prop.propagation.Model.segment_data`); over the transfer's
 ``horizon`` they become functions of the time, a choice among the segments the horizon
 crosses, so that the dynamics are an ordinary function of ``(t, x, p)``. The series
-fitted on neighbouring segments agree where they meet, to rounding.
+fitted on neighbouring segments agree where they meet, to rounding, but some data jump
+there (the space weather), and some forces have kinks of their own (a density table's
+edges, a shadow's boundary): the perturbation gives their guards, the problem's
+``kinks``, so that the integration restarts its step at each.
 """
 
 import numpy as np
@@ -57,8 +60,10 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
     prop = Propagator(forces, epoch=epoch, name=name)
     model, g = prop.model, prop.graph
     accel = list(prop.system.rates[3:])
+    guards = [int(e.guard) for e in model.events]
+    n = len(accel)
     # the data per segment, as functions of the time over the horizon
-    mapping = {}
+    mapping, segs = {}, []
     if model.params:
         segs = segments(prop, 0.0, horizon)
         values = np.array([model.values(a, b) for a, b in segs])
@@ -68,7 +73,8 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
                 # the earlier segment's value where t < b
                 step = g.select(g.sub(model.t, g.const(b)), step, g.const(row[j]))
             mapping[pname] = step
-        accel = g.substitute(accel, mapping)
+        accel = g.substitute(accel + guards, mapping)
+        accel, guards = accel[:n], accel[n:]
     # the state from the elements, in km and km/s in the GCRF, and the time in seconds
     el = sp.symbols("p f g h k L", real=True)
     t = sp.Symbol(_TIME, real=True)
@@ -77,7 +83,8 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
     pos, vel = Q.T * pos * units.length, Q.T * vel * units.speed
     steps = {"t": g.from_sympy(t * units.time)}
     steps.update({s: g.from_sympy(e) for s, e in zip(STATES, [*pos, *vel])})
-    accel = g.substitute(accel, steps)
+    accel = g.substitute(accel + guards, steps)
+    accel, guards = accel[:n], accel[n:]
     # its radial, transverse and normal components, canonical
     fh, gh, wh = equinoctial_frame(el[3], el[4])
     L = el[5]
@@ -93,5 +100,13 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
     def at(time, elements):
         symbols = {_TIME: time, **{s.name: x for s, x in zip(el, elements)}}
         return [g.outlined(i, symbols) for i in rtn]
+
+    def kinks(time, elements):
+        """The guards of the perturbation's kinks and jumps: the segments' ends inside
+        the horizon (in the transfer's time), then the forces' own events."""
+        symbols = {_TIME: time, **{s.name: x for s, x in zip(el, elements)}}
+        ends = [time - sp.Float(b / units.time) for _, b in segs[:-1]]
+        return ends + [g.outlined(i, symbols) for i in guards]
+    at.kinks = kinks
     at.graph, at.steps, at.propagator, at.name = g, rtn, prop, name
     return at

@@ -45,7 +45,8 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
     target's ``p_f, f_f, g_f, h_f, k_f``, then ``t_f`` for ``"fuel"``, then ``w`` with a
     ``perturbation``: ``accel(t, (p, f, g, h, k, L))`` giving the radial, transverse and
     normal components of an acceleration (canonical units) as SymPy expressions. Its
-    ``name`` attribute, if any, names the problem's kernels with it.
+    ``name`` attribute, if any, names the problem's kernels with it, and its ``kinks``
+    method, if any (same arguments), gives the problem's kinks.
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
@@ -71,10 +72,13 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
     gravity = Gravity(1, 1 if J else None, J)
     accel = T * throttle / m
     thrust = [accel * ui for ui in u]
+    kinks = []
     if perturbation is not None:
         w = sp.Symbol("w", real=True)
         params.append(w)
         thrust = [a + w * d for a, d in zip(thrust, perturbation(t, (p, f, g, h, k, L)))]
+        if hasattr(perturbation, "kinks"):
+            kinks = perturbation.kinks(t, (p, f, g, h, k, L))
     rates = equinoctial(gravity, (p, f, g, h, k, L), thrust)
     name = name or f"low_thrust_{objective}" + (f"_j{zonal_degree}" if J else "_two_body")
     if perturbation is not None and name is not None:
@@ -89,4 +93,4 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
         name=name, time=t, states=[p, f, g, h, k, L, m], controls=controls, params=params,
         dynamics=[*rates, -T * throttle / c], running_cost=cost,
         initial_state=[*x0, 1], final_state=final_state, terminal_constraints=terminal,
-        final_time=final_time, control_sets=sets)
+        final_time=final_time, control_sets=sets, kinks=kinks)
