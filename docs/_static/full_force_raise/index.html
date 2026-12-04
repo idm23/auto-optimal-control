@@ -75,7 +75,7 @@ table.data tr.diag td { color: var(--muted); font-style: italic; }
 <main>
 <h1>A raise optimal under J2, flown through the full forces</h1>
 <p class="lede">An electric spacecraft (1 mN/kg, Isp 3000 s) raises its circular orbit from 400 to 550 km at 53°,
-the node free, from 0h UTC on 1 June 2026. AOC solves the transfer under J2, the model it optimizes with. Here
+the node free, from 0h UTC on 1 June 2026. AOC solves the transfer under J2, the model it optimizes with, posed in the Earth's equator so that its J2 acts about the Earth's real pole. Here
 its thrust, as a function of time, is flown open loop by analytical-astro-prop's propagator under the full force
 models: the EIGEN-6S field to 30 × 30 turning with the Earth, the Sun and Moon, NRLMSISE-00 drag, solar
 radiation pressure with the Earth's and Moon's shadows, and the relativistic terms. Flown under J2 alone it lands
@@ -132,9 +132,9 @@ transfer re-solved by AOC under the full forces, is to come.</p>
   <div class="meta">The elements averaged over one more revolution, coasting, against the plan's. The force sets
     in colour are drawn above; the rest move the orbit by under a metre.</div>
   <table class="data" id="final"></table>
-  <p class="note">Most of the inclination's miss is not a force: AOC's J2 acts about the GCRF's pole, while the
-    Earth's pole of date stands 0.15° from it in 2026. Flying the plan under J2 about the real pole (the
-    diagnostic row) gives most of it.</p>
+  <p class="note">The rows in grey are checks on J2 itself. EIGEN-6S's J2 term about the Earth's moving pole
+    flies the plan to within millimetres. AOC's J2 about the GCRF's pole instead, 0.15° from the Earth's in
+    2026, would turn the plane by six to seven times what all the forces do.</p>
 </section>
 
 <section class="panel">
@@ -388,7 +388,8 @@ function drawStrips(d, tau, hover) {
 })();
 
 // ---- the tables ---------------------------------------------------------------
-const ROWS = ["all", "field", "drag", "sunmoon", "radiation", "relativity", "j2_pole"];
+const ROWS = ["all", "field", "drag", "sunmoon", "radiation", "relativity", "j2_pole", "j2_gcrf"];
+const DIAG = ["j2_pole", "j2_gcrf"];
 function finalTable(all) {
   const objs = ["time", "fuel"].filter(o => all[o]);
   const head = `<tr><th>force set</th>` + objs.map(o => `<th>${all[o].label}: a</th><th>e</th><th>i</th>`).join("") + `</tr>`;
@@ -399,7 +400,7 @@ function finalTable(all) {
     if (!first) return "";
     const swatch = SHOWN.find(s => s[0] === k);
     const name = (swatch ? `<i class="dot" style="background:var(${swatch[2]})"></i>` : "") + first.label;
-    return `<tr class="${k === "all" ? "headline" : k === "j2_pole" ? "diag" : ""}"><td>${name}</td>`
+    return `<tr class="${k === "all" ? "headline" : DIAG.includes(k) ? "diag" : ""}"><td>${name}</td>`
       + objs.map(o => cell(all[o].final[k])).join("") + `</tr>`;
   }).join("");
   document.getElementById("final").innerHTML = head + body;
