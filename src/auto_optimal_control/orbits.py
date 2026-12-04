@@ -15,8 +15,9 @@ orbit: its ``p, f, g, h, k`` given, the longitude ``L`` free (any phase). With
 ``h^2 + k^2 = h_f^2 + k_f^2`` (``tan^2(i/2)``), so an inclined raise under J2, whose
 node regresses by degrees a day, need not hold it.
 
-A ``perturbation`` adds an acceleration of the time and the elements, such as the
-force models of ``analytical_astro_prop`` (:func:`auto_optimal_control.orbit_forces.perturbation`),
+A ``perturbation`` adds an acceleration of the time and the elements (and of the
+mass, for forces on the spacecraft's surface), such as the force models of
+``analytical_astro_prop`` (:func:`auto_optimal_control.orbit_forces.perturbation`),
 weighted by a parameter ``w``: from the zonal problem (``w = 0``) a solution continues
 to the perturbed one (``J_n = 0``, ``w = 1``).
 """
@@ -44,9 +45,11 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
     params: ``T_max, c``, the zonal ``J_n``, the initial elements ``p_0 .. L_0``, the
     target's ``p_f, f_f, g_f, h_f, k_f``, then ``t_f`` for ``"fuel"``, then ``w`` with a
     ``perturbation``: ``accel(t, (p, f, g, h, k, L))`` giving the radial, transverse and
-    normal components of an acceleration (canonical units) as SymPy expressions. Its
-    ``name`` attribute, if any, names the problem's kernels with it, and its ``kinks``
-    method, if any (same arguments), gives the problem's kinks.
+    normal components of an acceleration (canonical units) as SymPy expressions; with a
+    true ``mass_dependent`` attribute it is called ``accel(t, elements, m)``, the mass
+    ``m`` in units of the initial mass. Its ``name`` attribute, if any, names the
+    problem's kernels with it, and its ``kinks`` method, if any (the time and the
+    elements), gives the problem's kinks.
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
@@ -76,7 +79,8 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
     if perturbation is not None:
         w = sp.Symbol("w", real=True)
         params.append(w)
-        thrust = [a + w * d for a, d in zip(thrust, perturbation(t, (p, f, g, h, k, L)))]
+        mass = (m,) if getattr(perturbation, "mass_dependent", False) else ()
+        thrust = [a + w * d for a, d in zip(thrust, perturbation(t, (p, f, g, h, k, L), *mass))]
         if hasattr(perturbation, "kinks"):
             kinks = perturbation.kinks(t, (p, f, g, h, k, L))
     rates = equinoctial(gravity, (p, f, g, h, k, L), thrust)

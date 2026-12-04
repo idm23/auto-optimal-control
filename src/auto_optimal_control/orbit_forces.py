@@ -18,6 +18,10 @@ fitted on neighbouring segments agree where they meet, to rounding, but some dat
 there (the space weather), and some forces have kinks of their own (a density table's
 edges, a shadow's boundary): the perturbation gives their guards, the problem's
 ``kinks``, so that the integration restarts its step at each.
+
+The forces on the spacecraft's surface (drag, radiation pressure: those whose model has
+a ``spacecraft`` of a given ``mass``) divide by its mass; their model holds the initial
+mass, and the perturbation scales them by the transfer's mass state, ``1 / m``.
 """
 
 import numpy as np
@@ -28,6 +32,27 @@ from analytical_astro_prop.propagation import STATES, Propagator
 # The input that stands for the transfer's time while the forces' own time input,
 # also named "t" (seconds since the epoch), is replaced.
 _TIME = "_transfer_time"
+
+
+class _Recorded:
+    """A force model whose acceleration's steps are kept as the propagator records
+    them; it is the model otherwise."""
+
+    def __init__(self, force):
+        self.force, self.steps = force, None
+
+    def on_graph(self, model):
+        self.steps = list(self.force.on_graph(model))
+        return self.steps
+
+    def __getattr__(self, name):
+        return getattr(self.force, name)
+
+
+def per_mass(force):
+    """Whether the force model's acceleration is a force divided by the spacecraft's
+    mass (it has a ``spacecraft`` with a ``mass``)."""
+    return getattr(getattr(force, "spacecraft", None), "mass", None) is not None
 
 
 def segments(propagator, t0, t1):
@@ -51,15 +76,26 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
     ``horizon`` (seconds) bounds the times the transfer may reach (past it the last
     segment's series are extrapolated); ``units`` are the transfer's
     :class:`~analytical_astro_prop.CanonicalUnits`; ``rotation`` (3 x 3, ``x_frame = Q @
-    x_gcrf``) is the transfer's frame, the GCRF by default.
+    x_gcrf``) is the transfer's frame, the GCRF by default. The forces on the
+    spacecraft's surface (:func:`per_mass`) give their acceleration at the transfer's
+    initial mass.
 
-    Returns ``accel(t, elements)``: given the transfer's time and modified equinoctial
-    elements (SymPy symbols), the radial, transverse and normal components of the
-    acceleration in canonical units, as SymPy expressions of them.
+    Returns ``accel(t, elements, m=1)``: given the transfer's time, modified equinoctial
+    elements and mass (in units of the initial mass; SymPy symbols), the radial,
+    transverse and normal components of the acceleration in canonical units, as SymPy
+    expressions of them. It is ``mass_dependent`` when some force is on the surface.
     """
+    forces = [_Recorded(f) if per_mass(f) else f for f in forces]
     prop = Propagator(forces, epoch=epoch, name=name)
     model, g = prop.model, prop.graph
     accel = list(prop.system.rates[3:])
+    # the surface forces' sum, apart: the rest is the total less it
+    surface = [f.steps for f in forces if isinstance(f, _Recorded)]
+    if surface:
+        total = [g.zero] * 3
+        for steps in surface:
+            total = [g.add(a, b) for a, b in zip(total, steps)]
+        accel = [*(g.sub(a, b) for a, b in zip(accel, total)), *total]
     guards = [int(e.guard) for e in model.events]
     n = len(accel)
     # the data per segment, as functions of the time over the horizon
@@ -89,17 +125,24 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
     fh, gh, wh = equinoctial_frame(el[3], el[4])
     L = el[5]
     basis = [sp.cos(L) * fh + sp.sin(L) * gh, -sp.sin(L) * fh + sp.cos(L) * gh, wh]
-    rtn = []
-    for e in basis:
-        e = Q.T * e / units.acceleration
-        acc = g.zero
-        for c, a in zip(e, accel):
-            acc = g.add(acc, g.mul(g.from_sympy(c), a))
-        rtn.append(acc)
+    def components(vector):
+        out = []
+        for e in basis:
+            e = Q.T * e / units.acceleration
+            acc = g.zero
+            for c, a in zip(e, vector):
+                acc = g.add(acc, g.mul(g.from_sympy(c), a))
+            out.append(acc)
+        return out
+    rtn = components(accel[:3])
+    rtn_surface = components(accel[3:]) if surface else []
 
-    def at(time, elements):
+    def at(time, elements, m=1):
         symbols = {_TIME: time, **{s.name: x for s, x in zip(el, elements)}}
-        return [g.outlined(i, symbols) for i in rtn]
+        out = [g.outlined(i, symbols) for i in rtn]
+        if rtn_surface:
+            out = [a + g.outlined(i, symbols) / m for a, i in zip(out, rtn_surface)]
+        return out
 
     def kinks(time, elements):
         """The guards of the perturbation's kinks and jumps: the segments' ends inside
@@ -107,6 +150,6 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
         symbols = {_TIME: time, **{s.name: x for s, x in zip(el, elements)}}
         ends = [time - sp.Float(b / units.time) for _, b in segs[:-1]]
         return ends + [g.outlined(i, symbols) for i in guards]
-    at.kinks = kinks
-    at.graph, at.steps, at.propagator, at.name = g, rtn, prop, name
+    at.kinks, at.mass_dependent = kinks, bool(surface)
+    at.graph, at.steps, at.propagator, at.name = g, rtn + rtn_surface, prop, name
     return at
