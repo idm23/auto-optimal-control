@@ -68,7 +68,6 @@ def test_a_perturbation_from_force_models_compiles_to_the_zonal_problem(kernel_c
     """analytical-astro-prop's J2 as a force model, through orbit_forces.perturbation (steps
     of its graph, Outlined in the dynamics), gives the kernels of the problem's own J2:
     the same rates and Jacobians, with the perturbation's weight w = 1."""
-    pytest.importorskip("analytical_astro_prop.propagation", reason="needs analytical-astro-prop's propagator")
     from analytical_astro_prop import EARTH, CanonicalUnits
     from analytical_astro_prop.forces import Gravity, SympyForce
 

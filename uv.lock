@@ -31,16 +31,18 @@ wheels = [
 
 [[package]]
 name = "analytical-astro-prop"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "fast-numerical-integration" },
+    { name = "hybrid-variational-compiler" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "sympy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8d/b0/d591bb7f4f4be901c31ae499dc05414b50e06d07ece3ed4795c3cf70e098/analytical_astro_prop-0.1.0.tar.gz", hash = "sha256:4bb4e071ad24ca89d8a74c6d9b1cf63803bde222ec80436c97b8bd0bd25ef213", size = 12278, upload-time = "2026-11-30T20:54:09.309Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/e1/88d0f03670494f3bca7280e8cb56d20fae955027f69a49a39b298f8ebbaf/analytical_astro_prop-0.2.0.tar.gz", hash = "sha256:a608dc25b4c236789e870cfaf224b4a957efba3bcecac53151d4cf64933adee4", size = 129300, upload-time = "2026-12-04T17:40:56.141Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/99/a2/491db13683038cc6b47f11a90a67bdf3e0f2482119c4240bae97a965fd3c/analytical_astro_prop-0.1.0-py3-none-any.whl", hash = "sha256:59f9204a9a85ceec02024de945ce797a484c6bfaaa2586b04679b60d868718fa", size = 10512, upload-time = "2026-11-30T20:54:08.361Z" },
+    { url = "https://files.pythonhosted.org/packages/47/d5/342462cddec9a490466f070e3d65d9f2708e62a83bfaa519a3cc87f574a4/analytical_astro_prop-0.2.0-py3-none-any.whl", hash = "sha256:c88a5c12f07d172559f0fb7c7419692e25ff59969633dd18cd388f54b392a75f", size = 113901, upload-time = "2026-12-04T17:40:54.886Z" },
 ]
 
 [[package]]
@@ -123,11 +125,11 @@ viz = [
 
 [package.metadata]
 requires-dist = [
-    { name = "analytical-astro-prop", specifier = ">=0.1.0" },
+    { name = "analytical-astro-prop", specifier = ">=0.2.0" },
     { name = "casadi", marker = "extra == 'direct'", specifier = ">=3.6" },
     { name = "cython", specifier = ">=3.0" },
     { name = "fast-numerical-integration", specifier = ">=0.5.0" },
-    { name = "hybrid-variational-compiler", specifier = ">=0.2.0" },
+    { name = "hybrid-variational-compiler", specifier = ">=0.3.1" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "scipy", marker = "extra == 'shooting'", specifier = ">=1.13" },
     { name = "setuptools", specifier = ">=77" },
@@ -823,7 +825,7 @@ wheels = [
 
 [[package]]
 name = "fast-numerical-integration"
-version = "0.5.0"
+version = "0.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -831,16 +833,16 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/53/c9/a1f105654797bf8070d2802ce1765960c33880353f9481f454c60eeb612d/fast_numerical_integration-0.5.0.tar.gz", hash = "sha256:140f44372f936dff5fd5ebe130dd98c059d08a6990883a94ca12bafaccc17e34", size = 146781, upload-time = "2026-11-22T03:30:57.084Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/be/3b/2d7261a575d74c5d2a8f01ee210475e5e99139ac5a51004df791d5723e6c/fast_numerical_integration-0.6.1.tar.gz", hash = "sha256:a135a4230d1778743011fab783e09a7135a54c3119cc2d9f4de7c2d0dba6f867", size = 151250, upload-time = "2026-12-03T17:44:23.157Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/b6/ba9f85eeb98ae0680dc86d9c3d6eb55808d90ad0230c8ea86d6dd758f4ea/fast_numerical_integration-0.5.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:466901f293028dbfcbb77ecb8b283495fec418e10f5a7ca3f4d781569c03752c", size = 686428, upload-time = "2026-11-22T03:30:42.553Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/c0/e727f5c62e15867493ff5afacbd193406b904f03ecda955106f4a82b964d/fast_numerical_integration-0.5.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:126aff0a0d2d0f27f2560e0e0d8d626ea602bdb07c0e07c8b51f9d4f981e03eb", size = 4160574, upload-time = "2026-11-22T03:30:44.401Z" },
-    { url = "https://files.pythonhosted.org/packages/49/01/305a8018bc95f542655fd56938ace434008f5ee3c66976dfecf1312088d9/fast_numerical_integration-0.5.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:716283ed5489328bffd05cdb968c83b8a34267a0b5377f744715c24023fe9805", size = 691716, upload-time = "2026-11-22T03:30:46.324Z" },
-    { url = "https://files.pythonhosted.org/packages/2a/af/adf050847c22f7485f28932be2702a02511aae52fa63c9f14613e05e2327/fast_numerical_integration-0.5.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5aaf339ed3d3933fe6b6deeaf4e3e3f8e1d75943ef35ae76cf08564712f59e4d", size = 4145692, upload-time = "2026-11-22T03:30:48.158Z" },
-    { url = "https://files.pythonhosted.org/packages/2d/cf/3dd9af898568eb3858848aa7e5bd7c64bf9209c2183d151534d89259a7c4/fast_numerical_integration-0.5.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:9a499618289e937b7ea5c5956731a8c950c173b0276b9047666ce6fadd6157c7", size = 691191, upload-time = "2026-11-22T03:30:50.141Z" },
-    { url = "https://files.pythonhosted.org/packages/dc/95/c5b3ba4fd83a40728f1b2924156292dd43b239c9dff2002b05f78d262ada/fast_numerical_integration-0.5.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9bb8e2ccfca6bd6ee77a982f2ee02fa185a5f26bcc85e06f729b632463c82e60", size = 4124830, upload-time = "2026-11-22T03:30:51.822Z" },
-    { url = "https://files.pythonhosted.org/packages/64/a8/406cb0e07068d7d07c49f0bdb4ee4977ca15d951b4a5a6067ed4fa2a47cb/fast_numerical_integration-0.5.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:7049e7ada6582cfab96aef27b945dd876d1df16af6114144d34f94ff3427bab9", size = 694427, upload-time = "2026-11-22T03:30:53.694Z" },
-    { url = "https://files.pythonhosted.org/packages/06/8b/81c469b7c7fa361261386cf774e970f69e5c9d5f7d08ac4843344a0a67f7/fast_numerical_integration-0.5.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3fd8996f4eea0a1970aa9ff181c1f3f9e2596b570f0b7fa8ba659355cffaf626", size = 4082803, upload-time = "2026-11-22T03:30:55.278Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/80/ac2af25021ae07b078c9769d3e4b00a3382befc3fe99a2010763b2e1a578/fast_numerical_integration-0.6.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:d789c16f9e3b8f40c19a27e51c3d0772890a3988c495a142d2992f5e73b6b8e9", size = 690850, upload-time = "2026-12-03T17:44:12.403Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/ee/61efbd32a887f8b1ceaa14921b8aba10ce361f6d57233ec9d351f2b161c4/fast_numerical_integration-0.6.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a8b36937282f820555cb5483b9c077875a916af22590f004347a38d8fe489c16", size = 4180093, upload-time = "2026-12-03T17:44:13.705Z" },
+    { url = "https://files.pythonhosted.org/packages/17/f3/2c8e2e58b762779f57242835159649881d6c722220b67d7cdf3bdb4e955b/fast_numerical_integration-0.6.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:b0b927548f0c72d85368d29a691a5e77aa67da59cf57d4448c9d39339e5e4aee", size = 696617, upload-time = "2026-12-03T17:44:15.056Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/8b/2637df7d31b3587e979bed4fd1a213433add4b561c50dffbac3490fee532/fast_numerical_integration-0.6.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:900d16c3daa82ce02da02f3ec8ca0c82d32abd145d93080a31960aa99d2b6636", size = 4167772, upload-time = "2026-12-03T17:44:16.353Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/8c/7bd5bca0ff8f2279bfb1b46181384c134e87c809d66f6ba7e98958d88385/fast_numerical_integration-0.6.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:cdaa907481d3809188bb882a25d6ae56ab78d826023df286935325d0c7308f41", size = 696372, upload-time = "2026-12-03T17:44:17.694Z" },
+    { url = "https://files.pythonhosted.org/packages/11/69/f2ef76f9ee8cc06b897240498d44e2acd5b5b18a82dff74d892c571c6feb/fast_numerical_integration-0.6.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fb9003980ac331a8d34007a751930ddcfcf9c90ea82c9cd7f0bff143dafeeeac", size = 4143166, upload-time = "2026-12-03T17:44:19.051Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/43/55351380e72d83e69d036c6f7f83d0ccb6232de05d8e7fce282889a5a9b9/fast_numerical_integration-0.6.1-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:7c29c8170bdf3ee84b340e9df05f4076ad7088ecf827a7925b8599b31847dacd", size = 699769, upload-time = "2026-12-03T17:44:20.453Z" },
+    { url = "https://files.pythonhosted.org/packages/33/4e/efad15a33dff8995d11d6d113f3d9b31dcc79c6d786c09b3a5fec73855c5/fast_numerical_integration-0.6.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7768dbdc8cb8402b80f03c8a4e43320bff8cf99102d99f3e5708f4a3442f882b", size = 4109825, upload-time = "2026-12-03T17:44:21.731Z" },
 ]
 
 [[package]]
@@ -944,7 +946,7 @@ wheels = [
 
 [[package]]
 name = "hybrid-variational-compiler"
-version = "0.2.0"
+version = "0.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cython" },
@@ -954,9 +956,9 @@ dependencies = [
     { name = "setuptools" },
     { name = "sympy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ec/e0/f193357a4a1281be115b8ed12682721e9a3cef1bf09d4ccc5ae7644d619e/hybrid_variational_compiler-0.2.0.tar.gz", hash = "sha256:cb71483208c4b2f234ebb165264845fbee442aeb09f75d5076f385a71a61581c", size = 44988, upload-time = "2026-12-01T18:05:43.567Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c5/9a/ed795d5e1e417b33aafc807a8a6dcee9120ae77ef1b7959ed1cebcedffca/hybrid_variational_compiler-0.3.1.tar.gz", hash = "sha256:b72226b1517a4f889888453a90692189ffaee0c7ecd0e73ba5a14336aa047700", size = 46805, upload-time = "2026-12-04T04:31:05.249Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1f/a9/1d5829843a7ae4e96ed31d2be46673c59528b448437162fe0f48dc339754/hybrid_variational_compiler-0.2.0-py3-none-any.whl", hash = "sha256:ddc7dd1a6e8236e3f4f8f7c16e4068541ec3b5da26a5f09daf1bc945715a9b0b", size = 36044, upload-time = "2026-12-01T18:05:42.551Z" },
+    { url = "https://files.pythonhosted.org/packages/48/7c/12f3d9a243a38193d5c61babad2c655578e3c162a12960d90a1143e9948a/hybrid_variational_compiler-0.3.1-py3-none-any.whl", hash = "sha256:9e2a77bb7e970fbe1ba4f785262622a0930baf5fee09f0f9e348295e4484c9dc", size = 36785, upload-time = "2026-12-04T04:31:03.876Z" },
 ]
 
 [[package]]
