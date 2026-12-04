@@ -8,19 +8,27 @@ free (:func:`auto_optimal_control.orbits.low_thrust_transfer` with ``free_node``
 an electric thruster of 1 mN/kg (Isp 3000 s): in minimum time, and in minimum fuel with
 ``t_f`` 1.5 times the minimum time.
 
+The frame: AOC's J2 acts about the problem frame's pole. ``--frame pole`` (the default)
+poses the problem in the Earth's equator at the epoch: its pole the Earth's pole (ITRF's
+z) then, its x axis GCRF's x made perpendicular to it, so the 53 degrees are to the
+real equator and AOC's J2 is about the real pole (it moves 0.04 mdeg a day). ``--frame
+gcrf`` poses it in the GCRF, whose pole is 0.15 degrees from the Earth's in 2026: J2
+about the wrong axis, which turns the orbit's plane by 13 to 19 mdeg over the raise.
+
 Step 1 (this script): AOC solves it under J2 (an indirect extremal, exact). Its thrust,
 as a function of time (direction in the radial / transverse / normal frame, and
 magnitude ``T delta / m``), is then flown open loop by ``analytical_astro_prop``'s
 compiled propagator from the same initial state:
 
-- under the same J2 (the check: it must land where AOC's extremal does);
+- under the same J2, in the problem frame (the check: it must land where AOC's
+  extremal does);
 - under the full models: EIGEN-6S 30 x 30 with the Earth's rotation, the Sun and Moon
   (DE440), NRLMSISE-00 drag with CSSI space weather, solar radiation pressure with
   the Earth's and the Moon's shadows, and the relativistic terms;
 - under J2 plus each of those alone, to see which one moves the answer.
 
-The miss is the final orbit's semi-major axis, eccentricity and inclination against
-the J2 replay's, averaged over one more revolution coasting. ``--export`` writes the
+The miss is the final orbit's semi-major axis, eccentricity and inclination (in the
+problem frame) against the J2 replay's, averaged over one more revolution coasting. ``--export`` writes the
 page's data (``docs/full_force_raise.md``): the plan's path and each force set's
 offset from it over the transfer.
 
@@ -156,11 +164,15 @@ class ScheduledThrust:
 # The force sets flown, by key: (label, the forces besides the thrust).
 LABELS = {"j2": "J2 (AOC's model)", "field": "J2 + field 30x30", "sunmoon": "J2 + Sun, Moon",
           "drag": "J2 + drag", "radiation": "J2 + radiation pressure", "relativity": "J2 + relativity",
-          "all": "all", "j2_pole": "J2 about the Earth's pole (diagnostic)"}
+          "all": "all", "j2_pole": "EIGEN-6S's C20 about the Earth's pole of date (diagnostic)",
+          "j2_gcrf": "J2 about the GCRF's pole (diagnostic)"}
 
 
-def force_sets():
-    """``{key: [force models]}`` besides the thrust, in km and s (:data:`LABELS`)."""
+def force_sets(frame):
+    """``{key: [force models]}`` besides the thrust, in km and s (:data:`LABELS`), all
+    flown in the GCRF but ``"j2"``. The J2 under each other force is AOC's: about the
+    Earth's pole (EIGEN-6S's C20, which flies the plan to within millimetres) for
+    ``frame`` ``"pole"``, about the GCRF's z axis for ``"gcrf"``."""
     from analytical_astro_prop import gravity
     from analytical_astro_prop.atmosphere import Drag, IsotropicDrag
     from analytical_astro_prop.ephemerides import ThirdBody
@@ -170,6 +182,8 @@ def force_sets():
     from analytical_astro_prop.relativity import DeSitter, LenseThirring, Schwarzschild
     j2 = Gravity(EARTH.mu, EARTH.radius, {2: EARTH.J[2]})
     field = gravity.GravityField(gravity.eigen6s(30))
+    j2_pole = gravity.GravityField(gravity.eigen6s().truncated(2, 0))
+    base = j2_pole if frame == "pole" else j2
     extra = {
         "sunmoon": [ThirdBody("sun"), ThirdBody("moon")],
         "drag": [Drag(NRLMSISE00(), IsotropicDrag(area=AREA, cd=CD, mass=MASS))],
@@ -177,25 +191,46 @@ def force_sets():
         "relativity": [Schwarzschild(EARTH.mu), LenseThirring(EARTH.mu), DeSitter()],
     }
     sets = {"j2": [j2], "field": [field]}
-    sets.update({k: [j2, *fs] for k, fs in extra.items()})
+    sets.update({k: [base, *fs] for k, fs in extra.items()})
     sets["all"] = [field, *[f for fs in extra.values() for f in fs]]
-    # J2 alone, but about the Earth's pole of date (EIGEN-6S's C20): AOC's J2 is about
-    # the GCRF's pole, 0.15 degrees from it in 2026
-    sets["j2_pole"] = [gravity.GravityField(gravity.eigen6s().truncated(2, 0))]
+    # J2 alone, about the Earth's pole of date (EIGEN-6S's C20, the pole moving), and
+    # about the GCRF's z axis; "j2" itself is flown in the problem frame
+    sets["j2_pole"] = [j2_pole]
+    sets["j2_gcrf"] = [j2]
     return sets
 
 
-def replay(schedule, x0, forces, name, times, samples=96):
-    """The schedule flown under ``forces``: the states ``(r, v)`` (km, km/s) at
+def problem_frame(frame):
+    """``Q`` with ``x_frame = Q @ x_gcrf``: the identity for ``"gcrf"``; for ``"pole"``
+    the Earth's equator at the epoch (z the ITRF's z axis then, x the GCRF's x made
+    perpendicular to it)."""
+    if frame == "gcrf":
+        return np.eye(3)
+    from analytical_astro_prop.frames import gcrf_to_itrf
+    from analytical_astro_prop.timescales import Epoch
+    z = np.asarray(gcrf_to_itrf(Epoch.from_utc(*EPOCH)), float)[2]
+    z = z / np.linalg.norm(z)
+    x = np.array([1.0, 0.0, 0.0]) - z[0] * z
+    x = x / np.linalg.norm(x)
+    return np.array([x, np.cross(z, x), z])
+
+
+def replay(schedule, x0, forces, name, times, Q, in_frame=False, samples=96):
+    """The schedule flown under ``forces`` from ``x0`` (equinoctial, in the problem
+    frame ``Q``), in the GCRF, or with ``in_frame`` in the problem frame itself (AOC's
+    model: its J2 about the frame's pole): the states ``(r, v)`` (km, km/s) at
     ``times`` (s, increasing, from 0), the state at ``t_f`` (equinoctial), and the
     elements averaged over the next revolution, coasting under the same forces:
     ``(a, e, i)`` from the mean of ``a``, of the eccentricity vector ``(f, g)`` and of
     ``i`` (the short-period terms of each force mostly average out, and J2's are the
-    same in every replay)."""
+    same in every replay); all in the problem frame."""
     from analytical_astro_prop.propagation import Propagator
     from analytical_astro_prop.timescales import Epoch
     r0, v0 = equinoctial_to_cartesian(np.asarray(x0, float), 1.0)
     r, v = np.asarray(r0) * UNITS.length, np.asarray(v0) * UNITS.speed
+    # the thrust is in the radial / transverse / normal frame: the same in every frame
+    M = np.eye(3) if in_frame else Q          # x_frame = M @ x_propagated
+    r, v = M.T @ r, M.T @ v
     prop = Propagator([*forces, ScheduledThrust(schedule)], epoch=Epoch.from_utc(*EPOCH), name=name)
     t0 = time.time()
     t, states = 0.0, []
@@ -203,10 +238,10 @@ def replay(schedule, x0, forces, name, times, samples=96):
         if t_next > t:
             r, v = prop.propagate(t, r, v, t_next, rtol=1e-12, atol=1e-12)
             t = t_next
-        states.append(np.concatenate([r, v]))
+        states.append(np.concatenate([M @ r, M @ v]))
     if t < schedule.tf:
         r, v = prop.propagate(t, r, v, schedule.tf, rtol=1e-12, atol=1e-12)
-    mee = cartesian_to_equinoctial(r / UNITS.length, v / UNITS.speed, 1.0)
+    mee = cartesian_to_equinoctial(M @ r / UNITS.length, M @ v / UNITS.speed, 1.0)
     a_end = equinoctial_to_keplerian(mee)[0] * UNITS.length
     period = 2 * math.pi * math.sqrt(a_end ** 3 / EARTH.mu)
     t, rows = schedule.tf, []
@@ -214,7 +249,7 @@ def replay(schedule, x0, forces, name, times, samples=96):
         t_next = schedule.tf + (k + 0.5) * period / samples
         r, v = prop.propagate(t, r, v, t_next, rtol=1e-12, atol=1e-12)
         t = t_next
-        rows.append(_aefgi(r, v))
+        rows.append(_aefgi(M @ r, M @ v))
     m = np.mean(rows, axis=0)
     mean = {"a": (m[0] - 1) * R, "e": float(math.hypot(m[1], m[2])), "i_deg": math.degrees(m[3])}
     return np.array(states), mee, mean, time.time() - t0
@@ -265,7 +300,7 @@ def _orbit(a, i, raan, n=181):
     return out
 
 
-def export(path, objective, row, c, sched, times, states):
+def export(path, objective, row, c, sched, times, states, frame):
     """The page's data for ``objective``: the J2 plan's path and steering, each force
     set's offset from it (radial, along-track, cross-track) and its revolution-averaged
     elements against the plan's, over the transfer."""
@@ -303,7 +338,7 @@ def export(path, objective, row, c, sched, times, states):
     raan_end = math.radians(row["aoc_end"]["raan_deg"])
     data = {
         "objective": objective, "label": "minimum time" if objective == "time" else "minimum fuel",
-        "epoch_utc": "%04d-%02d-%02d 00:00" % EPOCH, "from_km": FROM, "to_km": TO, "inclination_deg": INCLINATION,
+        "epoch_utc": "%04d-%02d-%02d 00:00" % EPOCH, "frame": frame, "from_km": FROM, "to_km": TO, "inclination_deg": INCLINATION,
         "thrust_mN_per_kg": T * UNITS.acceleration * 1e6, "isp_s": 3000,
         "spacecraft": {"mass_kg": MASS, "area_m2": AREA, "cd": CD, "cr": CR},
         "tf_days": row["tf_days"], "revolutions": row["revolutions"], "solve_sec": row["solve_sec"],
@@ -331,12 +366,15 @@ def main():
     ap.add_argument("--cache", default=None)
     ap.add_argument("--export", default=None, help="write the page's data here")
     ap.add_argument("--samples", type=int, default=1500)
+    ap.add_argument("--frame", choices=("pole", "gcrf"), default="pole",
+                    help="pose the problem in the Earth's equator at the epoch, or in the GCRF")
     args = ap.parse_args()
     warnings.simplefilter("ignore")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     results = {}
     tf_min = None
+    Q = problem_frame(args.frame)
     for objective in args.objective:
         h = homotopy(objective, args.cache)
         c = case(objective, None if objective == "time" else FUEL_FACTOR * tf_min)
@@ -351,7 +389,7 @@ def main():
         if objective == "time":
             tf_min = float(r.solution.tf)
         sched = Schedule(tr)
-        row = {"solve_sec": sec, "tf_days": float(r.solution.tf) * UNITS.time / 86400,
+        row = {"frame": args.frame, "solve_sec": sec, "tf_days": float(r.solution.tf) * UNITS.time / 86400,
                "revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), "mass_final": float(z[-1, 6]),
                "switches": len(sched.switches), "aoc_end": summary(z[-1, :6], c["xf"]), "replays": {}}
         print(json.dumps({k: v for k, v in row.items() if k != "replays"}), flush=True)
@@ -359,8 +397,9 @@ def main():
                  switch_times=np.asarray(tr.get("switch_times", []), float))
         times = np.linspace(0.0, sched.tf, args.samples + 1)
         states = {}
-        for key, forces in force_sets().items():
-            st, mee, mean, s = replay(sched, c["x0"], forces, f"ffr_{objective}_{key}", times)
+        for key, forces in force_sets(args.frame).items():
+            st, mee, mean, s = replay(sched, c["x0"], forces, f"ffr_{objective}_{key}", times, Q,
+                                      in_frame=key == "j2")
             states[key] = st
             row["replays"][key] = {**summary(mee, c["xf"]), "mean": mean, "sec": s}
             ref = row["replays"]["j2"]["mean"]
@@ -372,7 +411,7 @@ def main():
         (out / "results.json").write_text(json.dumps(results, indent=1))
         np.savez(out / f"{objective}_states.npz", t=times, **states)
         if args.export:
-            export(Path(args.export), objective, row, c, sched, times, states)
+            export(Path(args.export), objective, row, c, sched, times, states, args.frame)
 
 
 if __name__ == "__main__":

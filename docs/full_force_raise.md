@@ -8,13 +8,17 @@ free (`low_thrust_transfer(free_node=True)`: J2 turns it by about 5° a day, so
 holding it would cost far more than the raise).
 
 **Step 1.** AOC solves the transfer under J2, in minimum time and in minimum fuel
-with the time fixed at 1.5 times the minimum. Its thrust, as a function of time
+with the time fixed at 1.5 times the minimum. The problem is posed in the Earth's
+equator at the epoch, so the 53° are to the real equator and AOC's J2 acts about the
+Earth's real pole. Its thrust, as a function of time
 (direction in the radial / transverse / normal frame and magnitude), is then flown
 open loop by
 [analytical-astro-prop](https://github.com/idm23/analytical-astro-prop)'s compiled
 propagator, from the same start, under:
 
-- J2 alone: the check. It lands on AOC's answer to under a millimetre.
+- J2 alone, in the problem's frame: the check. It lands on AOC's answer to under a
+  millimetre. (EIGEN-6S's J2 term about the Earth's moving pole, in the GCRF, lands
+  within 6 mm and 0.014 mdeg of it; it is the J2 under each force below.)
 - The full force models, each checked against Orekit: the EIGEN-6S field to
   30 × 30 turning with the Earth; the Sun and Moon from DE440; NRLMSISE-00 drag
   with CSSI space weather; solar radiation pressure with the Earth's and Moon's
@@ -26,22 +30,24 @@ against the J2 flight's:
 
 | force set | minimum time: a, e, i | minimum fuel: a, e, i |
 |---|---|---|
-| all | −159 m, 5.5e-5, −14.7 mdeg | −162 m, −5.2e-5, −21.5 mdeg |
-| field 30 × 30 | −57 m, 5.4e-5, −14.6 mdeg | −50 m, −4.9e-5, −21.5 mdeg |
-| drag | −103 m, 1.8e-6, −0.01 mdeg | −113 m, −3.8e-6, −0.01 mdeg |
-| Sun, Moon | +0.6 m | +0.6 m |
+| all | −159 m, 5.5e-5, −1.85 mdeg | −162 m, −5.0e-5, −2.74 mdeg |
+| field 30 × 30 | −57 m, 5.4e-5, −1.79 mdeg | −50 m, −4.7e-5, −2.68 mdeg |
+| drag | −103 m, 1.8e-6, 0.00 mdeg | −113 m, −3.8e-6, 0.00 mdeg |
+| Sun, Moon | +0.6 m, −0.05 mdeg | +0.6 m, −0.04 mdeg |
 | radiation pressure | 1 cm | 1 cm |
-| relativity | 1 mm | 1 mm |
+| relativity | 5 mm | 5 mm |
+| *J2 about the GCRF's pole* | *+0.4 m, +12.8 mdeg* | *+0.4 m, +18.8 mdeg* |
 
 - **The orbit arrives about 160 m low.** Drag takes two thirds of that and the
   field's higher harmonics the rest.
-- **The inclination's miss is mostly not a force.** AOC's J2 acts about the GCRF's
-  pole, and the Earth's pole of date stands 0.15° from it in 2026 (precession since
-  J2000). Flown under J2 about the real pole, the plan misses by 12.8 of the
-  14.7 mdeg (18.8 of 21.5 in minimum fuel). Posing the problem in a frame of the
-  pole of date removes it.
+- **The plane turns by 2 to 3 mdeg,** the field's higher harmonics.
+- **The frame matters more than any force but drag.** Posed in the GCRF (`--frame
+  gcrf`), AOC's J2 acts about its z axis, 0.15° from the Earth's pole in 2026
+  (precession since J2000): that plan, flown under the real J2, misses by 12.8 mdeg
+  more in minimum time and 18.8 in minimum fuel (the last row: the same plan, the
+  other way about).
 - **The rest is small:** the Sun and Moon move it by under a metre, radiation
-  pressure by a centimetre, relativity by a millimetre.
+  pressure by a centimetre, relativity by millimetres.
 
 **Step 2** (to come): AOC solves the transfer with the full forces in its dynamics,
 and the two answers (time, propellant, steering) are compared.
