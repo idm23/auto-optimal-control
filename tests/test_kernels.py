@@ -165,3 +165,29 @@ def test_argument_validation(compiled):
         k.propagate(0.0, np.zeros(4), 1.0, [1, 1, 0], param_sensitivity=True)
     with pytest.raises(ValueError, match="out of range"):
         k.Switching(1, [1, 1, 0])
+
+
+def test_a_problems_kinks_join_the_kernels_kink_guards(kernel_cache):
+    """A problem's own kinks (a jump at t = 0.5, a kink where x = 1/4) follow the clipped
+    law's corners among the kernels' guards, and the flow through them is unchanged."""
+    from auto_optimal_control.problem import OptimalControlProblem
+    P = double_integrator_min_energy(bounded=True)
+    x = P.states[0]
+    Q = OptimalControlProblem(
+        name="double_integrator_min_energy_kinks", time=P.time, states=P.states, controls=P.controls,
+        params=P.params, dynamics=P.dynamics, running_cost=P.running_cost,
+        initial_state=dict(P.initial_state), terminal_constraints=P.terminal_constraints,
+        final_time=P.final_time, control_sets=P.control_sets, kinks=[P.time - 0.5, x - 0.25])
+    base = build_kernels(derive(P), cache_dir=kernel_cache)
+    k = build_kernels(derive(Q), cache_dir=kernel_cache)
+    assert k.N_KINKS == base.N_KINKS + 2
+    rng = np.random.default_rng(11)
+    t, z, p = random_point(derive(Q), rng)
+    K = k.kinks(t, z, p)
+    assert K[:-2] == pytest.approx(base.kinks(t, z, p), rel=1e-14)
+    assert K[-2:] == pytest.approx([t - 0.5, z[0] - 0.25], rel=1e-14)
+    z0 = np.array([1.0, -0.5, 0.3, 0.2])
+    a = base.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12)
+    b = k.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12)
+    assert b["z"] == pytest.approx(a["z"], rel=1e-10, abs=1e-12)
+    assert b["stm"] == pytest.approx(a["stm"], rel=1e-9, abs=1e-11)

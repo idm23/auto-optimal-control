@@ -23,8 +23,9 @@ Functions, for a prefix ``P`` (``aoc_<name>_``)::
     int P_constraint(t, z, p, g)             path constraints g (NC); g <= 0 is feasible
     int P_modes(t, z, p, M)                  the NM mode functions: S, then -g. Flag k of
                                              the arc is 1 exactly where M[k] < 0
-    int P_kinks_arc(t, z, p, arc, K)         saturation guards (NK): zero where a clipped
-                                             control meets its bound, so F has a kink there.
+    int P_kinks_arc(t, z, p, arc, K)         guards (NK): zero where a clipped
+                                             control meets its bound, so F has a kink there,
+                                             then the problem's own kinks (its dynamics').
                                              Integration restarts at each
     int P_constraint_rate_arc(t, z, p, arc, gd)  dg/dt along the flow on a fixed arc (NC).
                                              Its zeros are the peaks and troughs of g:
@@ -515,7 +516,8 @@ def generate_c(pmp, name=None):
     except Unsupported:
         arc_graph = None
         F_arc = xdot_arc + _arc_costate_rates(pmp, flags)
-    K_arc = _kinks(_arc_laws(pmp, flags))
+    # the clipped laws' corners, then the problem's own (its dynamics' kinks and jumps)
+    K_arc = _kinks(_arc_laws(pmp, flags)) + list(pmp.problem.kinks)
     NK = len(K_arc)
     z_c = [mapping[s] for s in pmp.z]
     p_c = [mapping[s] for s in pmp.params]
