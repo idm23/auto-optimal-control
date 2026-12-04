@@ -14,6 +14,11 @@ orbit: its ``p, f, g, h, k`` given, the longitude ``L`` free (any phase). With
 ``free_node`` the target's node is free too: its ``p, f, g`` and inclination are given,
 ``h^2 + k^2 = h_f^2 + k_f^2`` (``tan^2(i/2)``), so an inclined raise under J2, whose
 node regresses by degrees a day, need not hold it.
+
+A ``perturbation`` adds an acceleration of the time and the elements, such as the
+force models of ``analytical_astro_prop`` (:func:`auto_optimal_control.orbit_forces.perturbation`),
+weighted by a parameter ``w``: from the zonal problem (``w = 0``) a solution continues
+to the perturbed one (``J_n = 0``, ``w = 1``).
 """
 
 import sympy as sp
@@ -26,7 +31,8 @@ from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
 ELEMENTS = ("p", "f", "g", "h", "k", "L")
 
 
-def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, name=None):
+def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, perturbation=None,
+                        name=None):
     """A low-thrust orbit transfer.
 
     ``objective`` is ``"time"`` (thrust always on at ``T_max``, minimize ``t_f``) or
@@ -36,7 +42,10 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, na
     gives the two-body problem from the same compiled kernels.
 
     params: ``T_max, c``, the zonal ``J_n``, the initial elements ``p_0 .. L_0``, the
-    target's ``p_f, f_f, g_f, h_f, k_f``, then ``t_f`` for ``"fuel"``.
+    target's ``p_f, f_f, g_f, h_f, k_f``, then ``t_f`` for ``"fuel"``, then ``w`` with a
+    ``perturbation``: ``accel(t, (p, f, g, h, k, L))`` giving the radial, transverse and
+    normal components of an acceleration (canonical units) as SymPy expressions. Its
+    ``name`` attribute, if any, names the problem's kernels with it.
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
@@ -61,8 +70,15 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, na
         throttle, cost, final_time = 1, 1, None
     gravity = Gravity(1, 1 if J else None, J)
     accel = T * throttle / m
-    rates = equinoctial(gravity, (p, f, g, h, k, L), [accel * ui for ui in u])
+    thrust = [accel * ui for ui in u]
+    if perturbation is not None:
+        w = sp.Symbol("w", real=True)
+        params.append(w)
+        thrust = [a + w * d for a, d in zip(thrust, perturbation(t, (p, f, g, h, k, L)))]
+    rates = equinoctial(gravity, (p, f, g, h, k, L), thrust)
     name = name or f"low_thrust_{objective}" + (f"_j{zonal_degree}" if J else "_two_body")
+    if perturbation is not None and name is not None:
+        name += "_" + getattr(perturbation, "name", "perturbed")
     if free_node:
         name += "_free_node"
         final_state = dict(zip((p, f, g), xf[:3]))
