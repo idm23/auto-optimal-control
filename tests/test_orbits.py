@@ -94,3 +94,44 @@ def test_a_perturbation_from_force_models_compiles_to_the_zonal_problem(kernel_c
         assert kb.rhs(t, z, pb) == pytest.approx(ka.rhs(t, z, pa), rel=1e-12, abs=1e-15)
         A, B = ka.jacobian(t, z, pa, None), kb.jacobian(t, z, pb, None)
         assert B == pytest.approx(A, rel=1e-10, abs=1e-12 * np.abs(A).max())
+
+
+def test_forces_on_the_surface_scale_with_the_mass(kernel_cache):
+    """A force with a spacecraft of given mass (drag, radiation pressure) divides by the
+    transfer's mass: J2 once as a body force and once on the surface gives the state
+    rates of the zonal problem with J_2 (1 + 1/m), and its exact Jacobian, 1/m's
+    derivatives included, is the difference quotient of its rates."""
+    import types
+
+    from analytical_astro_prop import EARTH, CanonicalUnits
+    from analytical_astro_prop.forces import Gravity, SympyForce
+
+    from auto_optimal_control import orbit_forces
+    from auto_optimal_control.build import build_kernels
+    units = CanonicalUnits.of(EARTH)
+    j2 = Gravity(EARTH.mu, EARTH.radius, {2: EARTH.J[2]})
+    body = SympyForce(lambda t, r, v: j2.perturbation(r))
+    surface = SympyForce(lambda t, r, v: j2.perturbation(r))
+    surface.spacecraft = types.SimpleNamespace(mass=150.0)
+    assert orbit_forces.per_mass(surface) and not orbit_forces.per_mass(body)
+    pert = orbit_forces.perturbation([body, surface], None, 0.0, units, name="test_j2_surface")
+    assert pert.mass_dependent
+    zonal = low_thrust_transfer(objective="time", zonal_degree=2)
+    forced = low_thrust_transfer(objective="time", zonal_degree=1, perturbation=pert)
+    ka = build_kernels(derive(zonal), cache_dir=kernel_cache)
+    kb = build_kernels(derive(forced), cache_dir=kernel_cache)
+    rng = np.random.default_rng(11)
+    for m in (1.0, 0.8, 0.55):
+        x = [rng.uniform(1.05, 1.2), *rng.normal(size=2) * 0.01, *rng.normal(size=2) * 0.3,
+             rng.uniform(0, 2 * np.pi), m]
+        z = np.array([*x, *rng.normal(size=7)])
+        ends = list(rng.normal(size=11))
+        pa = np.array([0.01, 3.7, EARTH.J[2] * (1 + 1 / m), *ends])
+        pb = np.array([0.01, 3.7, *ends, 1.0])
+        t = rng.uniform(0, 50)
+        assert kb.rhs(t, z, pb)[:7] == pytest.approx(ka.rhs(t, z, pa)[:7], rel=1e-12, abs=1e-15)
+        J = kb.jacobian(t, z, pb, None)
+        h = 1e-6
+        fd = np.array([(kb.rhs(t, z + h * e, pb) - kb.rhs(t, z - h * e, pb)) / (2 * h)
+                       for e in np.eye(len(z))]).T
+        assert J == pytest.approx(fd, rel=1e-6, abs=1e-7 * np.abs(J).max())
