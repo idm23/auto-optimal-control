@@ -93,8 +93,8 @@ from the data in `_static/full_force_raise/data`:
 python benchmarks/full_force_raise.py OUT --resolve --export docs/_static/full_force_raise/data
 ```
 
-It needs analytical-astro-prop with its full force models (its `main` branch; the
-release on PyPI has the two-body and zonal models only).
+It needs analytical-astro-prop 0.2.0 or later (its full force models) and their
+data (`python -m analytical_astro_prop.data fetch`, about 40 MB).
 
 <iframe src="_static/full_force_raise/index.html" title="A raise optimal under J2, flown through the full forces"
         loading="lazy" style="width: 100%; height: 2200px; border: 0;"></iframe>
