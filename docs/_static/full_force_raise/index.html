@@ -79,8 +79,8 @@ the node free, from 0h UTC on 1 June 2026. AOC solves the transfer under J2, the
 its thrust, as a function of time, is flown open loop by analytical-astro-prop's propagator under the full force
 models: the EIGEN-6S field to 30 × 30 turning with the Earth, the Sun and Moon, NRLMSISE-00 drag, solar
 radiation pressure with the Earth's and Moon's shadows, and the relativistic terms. Flown under J2 alone it lands
-on AOC's answer to under a millimetre; everything below is measured against that plan. <b>Step 2</b>, the
-transfer re-solved by AOC under the full forces, is to come.</p>
+on AOC's answer to under a millimetre; everything below is measured against that plan. <b>Step 2</b>, at the
+end, has AOC solve the transfer again with every one of those forces in its own dynamics.</p>
 
 <div class="filters" id="filters"></div>
 <div class="summary" id="summary"></div>
@@ -139,9 +139,14 @@ transfer re-solved by AOC under the full forces, is to come.</p>
 
 <section class="panel">
   <h2>Step 2: re-solved under the full forces</h2>
-  <div class="meta">AOC solving the same transfer with every force above in its dynamics, and the answer against
-    the J2 plan's.</div>
+  <div class="meta">AOC solving the same transfer with every force above in its dynamics, exactly, continued from
+    the J2 answer, against that answer. Both plans are flown through the same forces to the end.</div>
   <table class="data" id="resolve"></table>
+  <p class="note">Flown through the forces, the re-solved plans arrive on the target's osculating elements to
+    millimetres, where the J2 plans miss by 76 and 249 metres. The change of plan is small: seconds of transfer
+    time, under a degree of steering, and in minimum fuel a sixth of a percent more propellant, with the J2
+    plan's short coast (2.4 minutes at 22.8 h) gone: three throttle switches for five. Drag and radiation
+    pressure take the mass as fixed (150 kg), in AOC as in the flight.</p>
 </section>
 </main>
 
@@ -404,14 +409,26 @@ function finalTable(all) {
       + objs.map(o => cell(all[o].final[k])).join("") + `</tr>`;
   }).join("");
   document.getElementById("final").innerHTML = head + body;
-  const r = (label, f) => `<tr><td>${label}</td>` + objs.map(o => `<td>${f(all[o])}</td><td class="tbd">TBD</td>`).join("") + `</tr>`;
+  // each row: the J2 plan's value and the re-solved one's (TBD without step 2's data)
+  const r = (label, j2, full) => `<tr><td>${label}</td>` + objs.map(o => {
+    const d = all[o], x = d.resolve;
+    return `<td>${j2(d)}</td>` + (x ? `<td>${full(x, d)}</td>` : `<td class="tbd">TBD</td>`);
+  }).join("") + `</tr>`;
+  const miss = f => `${fmt(f.a_m, Math.abs(f.a_m) < 1 ? 3 : 1)} m / ${fmt(f.i_mdeg, Math.abs(f.i_mdeg) < 0.01 ? 4 : 2)} mdeg`;
+  const flown = (d, k) => d.resolve ? miss(d.resolve.flown[k]) : `<span class="tbd">TBD</span>`;
   document.getElementById("resolve").innerHTML =
     `<tr><th></th>` + objs.map(o => `<th>${all[o].label}: under J2</th><th>under the full forces</th>`).join("") + `</tr>`
-    + r("transfer time", d => `${(d.tf_days * 24).toFixed(2)} h`)
-    + r("propellant", d => `${d.propellant_pct.toFixed(3)}% of the mass`)
-    + r("throttle switches", d => `${d.switches}`)
-    + r("miss with all forces flown, a / i", d => `${fmt(d.final.all.a_m, 0)} m / ${fmt(d.final.all.i_mdeg, 1)} mdeg`)
-    + r("AOC's solve time", d => `${d.solve_sec.toFixed(0)} s`);
+    + r("transfer time", d => `${(d.tf_days * 24).toFixed(4)} h`,
+        (x, d) => d.objective === "fuel" ? `${(x.tf_days * 24).toFixed(4)} h (fixed)`
+          : `${(x.tf_days * 24).toFixed(4)} h (${fmt((x.tf_days - d.tf_days) * 86400, 1)} s)`)
+    + r("propellant", d => `${d.propellant_pct.toFixed(4)}% of the mass`,
+        (x, d) => `${(100 * (1 - x.mass_final)).toFixed(4)}% (${fmt((100 * (1 - x.mass_final) / d.propellant_pct - 1) * 100, 2)}%)`)
+    + r("throttle switches", d => `${d.switches}`, x => `${x.switches}`)
+    + r("arrival, flown under the full forces: a / i against the target", d => flown(d, "j2"),
+        x => miss(x.flown.resolved))
+    + r("thrust direction against the J2 plan's: largest / rms", () => "—",
+        x => `${x.steer_deg_max.toFixed(3)}° / ${x.steer_deg_rms.toFixed(3)}°`)
+    + r("AOC's solve time", d => `${d.solve_sec.toFixed(0)} s`, x => `${x.solve_sec.toFixed(0)} s, from the J2 answer`);
 }
 
 // ---- state and playback -------------------------------------------------------

@@ -133,6 +133,13 @@ class OptimalControlProblem:
     path_constraints : sequence of PathConstraint or Expr
         State limits ``g(t, x, p) <= 0``. A bare expression is a constraint
         without a penalty.
+    kinks : sequence of Expr
+        Guards ``k(t, x, p)`` whose zeros the dynamics cross without being smooth
+        there: continuous with a jump in a derivative (a table's edge, a shadow's
+        boundary), or jumping at a fixed time (a guard of the time alone). The
+        integration restarts its step at each zero, so it keeps its order; neither
+        kind changes the flow's derivative in the start (the state transition
+        matrix passes unchanged).
     name : str
     certified : dict, optional
         Properties the constructor has proved about its own expressions, by
@@ -142,7 +149,7 @@ class OptimalControlProblem:
     def __init__(self, *, time, states, controls, dynamics, running_cost=0, terminal_cost=0,
                  initial_state=None, final_state=None, terminal_constraints=(),
                  initial_time=0, final_time=None, params=(), control_sets=(), path_constraints=(),
-                 name="", certified=None):
+                 kinks=(), name="", certified=None):
         if not isinstance(time, sp.Symbol):
             raise TypeError("time must be a SymPy Symbol")
         self.time = time
@@ -204,6 +211,7 @@ class OptimalControlProblem:
         if len(set(names)) != len(names):
             raise ValueError(f"path constraint names must be unique: {names}")
         self.path_constraints = tuple(constraints)
+        self.kinks = tuple(sp.sympify(k) for k in kinks)
 
         self._check_symbols()
 
@@ -253,6 +261,8 @@ class OptimalControlProblem:
                 check(c.penalty, p, f"penalty of path constraint {c.name!r}")
             if c.barrier is not None:
                 check(c.barrier, p, f"barrier of path constraint {c.name!r}")
+        for k in self.kinks:
+            check(k, t | x | p, "kink")
         check(self.initial_time, p, "initial_time")
         if self.final_time is not None:
             check(self.final_time, p, "final_time")

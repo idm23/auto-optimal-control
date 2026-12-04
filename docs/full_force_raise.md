@@ -49,8 +49,36 @@ against the J2 flight's:
 - **The rest is small:** the Sun and Moon move it by under a metre, radiation
   pressure by a centimetre, relativity by millimetres.
 
-**Step 2** (to come): AOC solves the transfer with the full forces in its dynamics,
-and the two answers (time, propellant, steering) are compared.
+**Step 2.** AOC solves the transfer again with every one of those forces in its own
+dynamics (`low_thrust_transfer(perturbation=...)` with
+`orbit_forces.perturbation`): the forces' compiled graph, differentiated exactly
+(the field to its third derivatives), their per-day data as functions of the time,
+and their jumps and kinks as the problem's `kinks`. It continues from the J2
+answer, `J_2` to zero while the forces' weight goes to one, in one step. Both plans
+are then flown through the same forces:
+
+| | minimum time | minimum fuel |
+|---|---|---|
+| J2 plan, flown: arrival against the target | −76 m, −0.41 mdeg | −249 m, −2.89 mdeg |
+| re-solved plan, flown | 0.05 mm | 2.7 mm |
+| transfer time | 3.4 s shorter | fixed |
+| propellant | the same | 0.17% more |
+| throttle switches | none | 3 (the J2 plan: 5) |
+| steering against the J2 plan, largest / rms | 0.86° / 0.37° | 0.56° / 0.35° |
+| AOC's re-solve, from the J2 answer | 988 s | 453 s |
+
+- **The optimum barely moves; the arrival does.** With the forces in its dynamics
+  AOC lands on the target to millimetres, against tens to hundreds of metres for
+  the J2 plan, for seconds of transfer time and under a degree of steering.
+- **In minimum fuel the structure changes:** the J2 plan's 2.4-minute coast at
+  22.8 h is gone, and the other switches move by up to an hour.
+- **The arrival is osculating.** AOC targets the elements at the final instant; under
+  the 30 × 30 field these differ from the revolution-averaged ones by tens of metres
+  at a given point, so the re-solved orbits' mean semi-major axes differ from the
+  J2 plans' under J2 by −22 m (minimum time) and +56 m (minimum fuel). Targeting mean
+  elements is the next refinement.
+- **Drag and radiation pressure take the mass as fixed** (150 kg), in AOC and in the
+  flights; the 0.3% of propellant spent changes them by as much.
 
 The page shows each transfer: the plan around the Earth, and beside it where the
 spacecraft flown under all the forces, under drag alone and under the field alone
@@ -62,13 +90,13 @@ transfer. It is drawn
 from the data in `_static/full_force_raise/data`:
 
 ```bash
-python benchmarks/full_force_raise.py OUT --export docs/_static/full_force_raise/data
+python benchmarks/full_force_raise.py OUT --resolve --export docs/_static/full_force_raise/data
 ```
 
 It needs analytical-astro-prop with its full force models (its `main` branch; the
 release on PyPI has the two-body and zonal models only).
 
 <iframe src="_static/full_force_raise/index.html" title="A raise optimal under J2, flown through the full forces"
-        loading="lazy" style="width: 100%; height: 1900px; border: 0;"></iframe>
+        loading="lazy" style="width: 100%; height: 2200px; border: 0;"></iframe>
 
 [Open the page on its own](_static/full_force_raise/index.html).

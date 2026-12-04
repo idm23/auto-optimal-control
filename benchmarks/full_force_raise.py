@@ -32,7 +32,13 @@ problem frame) against the J2 replay's, averaged over one more revolution coasti
 page's data (``docs/full_force_raise.md``): the plan's path and each force set's
 offset from it over the transfer.
 
-Step 2, the transfer re-solved by AOC under the full forces, is to come.
+Step 2 (``--resolve``): AOC solves the transfer again with every force above in its
+dynamics (:func:`auto_optimal_control.orbit_forces.perturbation`, the forces' graph in
+AOC's kernels), continued from the J2 extremal: ``J_2`` to zero while the forces'
+weight ``w`` goes to one. Both plans are then flown through the forces AOC solved with
+(AOC's point mass and the rest): the re-solved one must arrive on the target.
+Drag and radiation pressure take the spacecraft's mass as fixed (150 kg), in AOC as in
+the flights; the propellant spent, 0.3% of it, changes them by as much.
 """
 
 import argparse
@@ -59,6 +65,7 @@ T = 1e-6 / UNITS.acceleration                     # 1 mN/kg = 1e-6 km/s^2
 FROM, TO, INCLINATION = 400.0, 550.0, 53.0       # km, km, degrees
 EPOCH = (2026, 6, 1)                             # 0h UTC
 FUEL_FACTOR = 1.5
+TIGHT = {"rtol": 1e-13, "atol": 1e-14}            # the trajectories' tolerances
 # The spacecraft for drag and radiation pressure: 150 kg, 1.5 m^2 (0.01 m^2/kg).
 MASS, AREA, CD, CR = 150.0, 1.5, 2.2, 1.5
 
@@ -80,8 +87,9 @@ def case(objective, tf=None):
             "costates": ([-1 / T] * 7, [1 / T] * 7), "final_time": (0.5 * est, 3 * est)}
 
 
-def homotopy(objective, cache):
-    h = Homotopy(low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True), cache_dir=cache)
+def homotopy(objective, cache, perturbation=None):
+    h = Homotopy(low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True,
+                                     perturbation=perturbation), cache_dir=cache)
     for r in rules.CENSUS_RULES:
         rules.set_rule(h, r, True)
     h.solve_seconds = h.active_set_seconds = 3600
@@ -198,6 +206,49 @@ def force_sets(frame):
     sets["j2_pole"] = [j2_pole]
     sets["j2_gcrf"] = [j2]
     return sets
+
+
+def resolve_forces():
+    """The forces of ``"all"`` for AOC's dynamics, without the point mass (the transfer
+    has its own: EIGEN-6S's ``mu`` differs from it by 7.5e-10)."""
+    from analytical_astro_prop import gravity
+    from analytical_astro_prop.atmosphere import Drag, IsotropicDrag
+    from analytical_astro_prop.ephemerides import ThirdBody
+    from analytical_astro_prop.nrlmsise00 import NRLMSISE00
+    from analytical_astro_prop.radiation import IsotropicRadiation, SolarRadiationPressure
+    from analytical_astro_prop.relativity import DeSitter, LenseThirring, Schwarzschild
+    return [gravity.GravityField(gravity.eigen6s(30), central=False), ThirdBody("sun"), ThirdBody("moon"),
+            Drag(NRLMSISE00(), IsotropicDrag(area=AREA, cd=CD, mass=MASS)),
+            SolarRadiationPressure(IsotropicRadiation(area=AREA, cr=CR, mass=MASS), occulting=("moon",)),
+            Schwarzschild(EARTH.mu), LenseThirring(EARTH.mu), DeSitter()]
+
+
+def resolve(objective, r, c, Q, frame, cache):
+    """Step 2: the J2 extremal ``r`` (of ``case`` ``c``) continued to the full forces.
+    Returns the exact result (or None) and the seconds it took, compilation apart."""
+    import types
+    from analytical_astro_prop.timescales import Epoch
+    from auto_optimal_control import orbit_forces
+    tf = c["final_time"][1] if objective == "time" else c["params"][-1]
+    pert = orbit_forces.perturbation(resolve_forces(), Epoch.from_utc(*EPOCH), 1.05 * tf * UNITS.time, UNITS,
+                                     rotation=Q, name=f"ffr_all_{frame}")
+    h = homotopy(objective, cache, perturbation=pert)
+    start = types.SimpleNamespace(exact=True, solution=r.solution, params=[*c["params"], 0.0],
+                                  arcs=r.arcs, objective=r.objective)
+    full = [*c["params"], 1.0]
+    full[2] = 0.0                                          # J_2: the field has it
+    t0 = time.time()
+    out = h.solve(full, c["costates"], c["final_time"], start=start, start_only=True)
+    return (out if out.exact else None), time.time() - t0
+
+
+def _directions(tr, ts):
+    """The thrust's unit vector (RTN) and throttle at times ``ts`` (s) of a trajectory."""
+    t = np.asarray(tr["t"]) * UNITS.time
+    u = np.asarray(tr["u"])
+    d = np.array([np.interp(ts, t, u[:, j]) for j in range(3)]).T
+    d /= np.linalg.norm(d, axis=1)[:, None]
+    return d
 
 
 def problem_frame(frame):
@@ -353,7 +404,7 @@ def export(path, objective, row, c, sched, times, states, frame):
         "final": {k: {"label": LABELS[k], **v["mean_vs_J2"],
                       "osc_a_m": v["a_km"] * 1e3, "osc_i_mdeg": v["i_deg"] * 1e3}
                   for k, v in row["replays"].items()},
-        "resolve": None,      # step 2: the transfer re-solved under the full forces (TBD)
+        "resolve": row.get("resolve"),  # step 2: re-solved under the full forces (None: not run)
     }
     path.mkdir(parents=True, exist_ok=True)
     (path / f"{objective}.json").write_text(json.dumps(data, separators=(",", ":")))
@@ -368,6 +419,7 @@ def main():
     ap.add_argument("--samples", type=int, default=1500)
     ap.add_argument("--frame", choices=("pole", "gcrf"), default="pole",
                     help="pose the problem in the Earth's equator at the epoch, or in the GCRF")
+    ap.add_argument("--resolve", action="store_true", help="step 2: re-solve under the full forces")
     args = ap.parse_args()
     warnings.simplefilter("ignore")
     out = Path(args.out)
@@ -384,7 +436,7 @@ def main():
         print(f"{objective}: exact {r.exact} in {sec:.1f} s: {r.message}", flush=True)
         if not r.exact:
             continue
-        tr = r.shooting.trajectory(r.solution.v, n_points=40000)
+        tr = r.shooting.trajectory(r.solution.v, n_points=40000, **TIGHT)
         z = np.asarray(tr["z"])
         if objective == "time":
             tf_min = float(r.solution.tf)
@@ -407,11 +459,54 @@ def main():
                 "a_m": (mean["a"] - ref["a"]) * 1e3, "e": mean["e"] - ref["e"],
                 "i_mdeg": (mean["i_deg"] - ref["i_deg"]) * 1e3}
             print(f"  {LABELS[key]:40s} {json.dumps(row['replays'][key])}", flush=True)
+        if args.resolve:
+            row["resolve"] = step_two(objective, r, tr, sched, c, Q, args, out)
         results[objective] = row
         (out / "results.json").write_text(json.dumps(results, indent=1))
         np.savez(out / f"{objective}_states.npz", t=times, **states)
         if args.export:
             export(Path(args.export), objective, row, c, sched, times, states, args.frame)
+
+
+def step_two(objective, r, tr, sched, c, Q, args, out):
+    """Re-solve under the full forces, fly both plans through them, and compare."""
+    from analytical_astro_prop import Gravity
+    rf, sec = resolve(objective, r, c, Q, args.frame, args.cache)
+    print(f"  re-solved under the full forces: exact {rf is not None} in {sec:.1f} s", flush=True)
+    if rf is None:
+        return None
+    # sampled at tighter tolerances than the shooting's: a bang-bang extremal's switch
+    # times decide its arrival, a hundredth of a second a decimetre
+    trf = rf.shooting.trajectory(rf.solution.v, n_points=40000, **TIGHT)
+    zf = np.asarray(trf["z"])
+    schedf = Schedule(trf)
+    np.savez(out / f"{objective}_resolved.npz", t=np.asarray(trf["t"]), z=zf, u=np.asarray(trf["u"]),
+             switch_times=np.asarray(trf.get("switch_times", []), float))
+    flown = [Gravity(EARTH.mu), *resolve_forces()]
+    plans = {}
+    for key, sc in (("resolved", schedf), ("j2", sched)):
+        _, mee, mean, _ = replay(sc, c["x0"], flown, f"ffr_{objective}_flown_{key}", np.zeros(1), Q)
+        m = summary(mee, c["xf"])
+        plans[key] = {"a_m": m["a_km"] * 1e3, "e": m["e"], "i_mdeg": m["i_deg"] * 1e3, "mean": mean}
+    ts = np.linspace(0.0, min(sched.tf, schedf.tf), 4001)
+    on = np.ones(len(ts), bool)
+    if objective == "fuel":
+        u0, uf = np.asarray(tr["u"]), np.asarray(trf["u"])
+        t0_, tf_ = np.asarray(tr["t"]) * UNITS.time, np.asarray(trf["t"]) * UNITS.time
+        on = (np.interp(ts, t0_, u0[:, 3]) > 0.5) & (np.interp(ts, tf_, uf[:, 3]) > 0.5)
+    cos = np.sum(_directions(tr, ts) * _directions(trf, ts), axis=1)[on]
+    res = {"solve_sec": sec, "tf_days": float(rf.solution.tf) * UNITS.time / 86400,
+           "residual": float(np.abs(rf.shooting.residual(rf.solution.v)).max()),
+           "aoc_end_a_m": summary(zf[-1, :6], c["xf"])["a_km"] * 1e3,
+           "mass_final": float(zf[-1, 6]), "switches": len(schedf.switches),
+           "switch_times_s": [float(x) for x in schedf.switches],
+           "j2_switch_times_s": [float(x) for x in sched.switches],
+           "revolutions": float((zf[-1, 5] - zf[0, 5]) / (2 * np.pi)),
+           "steer_deg_max": float(np.degrees(np.arccos(np.clip(cos.min(), -1, 1)))),
+           "steer_deg_rms": float(np.degrees(np.sqrt(np.mean(np.arccos(np.clip(cos, -1, 1)) ** 2)))),
+           "flown": plans}
+    print(f"  {json.dumps(res)}", flush=True)
+    return res
 
 
 if __name__ == "__main__":
