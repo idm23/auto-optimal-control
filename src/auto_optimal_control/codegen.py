@@ -23,8 +23,9 @@ Functions, for a prefix ``P`` (``aoc_<name>_``)::
     int P_constraint(t, z, p, g)             path constraints g (NC); g <= 0 is feasible
     int P_modes(t, z, p, M)                  the NM mode functions: S, then -g. Flag k of
                                              the arc is 1 exactly where M[k] < 0
-    int P_kinks_arc(t, z, p, arc, K)         saturation guards (NK): zero where a clipped
-                                             control meets its bound, so F has a kink there.
+    int P_kinks_arc(t, z, p, arc, K)         guards (NK): zero where a clipped
+                                             control meets its bound, so F has a kink there,
+                                             then the problem's own kinks (its dynamics').
                                              Integration restarts at each
     int P_constraint_rate_arc(t, z, p, arc, gd)  dg/dt along the flow on a fixed arc (NC).
                                              Its zeros are the peaks and troughs of g:
@@ -166,6 +167,7 @@ class _Function:
         self.post = []
         self.graph = None          # outputs that are steps of a graph: see out_step
         self.steps = []
+        self.printed = []          # (graph, steps) printed, for the externs they call
 
     def zero_fill(self, array, size):
         if size:
@@ -210,6 +212,7 @@ class _Function:
         prefix = "g_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
         helpers, body, operand = cgen.block(arc.graph, [k for _, k in keep], arc.names,
                                             prefix, arc.c_params)
+        self.printed.append((arc.graph, [k for _, k in keep]))
         self.helpers += helpers
         return body + [f"    {lhs} = {operand(k)};" for lhs, k in keep]
 
@@ -235,6 +238,7 @@ class _Function:
         prefix = "h_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
         helpers, body, operand = cgen.block(tape, steps, names, prefix, _TZP)
         self.helpers = helpers
+        self.printed.append((tape, steps))
         head = ["    const double t = tf; const double* z = zf; (void)t; (void)z;"] if boundary else []
         return head + body + [f"    const double {OUTLINED_PREFIX}{k} = {operand(k)}; "
                               f"(void){OUTLINED_PREFIX}{k};" for k in steps]
@@ -512,7 +516,8 @@ def generate_c(pmp, name=None):
     except Unsupported:
         arc_graph = None
         F_arc = xdot_arc + _arc_costate_rates(pmp, flags)
-    K_arc = _kinks(_arc_laws(pmp, flags))
+    # the clipped laws' corners, then the problem's own (its dynamics' kinks and jumps)
+    K_arc = _kinks(_arc_laws(pmp, flags)) + list(pmp.problem.kinks)
     NK = len(K_arc)
     z_c = [mapping[s] for s in pmp.z]
     p_c = [mapping[s] for s in pmp.params]
@@ -1045,6 +1050,16 @@ def generate_c(pmp, name=None):
 
     body = "\n\n".join(fn.render(mapping if not fn.signature.startswith(f"int {P}residual")
                                  else bc_map) for fn in functions)
+    # The externs the printed steps call (a gravity field's, say), each defined once.
+    by_graph = {}
+    for fn in functions:
+        for graph, steps in fn.printed:
+            by_graph.setdefault(id(graph), (graph, []))[1].extend(steps)
+    externs = []
+    for graph, steps in by_graph.values():
+        externs += [text for text in cgen.extern_sources(graph, steps) if text not in externs]
+    if externs:
+        body = "\n\n".join([*externs, body])
     body = "\n\n".join([riding_tape, body, riding_text]) if numeric else body
     # Held-set events on boundary arcs (riding.py); without run-time riding, stubs.
     held_sigs = [

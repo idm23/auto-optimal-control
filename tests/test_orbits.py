@@ -62,3 +62,36 @@ def test_a_free_node_target_keeps_the_inclination_not_the_node():
     assert float(psi.subs({**values, h: 0.0, k: 0.5})) == pytest.approx(0.0, abs=1e-15)
     assert float(psi.subs({**values, h: 0.0, k: 0.6})) != pytest.approx(0.0)
     derive(P)
+
+
+def test_a_perturbation_from_force_models_compiles_to_the_zonal_problem(kernel_cache):
+    """analytical-astro-prop's J2 as a force model, through orbit_forces.perturbation (steps
+    of its graph, Outlined in the dynamics), gives the kernels of the problem's own J2:
+    the same rates and Jacobians, with the perturbation's weight w = 1."""
+    pytest.importorskip("analytical_astro_prop.propagation", reason="needs analytical-astro-prop's propagator")
+    from analytical_astro_prop import EARTH, CanonicalUnits
+    from analytical_astro_prop.forces import Gravity, SympyForce
+
+    from auto_optimal_control import orbit_forces
+    from auto_optimal_control.build import build_kernels
+    units = CanonicalUnits.of(EARTH)
+    j2 = Gravity(EARTH.mu, EARTH.radius, {2: EARTH.J[2]})
+    pert = orbit_forces.perturbation([SympyForce(lambda t, r, v: j2.perturbation(r))], None, 0.0, units,
+                                     name="test_j2")
+    zonal = low_thrust_transfer(objective="time", zonal_degree=2)
+    forced = low_thrust_transfer(objective="time", zonal_degree=1, perturbation=pert)
+    assert forced.params[-1].name == "w" and forced.name.endswith("_test_j2")
+    ka = build_kernels(derive(zonal), cache_dir=kernel_cache)
+    kb = build_kernels(derive(forced), cache_dir=kernel_cache)
+    rng = np.random.default_rng(7)
+    for _ in range(4):
+        x = [rng.uniform(1.05, 1.2), *rng.normal(size=2) * 0.01, *rng.normal(size=2) * 0.3,
+             rng.uniform(0, 2 * np.pi), 0.9]
+        z = np.array([*x, *rng.normal(size=7)])
+        ends = list(rng.normal(size=11))
+        pa = np.array([0.01, 3.7, EARTH.J[2], *ends])
+        pb = np.array([0.01, 3.7, *ends, 1.0])
+        t = rng.uniform(0, 50)
+        assert kb.rhs(t, z, pb) == pytest.approx(ka.rhs(t, z, pa), rel=1e-12, abs=1e-15)
+        A, B = ka.jacobian(t, z, pa, None), kb.jacobian(t, z, pb, None)
+        assert B == pytest.approx(A, rel=1e-10, abs=1e-12 * np.abs(A).max())

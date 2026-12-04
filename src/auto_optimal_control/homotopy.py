@@ -142,7 +142,7 @@ def _copy(problem, *, name, running_cost, params, path_constraints):
         terminal_cost=problem.terminal_cost, initial_state=dict(problem.initial_state),
         terminal_constraints=problem.terminal_constraints, initial_time=problem.initial_time,
         final_time=problem.final_time, params=params, control_sets=problem.control_sets,
-        path_constraints=path_constraints, certified=problem.certified)
+        path_constraints=path_constraints, kinks=problem.kinks, certified=problem.certified)
 
 
 def regularize(problem, bang_bang=None):
