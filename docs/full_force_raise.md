@@ -30,7 +30,7 @@ against the J2 flight's:
 
 | force set | minimum time: a, e, i | minimum fuel: a, e, i |
 |---|---|---|
-| all | −159 m, 5.5e-5, −1.85 mdeg | −162 m, −5.0e-5, −2.74 mdeg |
+| all | −160 m, 5.5e-5, −1.85 mdeg | −163 m, −5.0e-5, −2.74 mdeg |
 | field 30 × 30 | −57 m, 5.4e-5, −1.79 mdeg | −50 m, −4.7e-5, −2.68 mdeg |
 | drag | −103 m, 1.8e-6, 0.00 mdeg | −113 m, −3.8e-6, 0.00 mdeg |
 | Sun, Moon | +0.6 m, −0.05 mdeg | +0.6 m, −0.04 mdeg |
@@ -60,12 +60,12 @@ are then flown through the same forces:
 | | minimum time | minimum fuel |
 |---|---|---|
 | J2 plan, flown: arrival against the target | −76 m, −0.41 mdeg | −249 m, −2.89 mdeg |
-| re-solved plan, flown | 0.05 mm | 2.7 mm |
+| re-solved plan, flown | 0.04 mm | 0.45 mm |
 | transfer time | 3.4 s shorter | fixed |
 | propellant | the same | 0.17% more |
 | throttle switches | none | 3 (the J2 plan: 5) |
 | steering against the J2 plan, largest / rms | 0.86° / 0.37° | 0.56° / 0.35° |
-| AOC's re-solve, from the J2 answer | 988 s | 453 s |
+| AOC's re-solve, from the J2 answer | 410 s | 461 s |
 
 - **The optimum barely moves; the arrival does.** With the forces in its dynamics
   AOC lands on the target to millimetres, against tens to hundreds of metres for
@@ -77,8 +77,9 @@ are then flown through the same forces:
   at a given point, so the re-solved orbits' mean semi-major axes differ from the
   J2 plans' under J2 by −22 m (minimum time) and +56 m (minimum fuel). Targeting mean
   elements is the next refinement.
-- **Drag and radiation pressure take the mass as fixed** (150 kg), in AOC and in the
-  flights; the 0.3% of propellant spent changes them by as much.
+- **Drag and radiation pressure divide by the mass as it burns**, in AOC (its mass
+  state) and in the flights; at a fixed 150 kg the J2 plans' arrivals would be 8 cm
+  (minimum time) and 15 cm (minimum fuel) higher.
 
 The page shows each transfer: the plan around the Earth, and beside it where the
 spacecraft flown under all the forces, under drag alone and under the field alone

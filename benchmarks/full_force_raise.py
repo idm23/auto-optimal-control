@@ -37,8 +37,8 @@ dynamics (:func:`auto_optimal_control.orbit_forces.perturbation`, the forces' gr
 AOC's kernels), continued from the J2 extremal: ``J_2`` to zero while the forces'
 weight ``w`` goes to one. Both plans are then flown through the forces AOC solved with
 (AOC's point mass and the rest): the re-solved one must arrive on the target.
-Drag and radiation pressure take the spacecraft's mass as fixed (150 kg), in AOC as in
-the flights; the propellant spent, 0.3% of it, changes them by as much.
+Drag and radiation pressure divide by the spacecraft's mass as the propellant burns,
+in AOC (its mass state) as in the flights (the plan's mass).
 """
 
 import argparse
@@ -55,6 +55,7 @@ from analytical_astro_prop.elements import (cartesian_to_equinoctial, equinoctia
 
 from auto_optimal_control import rules
 from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.orbit_forces import per_mass
 from auto_optimal_control.orbits import low_thrust_transfer
 
 UNITS = CanonicalUnits.of(EARTH)
@@ -66,7 +67,7 @@ FROM, TO, INCLINATION = 400.0, 550.0, 53.0       # km, km, degrees
 EPOCH = (2026, 6, 1)                             # 0h UTC
 FUEL_FACTOR = 1.5
 TIGHT = {"rtol": 1e-13, "atol": 1e-14}            # the trajectories' tolerances
-# The spacecraft for drag and radiation pressure: 150 kg, 1.5 m^2 (0.01 m^2/kg).
+# The spacecraft for drag and radiation pressure: 150 kg at the start, 1.5 m^2 (0.01 m^2/kg).
 MASS, AREA, CD, CR = 150.0, 1.5, 2.2, 1.5
 
 
@@ -104,7 +105,8 @@ def homotopy(objective, cache, perturbation=None):
 class Schedule:
     """AOC's thrust as a function of time (s from the start): the acceleration vector
     in RTN (km/s^2), interpolated piecewise (cubic) between the extremal's samples,
-    with the throttle's switches as breaks."""
+    with the throttle's switches as breaks; and the inverse of its mass, in units of
+    the initial mass (:meth:`inverse_mass`)."""
 
     def __init__(self, tr):
         from scipy.interpolate import CubicSpline
@@ -112,7 +114,7 @@ class Schedule:
         z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
         throttle = u[:, 3] if u.shape[1] > 3 else np.ones(len(t))
         a = (T * UNITS.acceleration) * throttle / z[:, 6]
-        acc = u[:, :3] * a[:, None]
+        acc = np.column_stack([u[:, :3] * a[:, None], 1 / z[:, 6]])
         # pieces between the throttle's switches, at their exact times (``switch_times``)
         # when the extremal gives them; each piece's spline extrapolates to its ends
         exact = np.sort(np.asarray(tr.get("switch_times", []), float)) * UNITS.time
@@ -127,19 +129,26 @@ class Schedule:
             keep = np.concatenate([[True], np.diff(tt) > 0])
             tt, aa = tt[keep], aa[keep]
             spline = CubicSpline(tt, aa, axis=0) if len(tt) > 3 else None
-            self.pieces.append((a_, b_, spline, aa if len(aa) else np.zeros((1, 3))))
+            self.pieces.append((a_, b_, spline, aa if len(aa) else np.zeros((1, 4))))
         self.switches = list(exact)
         self.tf = t[-1]
 
-    def __call__(self, ts):
+    def _at(self, ts):
         ts = np.atleast_1d(ts)
-        out = np.zeros((3, len(ts)))
+        out = np.zeros((4, len(ts)))
         for j, t in enumerate(ts):
             for a, b, spline, aa in self.pieces:
                 if a <= t <= b:
                     out[:, j] = spline(t) if spline is not None else aa[0]
                     break
         return out
+
+    def __call__(self, ts):
+        return self._at(ts)[:3]
+
+    def inverse_mass(self, ts):
+        """Outside the transfer, the mass it starts or ends with: it coasts after."""
+        return self._at(np.clip(np.atleast_1d(ts), self.pieces[0][0], self.tf))[3:]
 
 
 class ScheduledThrust:
@@ -167,6 +176,25 @@ class ScheduledThrust:
         i_n = [x / hn for x in hv]
         it = [i_n[1] * ir[2] - i_n[2] * ir[1], i_n[2] * ir[0] - i_n[0] * ir[2], i_n[0] * ir[1] - i_n[1] * ir[0]]
         return [(a[0] * ir[k] + a[1] * it[k] + a[2] * i_n[k]).id for k in range(3)]
+
+
+class PerMass:
+    """AAP forces on the spacecraft's surface (drag, radiation pressure), their models at
+    the initial mass, divided by the schedule's mass as it burns: as in AOC
+    (:func:`auto_optimal_control.orbit_forces.per_mass`). The schedule's segments
+    (:class:`ScheduledThrust`, flown with them) carry the series."""
+
+    def __init__(self, forces, schedule, degree=14):
+        self.forces, self.schedule, self.degree = list(forces), schedule, degree
+
+    def on_graph(self, model):
+        from analytical_astro_prop.atmosphere import _nodes
+        g = model.graph
+        total = [g.zero] * 3
+        for force in self.forces:
+            total = [g.add(a, b) for a, b in zip(total, force.on_graph(model))]
+        ratio = _nodes(g, model.series("_inverse_mass", self.schedule.inverse_mass, self.degree))[0]
+        return [(ratio * x).id for x in _nodes(g, total)]
 
 
 # The force sets flown, by key: (label, the forces besides the thrust).
@@ -282,6 +310,8 @@ def replay(schedule, x0, forces, name, times, Q, in_frame=False, samples=96):
     # the thrust is in the radial / transverse / normal frame: the same in every frame
     M = np.eye(3) if in_frame else Q          # x_frame = M @ x_propagated
     r, v = M.T @ r, M.T @ v
+    surface = [f for f in forces if per_mass(f)]
+    forces = [f for f in forces if not per_mass(f)] + ([PerMass(surface, schedule)] if surface else [])
     prop = Propagator([*forces, ScheduledThrust(schedule)], epoch=Epoch.from_utc(*EPOCH), name=name)
     t0 = time.time()
     t, states = 0.0, []
