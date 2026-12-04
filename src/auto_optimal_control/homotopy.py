@@ -58,6 +58,16 @@ initial costates (and of ``t_f`` when it is free). Everything else is found:
    problem, seeded from the regularized costates, junction times and
    fitted jump multipliers, plus a few seeds with jittered times. This is
    the route that finds singular arcs.
+   **The barrier route** (rule R104, off by default; :meth:`Homotopy._barrier`)
+   goes first when on, with the other two as its fallback. Each limit gets the
+   interior penalty ``delta (off - g)^-2`` in place of the exterior one
+   (:func:`barrier`), which keeps every solution strictly inside the limits
+   (Lemma IP), so no structure is needed along the way: the offsets fall from
+   just above the unconstrained solution to zero with ``delta`` held, then
+   ``delta`` and ``eps`` fall together, on multiple shooting. The structure is
+   read where the margins are small, and its candidates go to step 6.
+   Work in progress: it solves Bryson–Denham and the S-curve, not yet the arm
+   (Observation O23); it is kept as a baseline for the other routes.
 6. **Accept.** A candidate is accepted when the exact solve converges and
    passes the necessary conditions it can check (no violation on free arcs,
    controls within bounds on special arcs, ``mu >= 0`` on boundary arcs,
@@ -86,7 +96,8 @@ import sympy as sp
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.policy import (Lexicographic, SecondaryCost, _effort, _penalized,
                                          analyze, resolve)
-from auto_optimal_control.pontryagin import OUTLINE_ABOVE_OPS, bang_bang_controls, derive
+from auto_optimal_control.pontryagin import (BARRIER_POWER, OUTLINE_ABOVE_OPS,
+                                             bang_bang_controls, derive)
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
 from auto_optimal_control.diagnostics import Diagnostics
 from auto_optimal_control.pipeline import (PREDICT, SETTLE, SETTLE_START, STEP_ACCEPTED_CAP,
@@ -124,9 +135,27 @@ NEIGHBOUR_PATH_TOL = 1e-8
 #: again without the STM, exceeds this (or a hundred times the solve's own).
 REPLAY_TOLERANCE = 1e-6
 
+#: The barrier route (rule R104, Lemma IP): each limit's interior penalty is
+#: ``delta (off - g)^(-BARRIER_POWER)`` (:data:`~auto_optimal_control.pontryagin.BARRIER_POWER`).
+#: Where the route starts: each limit's offset this share of its scale above the
+#: unconstrained solution's peak, and its barrier weight this share of the cost there.
+BARRIER_CLEARANCE = 0.1
+BARRIER_START = 1e-2
+#: Shooting nodes of the barrier route's multiple shooting (segments of the horizon).
+BARRIER_NODES = 24
+#: The barrier weights are brought up to BARRIER_START over this many decades, from
+#: where they hardly act (a step that fails holds them where they got to).
+BARRIER_RAMP = 6.0
+#: How a barrier solution is read: a limit whose smallest margin is within BARRIER_NEAR
+#: of its scale is on its limit where the margin is within BARRIER_BAND times that
+#: smallest margin.
+BARRIER_NEAR = 5e-2
+BARRIER_BAND = 3.0
+
 EPS = "eps_reg"
 RHO = "rho_reg_"
 OFF = "off_reg_"
+BAR = "bar_reg_"
 WEIGHT = "w_secondary"
 _FAILURES = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
 
@@ -189,6 +218,28 @@ def exact(problem):
                  params=problem.params,
                  path_constraints=[PathConstraint(c.expr, c.name)
                                    for c in problem.path_constraints])
+
+
+def barrier(problem, bang_bang=None):
+    """The problem with a smoothing weight, and a barrier weight and an offset per path constraint.
+
+    As :func:`regularize`, with each limit's exterior penalty replaced by the interior
+    penalty ``bar_reg_<name> (off_reg_<name> - g)^(-BARRIER_POWER)``
+    (:class:`~auto_optimal_control.problem.PathConstraint`'s ``barrier``): the limit's
+    barrier weight in the penalty weight's place in the parameter vector, so
+    :meth:`Homotopy.regularized_params` builds both. The kernels still locate each
+    limit's crossings, which a solution of the barrier problem must not have (Lemma IP).
+
+    Returns ``(problem, eps, deltas)``.
+    """
+    reg, eps, rhos = regularize(problem, bang_bang)
+    deltas = tuple(sp.Symbol(BAR + c.name, nonnegative=True) for c in problem.path_constraints)
+    swap = dict(zip(rhos, deltas))
+    bar = _copy(reg, name=(problem.name or "problem") + "_barrier", running_cost=reg.running_cost,
+                params=[swap.get(q, q) for q in reg.params],
+                path_constraints=[PathConstraint(c.expr, c.name, barrier=d)
+                                  for c, d in zip(reg.path_constraints, deltas)])
+    return bar, eps, deltas
 
 
 # =============================================================================
@@ -586,6 +637,10 @@ class Homotopy:
         self.edge_exits = False         # rule R8: tried, no gain (see the note)
         self._certificates = None
         self.penalty_seconds = 300.0       # time budget of the penalty route
+        #: Rule R104 (Lemma IP): the barrier route goes first, with the other routes as
+        #: its fallback, within this budget.
+        self.barrier_route = False
+        self.barrier_seconds = 60.0
         self.path_options = dict(rtol=rtol, atol=atol)    # along the active-set route
         self.path_evaluations = 240        # MINPACK evaluations per solve on that route
         self.path_fallback = 1e-2          # a chord step that ends below this earns MINPACK
@@ -627,6 +682,7 @@ class Homotopy:
         #: this many times its value, then walks it down to its value (Lemma W); None
         #: or 1: at its value throughout.
         self.weight_start = None
+        self.regularized_source = kernel_problem
         self.regularized, self.eps_symbol, self.rho_symbols = regularize(kernel_problem,
                                                                         self.bang_bang)
         # Limits ridden at run time have no penalty route, and a penalty's tape in every
@@ -638,6 +694,7 @@ class Homotopy:
             self.active_set_seconds = 300.0     # many arcs, and no penalty route to fall back on
         self.nc = len(problem.path_constraints)
         self._kx = None
+        self._kb = None
         self._ends = None
         self._seed_key = self._seed = None
         t, x, p = problem.time, problem.states, problem.params
@@ -673,6 +730,17 @@ class Homotopy:
             else:
                 self._kx = self.kr
         return self._kx
+
+    @property
+    def barrier_kernels(self):
+        """Kernels of the barrier problem (:func:`barrier`), built on first use: the
+        barrier route's (rule R104)."""
+        if self._kb is None:
+            problem = barrier(self.regularized_source, self.bang_bang)[0]
+            self._kb = build_kernels(derive(problem, penalties_when_riding=False,
+                                            outline_above=self.outline_above),
+                                     cache_dir=self.cache_dir)
+        return self._kb
 
     def exact_params(self):
         if self.bang_bang:
@@ -1046,19 +1114,42 @@ class Homotopy:
 
     # -- step 4: reading the structure ----------------------------------------
 
-    def _read(self, shoot, v, n_points=2001):
+    def _read(self, shoot, v, n_points=2001, barrier_scale=None):
         """Labels of a regularized solution: time, states, violated intervals
-        per constraint, and per bang-bang control its bound labels."""
-        kr, p = self.kr, shoot.params
+        per constraint, and per bang-bang control its bound labels.
+
+        With ``barrier_scale`` (per limit, the scale of its ``g``) the solution is the
+        barrier problem's, which never violates a limit (Lemma IP): a limit whose
+        smallest margin is within ``BARRIER_NEAR`` of its scale is read as on its
+        limit where the margin is within ``BARRIER_BAND`` times that smallest margin.
+        """
+        kr, p = shoot.kernels, shoot.params
         x0, lam0, _, tf = shoot.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        tr = kr.trajectory(shoot.t0, z0, tf, p, n_points=n_points, **self.options)
+        if isinstance(shoot, MultiArcShooting):
+            tr = shoot.trajectory(v, n_points)       # stitched across its nodes
+        else:
+            tr = kr.trajectory(shoot.t0, z0, tf, p, n_points=n_points, **self.options)
         t, Z, U = tr["t"], tr["z"], tr["u"]
         T = tf - shoot.t0
         out = {"t": t, "z": Z, "u": U, "T": T, "t0": shoot.t0, "tf": tf, "z0": z0,
                "violated": [], "labels": {}}
+        if barrier_scale is not None:
+            for c in range(self.nc):
+                g = tr["g"][:, c]
+                margin = -float(g.max())
+                spans = []
+                if margin < BARRIER_NEAR * barrier_scale[c]:
+                    spans = self._runs(t, g >= -BARRIER_BAND * max(margin, 0.0))
+                merged = []
+                for a, b in spans:
+                    if merged and a - merged[-1][1] < 0.02 * T:
+                        merged[-1] = (merged[-1][0], b)
+                    else:
+                        merged.append((a, b))
+                out["violated"].append(merged)
         # Violated intervals, from the located crossings and g between them.
-        for c in range(self.nc):
+        for c in range(self.nc if barrier_scale is None else 0):
             cross = np.sort(tr["constraint_times"][tr["constraint_index"] == c])
             ts = np.concatenate([[shoot.t0], cross, [tf]])
             mids = 0.5 * (ts[:-1] + ts[1:])
@@ -5162,6 +5253,15 @@ class Homotopy:
         can_activate = self.nc and all(self.kr.EXACT_ARCS)
         active_first = can_activate and not any(kx.SINGULAR_ARCS)
 
+        if self.barrier_route and self.nc:
+            self.diagnostics.fired("R104")
+            hit = self._barrier(first, eps0, s_max, steps, tol, n_jitter, rng)
+            if hit is not None:
+                J, xs, xsol = hit
+                return HomotopyResult(xsol, xs, self._entries(xs), True, J, xs.params, steps,
+                                      tries, f"exact after {len(steps)} steps (barrier)")
+            self._say("barrier route: no exact structure; trying the other routes")
+
         def active_route():
             # Rule R15: a portfolio of routes. Each is a valid route (Lemma D: almost every
             # draw of the offsets separates the births), and which cases a route solves
@@ -5269,6 +5369,169 @@ class Homotopy:
         shoot, sol = best if best is not None else (shoot, state["sol"])
         return HomotopyResult(sol, shoot, (), False, np.nan, shoot.params, steps, tries,
                               "no exact structure accepted before the continuation ended")
+
+    def _barrier(self, sol, eps0, s_max, steps, tol, n_jitter, rng):
+        """The barrier route (rule R104, Lemma IP): from the unconstrained regularized
+        solution ``sol`` at ``eps0``, the interior-penalty problem (:func:`barrier`) is
+        followed while the limits tighten to their true values, then while the barrier
+        weights and ``eps`` fall together; from each solution at the true limits the
+        structure is read where the margins are small, and its candidates are solved
+        exactly. Returns ``(J, shoot, sol)`` or None.
+
+        1. **Start.** Each limit's offset starts ``BARRIER_CLEARANCE`` of its scale
+           above the unconstrained solution's peak, so that solution is strictly
+           interior, and its barrier weight is brought up, over ``BARRIER_RAMP``
+           decades, until the barrier's cost there is ``BARRIER_START`` of the cost
+           (or as far as it goes).
+        2. **Tighten.** The offsets fall to zero with the barrier weights held.
+        3. **Sharpen.** The barrier weights fall, and ``eps`` with them, by up to
+           ``s_max`` decades.
+
+        Each phase steps adaptively (grown by half after a success, halved after a
+        failure, with a secant predictor); a step whose solution crosses a limit has
+        left the barrier problem's domain and counts as a failure. The route has
+        ``barrier_seconds``.
+        """
+        started = time.perf_counter()
+        kb = self.barrier_kernels
+        deadline = time.perf_counter() + self.barrier_seconds
+        self._say(f"barrier: kernels in {time.perf_counter() - started:.1f} s")
+        started = time.perf_counter()
+        le0 = np.log10(eps0) if self.bang_bang else 0.0
+        zero = np.zeros(self.nc)
+        shoot0 = SingleShooting(self.kr, self.regularized_params(
+            eps0 if self.bang_bang else None, zero), **self.options)
+        x0, lam0, _, tf = shoot0.unpack(sol.v)
+        tr = self.kr.trajectory(shoot0.t0, np.concatenate([x0, lam0]), tf, shoot0.params,
+                                n_points=2001, **self.options)
+        t, g = tr["t"], tr["g"]
+        scale = np.maximum(np.maximum(g.max(axis=0) - g.min(axis=0), np.abs(g.max(axis=0))),
+                           1e-12)
+        off0 = np.maximum(g.max(axis=0) + BARRIER_CLEARANCE * scale, 0.0)
+        J = abs(self._regularized_cost(shoot0, sol.v)) or 1.0
+        B = np.array([np.trapezoid((off0[c] - g[:, c]) ** (-float(BARRIER_POWER)), t)
+                      for c in range(self.nc)])
+        delta_ref = J / np.maximum(B, 1e-300)
+        path_tol = max(tol, 1e-6)
+
+        def params_at(le, ld, s):
+            eps = 10.0 ** le if self.bang_bang else None
+            return self.regularized_params(eps, delta_ref * 10.0 ** ld, off0 * (1.0 - s))
+
+        def shooting_at(point):
+            # Multiple shooting: forward in time a barrier pushes its costates toward the
+            # limit (Lemma IP's remark), so a sweep from t0 alone runs into it unless its
+            # costates are nearly exact; nodes bound how far each sweep runs.
+            return MultiArcShooting(kb, params_at(*point), (), nodes=BARRIER_NODES,
+                                    max_nfev=self.attempt_nfev, **self.options)
+
+        def solve_at(point, guesses):
+            sh = shooting_at(point)
+            for guess in guesses:
+                try:
+                    r = sh.solve(guess, tol=path_tol)
+                except _FAILURES as e:
+                    self._detail(f"    barrier at {point}: {type(e).__name__}: {e}")
+                    continue
+                if not r.success:
+                    self._detail(f"    barrier at {point}: residual {r.residual_norm:.3g}, "
+                                 f"failures {sh.failures}")
+                    continue
+                crossed = sh.constraint_violation(r.v)
+                if (crossed > 0).any():
+                    self._detail(f"    barrier at {point}: crosses by {crossed}")
+                    continue
+                return sh, r
+            return None, None
+
+        # The unconstrained answer, with the node values its trajectory takes.
+        ms = shooting_at((le0, np.log10(BARRIER_START) - BARRIER_RAMP, 0.0))
+        T0 = tr["t"][0]
+        times = [T0 + j / BARRIER_NODES * (tf - T0) for j in range(1, BARRIER_NODES)]
+        z_nodes = np.array([[np.interp(tj, tr["t"], tr["z"][:, i])
+                             for i in range(tr["z"].shape[1])] for tj in times])
+        v_start = ms.with_nodes(ms.pack_arcs(sol.v, []), z_nodes)
+        state = {"v": v_start, "prev": None}
+        hits = []
+
+        def attempt(sh, r, point):
+            le, ld, s = point
+            eps = 10.0 ** le if self.bang_bang else np.nan
+            step = Step(le0 - le, eps, delta_ref * 10.0 ** ld, r.residual_norm)
+            steps.append(step)
+            read = self._read(sh, r.v, barrier_scale=scale)
+            accepted, tried, _ = self._attempt(read, r.v[:sh.n_base], n_jitter, rng, tol)
+            step.candidates = tried
+            on = [kb.CONSTRAINT_NAMES[c] for c, sp_ in enumerate(read["violated"]) if sp_]
+            self._say(f"  barrier {time.perf_counter() - started:5.1f} s: eps = {eps:.3g}  "
+                      f"delta x {10.0 ** ld:.3g}  limits on: "
+                      f"{', '.join(on) or 'none'}  candidates tried: {tried}, "
+                      f"accepted: {len(accepted)}")
+            if accepted:
+                step.accepted = True
+                hits.extend(accepted)
+            return bool(accepted)
+
+        def walk(path, ds, ds_min, on_step=None):
+            """Follow ``path(sigma)`` from 0 to 1: True at its end (or when ``on_step``
+            says so), False when a step falls below ``ds_min`` or time runs out."""
+            sigma, state["prev"] = 0.0, None
+            while sigma < 1.0:
+                if time.perf_counter() > deadline:
+                    return False
+                d = min(ds, 1.0 - sigma)
+                v, prev = state["v"], state["prev"]
+                guesses = [v]
+                if prev is not None:
+                    guesses.insert(0, v + (v - prev[0]) * d / prev[1])
+                sh, r = solve_at(path(sigma + d), guesses)
+                if r is None:
+                    ds = d / 2
+                    if ds < ds_min:
+                        return False
+                    continue
+                state["prev"], state["v"] = (v, d), r.v
+                sigma += d
+                ds = min(d * 1.5, 0.5)
+                if on_step is not None and on_step(sh, r, path(sigma)):
+                    return True
+            return True
+
+        # 1. Start: the barrier problem at the loose offsets, from the unconstrained
+        # answer, with the barrier weights brought up from where they hardly act.
+        lo, hi = np.log10(BARRIER_START) - BARRIER_RAMP, np.log10(BARRIER_START)
+        sh, r = solve_at((le0, lo, 0.0), [state["v"]])
+        if r is None:
+            self._say("barrier: no solve at the start")
+            return None
+        state["v"] = r.v
+        reached = [lo]
+
+        def ramped(sh_, r_, point):
+            reached[0] = point[1]
+            return False
+
+        walk(lambda s_: (le0, lo + s_ * BARRIER_RAMP, 0.0), 0.25, 1e-3, ramped)
+        ld0 = reached[0]
+        self._say(f"barrier {time.perf_counter() - started:.1f} s: offsets from "
+                  f"{np.round(off0 / scale, 3)} of their scales, "
+                  f"delta {10.0 ** ld0:.3g} of the cost there")
+        # 2. Tighten the limits to their true values.
+        if not walk(lambda s_: (le0, ld0, s_), 0.25, 1e-4):
+            self._say("barrier: the offsets stalled")
+            return None
+        point = (le0, ld0, 1.0)
+        sh = shooting_at(point)
+        r = sh.solve(state["v"], tol=path_tol)
+        if r.success and attempt(sh, r, point):
+            return min(hits, key=lambda a: a[0])
+        # 3. Sharpen: the barrier weights fall, and eps with them.
+        dec = float(s_max)
+        walk(lambda s_: (le0 - s_ * dec if self.bang_bang else le0, ld0 - s_ * dec, 1.0),
+             0.5 / dec, 1e-3 / dec, attempt)
+        if hits:
+            return min(hits, key=lambda a: a[0])
+        return None
 
     def _first_eps(self, params):
         """The first smoothing weight: 1, or less where a bang-bang control's own cost asks.

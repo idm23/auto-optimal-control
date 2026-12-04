@@ -575,6 +575,66 @@ margin is zero exactly when the corner is the only control that holds $g$.
   constrained arcs are not covered.
 - **Used by.** `docs/zoo.md` (a diagnostic on accepted answers; no rule).
 
+### IP. A barrier that grows faster than 1/alpha keeps every finite-cost trajectory interior — proved (Malisani, Chaplais & Petit 2014)
+
+- **Statement.** Let the limits $g_i(x) \le 0$ hold strictly at $x(t_0)$ and let
+  $\gamma: (-\infty, 0) \to [0, \infty)$ be positive, increasing, convex and $C^1$ with
+  $\gamma(\alpha) \to \infty$ as $\alpha \uparrow 0$. If moreover
+  $\lim_{\alpha \downarrow 0} \alpha\, \gamma(-\alpha) = \infty$, then a control's penalized
+  cost $J + \delta \int \sum_i \gamma(g_i(x))\, dt$ is finite if and only if its
+  trajectory is strictly interior, $\max_t g_i(x(t)) < 0$ for every $i$. As
+  $\delta \to 0$ the penalized optima's costs converge to the constrained optimum's.
+- **Proof.** A trajectory that reaches a limit spends at least time $\alpha / \kappa$ within
+  $\alpha$ of it ($\kappa$ a Lipschitz bound of $g_i$ along trajectories), so its penalty is
+  at least $\gamma(-\alpha)\, \alpha / \kappa \to \infty$ (Malisani, Chaplais & Petit 2014,
+  Propositions 1 and 2 and Theorem 1). The convergence is Fiacco and McCormick's theorem
+  for interior penalties (their Corollary 1), given a minimizing sequence of interior
+  controls. The condition does not depend on the limit's order.
+- **Consequence.** $\gamma(\alpha) = (-\alpha)^{-2}$ (`BARRIER_POWER`) satisfies it; a
+  logarithm does not ($\alpha \log \alpha \to 0$). The barrier route (R104) follows
+  $\delta (off - g)^{-2}$, which is interior at each of its solutions, so it needs no
+  structure until it reads one where the margins are small, and an answer is accepted
+  only by the exact checks.
+- **Remark (shooting).** Along a stretch where the barrier acts, $\lambda' \ni -\delta
+  \gamma'(g) \nabla g$ moves the costates so that the control drives the state *toward*
+  the limit when integrated forward: the barrier's restoring effect reaches back in time.
+  A forward sweep from slightly wrong costates therefore runs into the limit and stops.
+  On the S-curve single shooting failed at every step for this reason; with 24 shooting
+  nodes the route ran through (Observation O23).
+- **Used by.** R104.
+
+### Observation O23: the barrier route on the S-curve and Bryson–Denham (2026-12-03)
+
+`tests/test_barrier.py`, on homebox-core.
+
+- **Bryson–Denham** ($l = 0.1$ boundary arc, $l = 0.2$ touch point, order 2): the barrier
+  route alone reads and solves both structures.
+- **S-curve** ($J, A, V, D = 1, 1, 2, 10$: arcs on $a \le A$, $v \le V$, $-a \le A$):
+  - single shooting fails: every step's guess runs into a limit within the sweep (the
+    remark of Lemma IP), and the route stalls before the limits reach their true values;
+  - with 24 nodes the limits reach their true values in 0.3 s, and the weights fall with
+    $\varepsilon$; at $\varepsilon \approx 0.1$ the reading (margins within 5% of their
+    scales) gives the three arcs, whose exact solve is accepted, $t_f = 8$ to $4 \times
+    10^{-15}$, in 9.6 s of route time;
+  - at $V = 0.5$ (only $v \le V$ reached) the route does not finish: the solve falls back
+    to the active-set route, which solves it (the test is marked xfail);
+  - with a reading threshold of 1% no limit is read before the route's 60 s run out: at
+    these weights the margins stay near 1% of the scales.
+- **Derivation.** Through `derive`'s ordinary path the barrier problem took 174 s
+  (simplifying $u^*$ with the barrier in $H$, and every boundary arc's laws). The
+  barrier depends on the states alone, so it cannot change the control law: as a path
+  constraint's `barrier` weight it is added after the law, unsimplified, like a penalty,
+  with no boundary arcs: 0.2 s.
+- **The arm (open: the route is work in progress there).** On goal0@70 (torque limits
+  only, census rules plus R104) the barrier is the sum over the outlined torque tapes,
+  71 to 131 operations each: `derive` 2.5 s, code generation 40 s, the kernels' build
+  248 s (per problem variant: the census's secondary cost makes its kernels differ from
+  the stated problem's). The first barrier solve, 24 nodes and about 850 unknowns, had
+  not returned 25 minutes later; why is not diagnosed (the solve's size, stiff
+  integration near the limits). The route's 60 s are checked between steps only, so one
+  solve can overrun them. R104 stays off by default; the route is kept as a baseline to
+  compare the others against.
+
 ## Entries in progress
 
 ### L2. A touch of an order-2 limit at its own control's bound is ill-conditioned — sketch, with evidence
