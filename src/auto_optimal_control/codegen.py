@@ -166,6 +166,7 @@ class _Function:
         self.post = []
         self.graph = None          # outputs that are steps of a graph: see out_step
         self.steps = []
+        self.printed = []          # (graph, steps) printed, for the externs they call
 
     def zero_fill(self, array, size):
         if size:
@@ -210,6 +211,7 @@ class _Function:
         prefix = "g_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
         helpers, body, operand = cgen.block(arc.graph, [k for _, k in keep], arc.names,
                                             prefix, arc.c_params)
+        self.printed.append((arc.graph, [k for _, k in keep]))
         self.helpers += helpers
         return body + [f"    {lhs} = {operand(k)};" for lhs, k in keep]
 
@@ -235,6 +237,7 @@ class _Function:
         prefix = "h_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
         helpers, body, operand = cgen.block(tape, steps, names, prefix, _TZP)
         self.helpers = helpers
+        self.printed.append((tape, steps))
         head = ["    const double t = tf; const double* z = zf; (void)t; (void)z;"] if boundary else []
         return head + body + [f"    const double {OUTLINED_PREFIX}{k} = {operand(k)}; "
                               f"(void){OUTLINED_PREFIX}{k};" for k in steps]
@@ -1045,6 +1048,16 @@ def generate_c(pmp, name=None):
 
     body = "\n\n".join(fn.render(mapping if not fn.signature.startswith(f"int {P}residual")
                                  else bc_map) for fn in functions)
+    # The externs the printed steps call (a gravity field's, say), each defined once.
+    by_graph = {}
+    for fn in functions:
+        for graph, steps in fn.printed:
+            by_graph.setdefault(id(graph), (graph, []))[1].extend(steps)
+    externs = []
+    for graph, steps in by_graph.values():
+        externs += [text for text in cgen.extern_sources(graph, steps) if text not in externs]
+    if externs:
+        body = "\n\n".join([*externs, body])
     body = "\n\n".join([riding_tape, body, riding_text]) if numeric else body
     # Held-set events on boundary arcs (riding.py); without run-time riding, stubs.
     held_sigs = [
