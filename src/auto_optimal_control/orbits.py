@@ -10,7 +10,10 @@ surface gravity ``mu / R^2`` (9.80 m/s^2 for the Earth) and ``c`` the exhaust sp
 units of the circular speed at the surface (7.905 km/s).
 
 The transfer starts from a given state (six elements, ``m = 1``) and ends on a target
-orbit: its ``p, f, g, h, k`` given, the longitude ``L`` free (any phase).
+orbit: its ``p, f, g, h, k`` given, the longitude ``L`` free (any phase). With
+``free_node`` the target's node is free too: its ``p, f, g`` and inclination are given,
+``h^2 + k^2 = h_f^2 + k_f^2`` (``tan^2(i/2)``), so an inclined raise under J2, whose
+node regresses by degrees a day, need not hold it.
 """
 
 import sympy as sp
@@ -23,7 +26,7 @@ from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
 ELEMENTS = ("p", "f", "g", "h", "k", "L")
 
 
-def low_thrust_transfer(*, objective="time", zonal_degree=2, name=None):
+def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, name=None):
     """A low-thrust orbit transfer.
 
     ``objective`` is ``"time"`` (thrust always on at ``T_max``, minimize ``t_f``) or
@@ -60,8 +63,14 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, name=None):
     accel = T * throttle / m
     rates = equinoctial(gravity, (p, f, g, h, k, L), [accel * ui for ui in u])
     name = name or f"low_thrust_{objective}" + (f"_j{zonal_degree}" if J else "_two_body")
+    if free_node:
+        name += "_free_node"
+        final_state = dict(zip((p, f, g), xf[:3]))
+        terminal = [h ** 2 + k ** 2 - (xf[3] ** 2 + xf[4] ** 2)]
+    else:
+        final_state, terminal = dict(zip((p, f, g, h, k), xf)), []
     return OptimalControlProblem(
         name=name, time=t, states=[p, f, g, h, k, L, m], controls=controls, params=params,
         dynamics=[*rates, -T * throttle / c], running_cost=cost,
-        initial_state=[*x0, 1], final_state=dict(zip((p, f, g, h, k), xf)),
+        initial_state=[*x0, 1], final_state=final_state, terminal_constraints=terminal,
         final_time=final_time, control_sets=sets)
