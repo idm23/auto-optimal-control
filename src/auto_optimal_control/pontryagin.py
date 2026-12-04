@@ -106,7 +106,8 @@ class StateConstraint:
     dynamics with the controls left symbolic, before a control appears.
     ``derivatives`` holds ``g, g', ..., g^(order)``; only the last depends on
     the controls. ``penalty`` is the weight of ``penalty / 2 * max(0, g)**2``
-    in the running cost, or ``None``.
+    in the running cost, or ``None``; ``barrier`` that of
+    ``barrier * (-g)**(-BARRIER_POWER)``, or ``None``.
     """
 
     name: str
@@ -116,6 +117,7 @@ class StateConstraint:
     penalty: sp.Expr
     boundary: object = None        # BoundaryArc, or None if exact arcs are not supported
     unsupported: str = ""          # why not, when boundary is None
+    barrier: sp.Expr = None
 
     @property
     def tangency(self):
@@ -239,6 +241,7 @@ class PontryaginSystem:
     boundary: BoundaryConditions
     path_constraints: tuple = ()   # StateConstraint per path constraint
     penalty: sp.Expr = sp.S.Zero   # sum of the exterior penalties, part of L and H above
+    barrier: sp.Expr = sp.S.Zero   # sum of the interior penalties, part of L and H above
     singular_arcs: tuple = ()      # per switching function: SingularArc, or None
     singular_unsupported: tuple = ()   # per switching function: why not, when None
     boundary_sets: tuple = ()      # ((constraint indices, BoundaryArc), ...): limits ridden at once
@@ -530,6 +533,11 @@ def constraint_derivatives(problem, expr):
 
 # A path constraint longer than this written out goes on a tape.
 OUTLINE_ABOVE_OPS = 200
+
+#: The power of a path constraint's interior penalty ``w (-g)^-n`` (Lemma IP needs
+#: ``alpha gamma(alpha) -> oo`` as the margin ``alpha -> 0``: a power above 1 has it, a
+#: logarithm has not).
+BARRIER_POWER = 2
 
 # simplify() is kept for small expressions, where it reads best; on larger
 # ones it can take minutes (trigsimp on a two-link arm's boundary arcs), and
@@ -871,7 +879,7 @@ def _state_constraints(problem, H=None, costates=(), outlined=None):
             arc, why = (None, "") if H is None else _boundary_arc(problem, H, costates, derivatives)
         out.append(StateConstraint(name=c.name, expr=expr, order=order,
                                    derivatives=derivatives, penalty=c.penalty, boundary=arc,
-                                   unsupported=why))
+                                   unsupported=why, barrier=c.barrier))
     return tuple(out)
 
 
@@ -941,7 +949,10 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
     ``outline_above`` operations written out goes on a tape (a
     :class:`hybrid_variational_compiler.Graph`), and its arcs, when they qualify, are
     solved at run time (:mod:`~auto_optimal_control.riding`); ``None`` keeps
-    everything symbolic. Returns a :class:`PontryaginSystem`.
+    everything symbolic. A path constraint's barrier (:class:`PathConstraint`) depends
+    on the states alone, so like a penalty it is added to ``H``, ``L`` and ``-lambda'``
+    after the control law, as it is; a problem with barriers has no boundary arcs (a
+    barrier is infinite on them). Returns a :class:`PontryaginSystem`.
     """
     taken = {s.name for s in (problem.time, *problem.states, *problem.controls, *problem.params)}
     costates = tuple(_new_symbol(f"lam_{s.name}", taken, real=True) for s in problem.states)
@@ -959,7 +970,9 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
     # Path-constraint penalties depend on the state only, so they leave the
     # control law alone and add w max(0, g) dg/dx to -lambda'.
     outlined = _outline(problem, outline_above)
-    constraints = _state_constraints(problem, H, costates, outlined)
+    # A problem with barriers has no boundary arcs: a barrier is infinite on them.
+    barred = any(c.barrier is not None for c in problem.path_constraints)
+    constraints = _state_constraints(problem, None if barred else H, costates, outlined)
     if not penalties_when_riding and any(isinstance(c.boundary, _RiddenAtRunTime)
                                          for c in constraints):
         constraints = tuple(replace(c, penalty=None) for c in constraints)
@@ -968,6 +981,15 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
     costate_dynamics = tuple(
         e - sp.Add(*[c.penalty * sp.Max(0, c.expr) * sp.diff(c.expr, s) for c in penalized])
         for e, s in zip(costate_dynamics, problem.states))
+    # Interior penalties (Lemma IP): d/dx w (-g)^-n = w n (-g)^-(n+1) dg/dx.
+    n_bar = BARRIER_POWER
+    barrier = sp.Add(*[c.barrier * (-c.expr) ** (-n_bar) for c in constraints
+                       if c.barrier is not None])
+    costate_dynamics = tuple(
+        e - sp.Add(*[c.barrier * n_bar * (-c.expr) ** (-n_bar - 1) * sp.diff(c.expr, s)
+                     for c in constraints if c.barrier is not None])
+        for e, s in zip(costate_dynamics, problem.states))
+    penalty_and_barrier = penalty + barrier
 
     singular_arcs, singular_unsupported = [], []
     for sw in switching:
@@ -990,13 +1012,16 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
         sets = ()
     else:
         simultaneous = 2 if simultaneous is None else simultaneous
-        sets = _boundary_sets(problem, H, constraints, simultaneous) if simultaneous > 1 else ()
-    boundary = _boundary_conditions(problem, H_star + penalty, costates, taken)
+        sets = (_boundary_sets(problem, H, constraints, simultaneous)
+                if simultaneous > 1 and not barred else ())
+    boundary = _boundary_conditions(problem, H_star + penalty_and_barrier, costates, taken)
     return PontryaginSystem(
         problem=problem, time=problem.time, states=problem.states, costates=costates,
-        controls=problem.controls, params=problem.params, hamiltonian_full=H + penalty,
-        control_law=law, switching_functions=switching, hamiltonian=H_star + penalty,
-        running_cost=_simplified(problem.running_cost.subs(law)) + penalty,
+        controls=problem.controls, params=problem.params,
+        hamiltonian_full=H + penalty_and_barrier, control_law=law,
+        switching_functions=switching, hamiltonian=H_star + penalty_and_barrier,
+        running_cost=_simplified(problem.running_cost.subs(law)) + penalty_and_barrier,
         state_dynamics=state_dynamics, costate_dynamics=costate_dynamics, boundary=boundary,
-        path_constraints=constraints, penalty=penalty, singular_arcs=tuple(singular_arcs),
+        path_constraints=constraints, penalty=penalty, barrier=barrier,
+        singular_arcs=tuple(singular_arcs),
         singular_unsupported=tuple(singular_unsupported), boundary_sets=sets, riding=riding)

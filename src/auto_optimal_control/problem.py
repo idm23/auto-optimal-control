@@ -81,18 +81,22 @@ class PathConstraint:
     controls. ``penalty`` is an optional weight (a number or an expression in
     the parameters, usually a parameter so a continuation can raise it). When
     given, ``penalty / 2 * max(0, expr)**2`` is added to the running cost.
-    Without it the constraint is only detected: its crossings are reported
-    and propagation can stop at a violation.
+    ``barrier`` is an optional weight of the interior penalty
+    ``barrier * (-expr)**(-BARRIER_POWER)`` (Lemma IP), which keeps a finite-cost
+    trajectory strictly inside the limit. Without either the constraint is only
+    detected: its crossings are reported and propagation can stop at a violation.
     """
 
     expr: sp.Expr
     name: str
     penalty: sp.Expr
+    barrier: sp.Expr
 
-    def __init__(self, expr, name="", penalty=None):
+    def __init__(self, expr, name="", penalty=None, barrier=None):
         object.__setattr__(self, "expr", sp.sympify(expr))
         object.__setattr__(self, "name", str(name))
         object.__setattr__(self, "penalty", None if penalty is None else sp.sympify(penalty))
+        object.__setattr__(self, "barrier", None if barrier is None else sp.sympify(barrier))
 
 
 class OptimalControlProblem:
@@ -194,7 +198,7 @@ class OptimalControlProblem:
             if not isinstance(c, PathConstraint):
                 c = PathConstraint(c)
             if not c.name:
-                c = PathConstraint(c.expr, f"g{k}", c.penalty)
+                c = PathConstraint(c.expr, f"g{k}", c.penalty, c.barrier)
             constraints.append(c)
         names = [c.name for c in constraints]
         if len(set(names)) != len(names):
@@ -247,6 +251,8 @@ class OptimalControlProblem:
                 raise ValueError(f"path constraint {c.name!r} does not depend on the states")
             if c.penalty is not None:
                 check(c.penalty, p, f"penalty of path constraint {c.name!r}")
+            if c.barrier is not None:
+                check(c.barrier, p, f"barrier of path constraint {c.name!r}")
         check(self.initial_time, p, "initial_time")
         if self.final_time is not None:
             check(self.final_time, p, "final_time")

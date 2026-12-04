@@ -337,7 +337,7 @@ def _arc_dynamics(pmp, flags):
     """
     law = {u: _smooth(e) for u, e in zip(pmp.control_law, _arc_laws(pmp, flags))}
     xdot = [f.subs(law) for f in pmp.problem.dynamics]
-    cost = pmp.problem.running_cost.subs(law)
+    cost = pmp.problem.running_cost.subs(law) + pmp.barrier
     for flag, c in _arc_penalties(pmp, flags):
         cost += flag * c.penalty / 2 * c.expr ** 2
     return [_smooth(e) for e in xdot], _smooth(cost)
