@@ -2185,6 +2185,22 @@ $D_j = 1 - f\cos K_j - g\sin K_j$.
    throttle by the sign of its switching function). *Proof:* minimization of a sum of
    functions of disjoint variables, each scaled by a positive weight.
 
+5. *Short-periodic map (A5).* To first order the osculating elements are
+   $x = \bar x + \eta(\bar x, \lambda, t)$ with $d\eta/d\lambda = (F - \bar F)/n$ and $\eta$ of
+   zero mean over the revolution in time; $\eta$ at $x$ instead of $\bar x$ differs at second
+   order. For a $2\pi$-periodic $g$ of zero mean, $G(\lambda) = \frac{1}{2\pi}\int_0^{2\pi}(s - \pi)\,
+   g(\lambda + s)\,ds$ has $G' = g$ and zero mean. *Proof:* integrate by parts,
+   $G' = \frac{1}{2\pi}[(s - \pi)g]_0^{2\pi} - \frac{1}{2\pi}\int g = g$, and
+   $\int G\,d\lambda = \frac{1}{2\pi}\int(s - \pi)\,ds \int g = 0$. In the eccentric longitude
+   $d\eta/dK = h = (F - \bar F) D/n$ (zero mean in $K$), so $H(K_0) = \frac{1}{2\pi}\int_0^{2\pi}
+   (s - \pi) h(K_0 + s)\,ds$ is its zero-mean antiderivative in $K$, and zero mean in time
+   (weight $D$) is $\eta = H - c$, $c = \frac{1}{2\pi}\int H D\,dK = (f b_1 - g a_1)/2$ with
+   $a_1, b_1$ the first Fourier coefficients of $h$ (since $H$'s are $(a_1 \sin K - b_1\cos K)$).
+   The integrand of $H$ is smooth but not periodic in $s$: Gauss-Legendre points, spectral.
+   `averaged.mean_elements` gives $x - \eta(x)$; against the mean of a J2 flight over the
+   revolution centred on now its error is under $10^{-3}$ of each element's short-period
+   swing (the second order).
+
 *Consequences.* The maximum principle of the averaged problem is the canonical system of
 the quadrature of the averaged Hamiltonian, with no change to `pontryagin.derive`. As
 $N \to \infty$ the quadrature converges to the time average for smooth integrands,
@@ -2200,9 +2216,10 @@ order in the node spacing times that change.
 
 *Use.* `averaged.averaged_transfer` builds the problem; `averaged.warm_start` takes its
 extremal's costates and final time as the osculating transfer's first draw (the mean
-longitude's costate for the true longitude's, both near zero). Tests:
+longitude's costate for the true longitude's), and `averaged.through_average` runs both.
+`orbits.low_thrust_transfer(target="mean")` targets $x - \eta(x)$ (A5). Tests:
 `tests/test_averaged.py` (A1-A3 against Kepler's equation and the osculating
-equations, A4 on the derived control law).
+equations, A4 on the derived control law, A5 against a J2 flight's window mean).
 
 ### Observation O14: minimum fuel on the orbit census's raise (2026-11-27)
 

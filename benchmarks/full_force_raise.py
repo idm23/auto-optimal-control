@@ -89,15 +89,16 @@ def case(objective, tf=None):
             "costates": ([-1 / T] * 7, [1 / T] * 7), "final_time": (0.5 * est, 3 * est)}
 
 
-def homotopy(objective, cache, perturbation=None, averaged=None):
-    """The solver of the transfer; with ``averaged`` (a node count), of its averaged
-    problem in mean elements (:func:`auto_optimal_control.averaged.averaged_transfer`)."""
+def homotopy(objective, cache, perturbation=None, averaged=None, target="osculating"):
+    """The solver of the transfer to an ``"osculating"`` or ``"mean"`` target; with
+    ``averaged`` (a node count), of its averaged problem in mean elements
+    (:func:`auto_optimal_control.averaged.averaged_transfer`)."""
     if averaged:
         problem = averaged_transfer(objective=objective, zonal_degree=2, free_node=True,
                                     perturbation=perturbation, nodes=averaged)
     else:
         problem = low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True,
-                                      perturbation=perturbation)
+                                      perturbation=perturbation, target=target)
     h = Homotopy(problem, cache_dir=cache)
     for r in rules.CENSUS_RULES:
         rules.set_rule(h, r, True)
@@ -259,7 +260,7 @@ def resolve_forces():
             Schwarzschild(EARTH.mu), LenseThirring(EARTH.mu), DeSitter()]
 
 
-def resolve(objective, r, c, Q, frame, cache):
+def resolve(objective, r, c, Q, frame, cache, target="osculating"):
     """Step 2: the J2 extremal ``r`` (of ``case`` ``c``) continued to the full forces.
     Returns the exact result (or None) and the seconds it took, compilation apart."""
     import types
@@ -268,7 +269,7 @@ def resolve(objective, r, c, Q, frame, cache):
     tf = c["final_time"][1] if objective == "time" else c["params"][-1]
     pert = orbit_forces.perturbation(resolve_forces(), Epoch.from_utc(*EPOCH), 1.05 * tf * UNITS.time, UNITS,
                                      rotation=Q, name=f"ffr_all_{frame}")
-    h = homotopy(objective, cache, perturbation=pert)
+    h = homotopy(objective, cache, perturbation=pert, target=target)
     start = types.SimpleNamespace(exact=True, solution=r.solution, params=[*c["params"], 0.0],
                                   arcs=r.arcs, objective=r.objective)
     full = [*c["params"], 1.0]
@@ -460,7 +461,10 @@ def main():
                     help="pose the problem in the Earth's equator at the epoch, or in the GCRF")
     ap.add_argument("--resolve", action="store_true", help="step 2: re-solve under the full forces")
     ap.add_argument("--averaged", type=int, default=0, metavar="NODES",
-                    help="step 1 through the averaged problem in mean elements at NODES per revolution")
+                    help="minimum time's step 1 through the averaged problem in mean elements at NODES per "
+                         "revolution (minimum fuel solves faster from the draws)")
+    ap.add_argument("--target", choices=("osculating", "mean"), default="osculating",
+                    help="the target's elements: at the final instant, or their mean (to first order)")
     args = ap.parse_args()
     warnings.simplefilter("ignore")
     out = Path(args.out)
@@ -469,10 +473,10 @@ def main():
     tf_min = None
     Q = problem_frame(args.frame)
     for objective in args.objective:
-        h = homotopy(objective, args.cache)
+        h = homotopy(objective, args.cache, target=args.target)
         c = case(objective, None if objective == "time" else FUEL_FACTOR * tf_min)
         averaged = None
-        if args.averaged:
+        if args.averaged and objective == "time":
             ha = homotopy(objective, args.cache, averaged=args.averaged)
             t0 = time.time()
             r, ra = through_average(h, ha, c["params"], c["costates"], c["final_time"])
@@ -492,7 +496,7 @@ def main():
         if objective == "time":
             tf_min = float(r.solution.tf)
         sched = Schedule(tr)
-        row = {"frame": args.frame, "solve_sec": sec, "averaged": averaged,
+        row = {"frame": args.frame, "target": args.target, "solve_sec": sec, "averaged": averaged,
                "tf_days": float(r.solution.tf) * UNITS.time / 86400,
                "revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), "mass_final": float(z[-1, 6]),
                "switches": len(sched.switches), "aoc_end": summary(z[-1, :6], c["xf"]), "replays": {}}
@@ -523,7 +527,7 @@ def main():
 def step_two(objective, r, tr, sched, c, Q, args, out):
     """Re-solve under the full forces, fly both plans through them, and compare."""
     from analytical_astro_prop import Gravity
-    rf, sec = resolve(objective, r, c, Q, args.frame, args.cache)
+    rf, sec = resolve(objective, r, c, Q, args.frame, args.cache, args.target)
     print(f"  re-solved under the full forces: exact {rf is not None} in {sec:.1f} s", flush=True)
     if rf is None:
         return None

@@ -678,10 +678,20 @@ In minimum time the averaged answer (`t_f` 103.31, Edelbaum's 103.5) leads the
 osculating solve to an extremal 5.7% faster than the one the draws find. Both meet the
 target's osculating elements; they arrive at opposite phases of J2's short-period swing in
 the semi-major axis, the faster one with a mean of 544.9 km against 552.2 km, which is
-where most of its time is saved. An osculating target rewards arriving on that swing;
-targeting mean elements is the next step. In minimum fuel the averaged throttles stop at
-their smoothed answer, which seeds the osculating problem's own smoothing; the route is
-slower than the draws there.
+where most of its time is saved. An osculating target rewards arriving on that swing.
+In minimum fuel the averaged throttles stop at their smoothed answer, which seeds the
+osculating problem's own smoothing; the route is slower than the draws there.
+
+`low_thrust_transfer(target="mean")` targets the final elements' mean instead, to first
+order: `x - eta(x)`, `eta` the short-periodic part of the zonal terms and the
+perturbation (`averaged.mean_elements`, lemma AV's A5; one Gauss-Legendre quadrature for
+the zero-mean antiderivative). The orbit the spacecraft is left on is then the target, and
+the draws and the average find the same extremal:
+
+| mean target | minimum time | minimum fuel (1.5 times the minimum time) |
+|---|---|---|
+| from the draws | 73 s, `t_f` 108.52 | 96 s |
+| through the average | **21 s**, the same | 115 s, the same |
 
 ## What `derive` produces
 

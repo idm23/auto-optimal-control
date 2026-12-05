@@ -159,3 +159,63 @@ def test_the_warm_start_draws_the_averaged_answer_first():
     assert costates(rng) == pytest.approx(np.arange(1.0, 8.0)) and final_time(rng) == 42.0
     later = costates(rng)
     assert later != pytest.approx(np.arange(1.0, 8.0)) and later == pytest.approx(np.arange(1.0, 8.0), rel=0.6)
+
+
+@pytest.mark.parametrize("ecc", [0.001, 0.05])
+def test_mean_elements_are_the_osculating_flights_window_mean(ecc):
+    """A5: x - eta(x) against the mean of the osculating elements over the revolution
+    centred on now, flown under J2 (first order: what is left is J2 squared, against a
+    short-period swing of J2 itself)."""
+    from scipy.integrate import solve_ivp
+    from analytical_astro_prop import equinoctial
+    from analytical_astro_prop.forces import Gravity
+    from auto_optimal_control.averaged import mean_elements
+    els = sp.symbols("p f g h k L", real=True)
+    t = sp.Symbol("t", real=True)
+    mean = mean_elements(els, t, nodes=24)
+    from hybrid_variational_compiler import Outlined
+    G = next(iter(mean[0].atoms(Outlined))).graph
+    rates = sp.lambdify(els, equinoctial(Gravity(1, 1, {2: J2}), els))
+    a = 1.08
+    x = np.array([a * (1 - ecc ** 2), ecc * math.cos(0.7), ecc * math.sin(0.7), 0.42, 0.13, 1.1])
+    period = 2 * math.pi * a ** 1.5
+    ts = np.linspace(-period / 2, period / 2, 801)
+    rhs = lambda _, y: np.array(rates(*y), dtype=float)
+    fwd = solve_ivp(rhs, (0, period / 2), x, t_eval=ts[ts >= 0], rtol=1e-12, atol=1e-13).y
+    back = solve_ivp(rhs, (0, -period / 2), x, t_eval=ts[ts <= 0][::-1], rtol=1e-12, atol=1e-13).y[:, ::-1]
+    flight = np.hstack([back[:, :-1], fwd])
+    # the mean over the window by the trapezoid rule on evenly spaced times
+    window = (flight[:5, :-1].sum(axis=1) + flight[:5, 1:].sum(axis=1)) / 2 / (len(ts) - 1)
+    got = np.array(G.evaluate([G.from_sympy(e) for e in mean],
+                              {**dict(zip("pfghk", x[:5])), "L": x[5], "t": 0.0, "J_2": J2}), dtype=float)
+    swing = np.ptp(flight[:5], axis=1)
+    assert np.all(swing > 1e-5)
+    print('error / swing', np.abs(got - window) / swing, 'moved / swing', np.abs(x[:5] - window) / swing)
+    assert np.all(np.abs(got - window) < 2e-3 * swing + 1e-9)
+    assert np.abs(x[:5] - window).max() > 1e-4               # the map moved the elements
+
+
+def test_a_mean_target_constrains_the_mean_elements():
+    """target="mean": the terminal constraints are the mean elements (A5) less the target's,
+    the node's as the mean inclination's; the problem derives."""
+    from auto_optimal_control.averaged import mean_elements
+    from auto_optimal_control.orbits import low_thrust_transfer
+    prob = low_thrust_transfer(objective="time", free_node=True, target="mean")
+    assert prob.name.endswith("_mean_target_free_node")
+    assert len(prob.terminal_constraints) == 4
+    p, f, g, h, k, L, m = prob.states
+    want = mean_elements((p, f, g, h, k, L), prob.time, m)
+    from hybrid_variational_compiler import Outlined
+
+    def evaluate(exprs, vals):
+        G = next(iter(sp.Add(*exprs).atoms(Outlined))).graph
+        return G.evaluate([G.from_sympy(e) for e in exprs], vals)
+    vals = {"p": 1.08, "f": 0.01, "g": -0.02, "h": 0.4, "k": 0.1, "L": 2.0, "t": 0.0, "m": 1.0, "J_2": J2,
+            "p_f": 1.07, "f_f": 0.0, "g_f": 0.0, "h_f": 0.45, "k_f": 0.0}
+    got = evaluate(prob.terminal_constraints, vals)
+    mean = evaluate(want, vals)
+    assert got == pytest.approx([mean[0] - 1.07, mean[1], mean[2], mean[3] ** 2 + mean[4] ** 2 - 0.45 ** 2],
+                                rel=1e-13, abs=1e-15)
+    derive(prob)
+    with pytest.raises(ValueError):
+        low_thrust_transfer(target="apoapsis")
