@@ -1,0 +1,161 @@
+"""The averaged transfer (lemma AV of docs/notes/lemma_register.md): the time weight and
+the true longitude (A1, A2), the mean longitude's partials (A3), the coasting rates
+against Kozai's J2 secular rates, a constant thrust against the time average of Gauss's
+equations, the control law node by node (A4), a force model's average against the
+problem's own J2, and the warm start's draws."""
+
+import math
+
+import numpy as np
+import pytest
+import sympy as sp
+from analytical_astro_prop import EARTH, CanonicalUnits
+
+from auto_optimal_control.averaged import (averaged_transfer, mean_from_true, mean_longitude_partials,
+                                           true_longitude)
+from auto_optimal_control.averaged import warm_start as averaged_warm_start
+from auto_optimal_control.pontryagin import derive
+
+J2 = EARTH.J[2]
+STATE = {"p": 1.08, "f": 0.03, "g": -0.02, "h": 0.4, "k": 0.15, "lam": 0.7, "m": 0.9}
+
+
+def test_true_longitude_and_its_derivative():
+    """A1, A2: L(K) inverts the mean longitude at the true one, and dL/dK = beta / D."""
+    K, f, g = sp.symbols("K f g", real=True)
+    L = true_longitude(K, f, g)
+    dL = sp.lambdify((K, f, g), sp.diff(L, K))
+    Lf = sp.lambdify((K, f, g), L)
+    for Kv, fv, gv in [(0.3, 0.1, -0.2), (2.9, -0.4, 0.3), (-2.0, 0.02, 0.01)]:
+        lam_at_K = Kv - fv * math.sin(Kv) + gv * math.cos(Kv)
+        assert np.angle(np.exp(1j * (mean_from_true(fv, gv, Lf(Kv, fv, gv)) - lam_at_K))) == pytest.approx(0, abs=1e-14)
+        D = 1 - fv * math.cos(Kv) - gv * math.sin(Kv)
+        assert dL(Kv, fv, gv) == pytest.approx(math.sqrt(1 - fv ** 2 - gv ** 2) / D, rel=1e-13)
+
+
+def test_mean_longitude_partials():
+    """A3: the partials at fixed true longitude against the closed form lam(f, g, L)
+    differentiated."""
+    K, f, g, Ls = sp.symbols("K f g L", real=True)
+    es, ec = f * sp.sin(Ls) - g * sp.cos(Ls), f * sp.cos(Ls) + g * sp.sin(Ls)
+    KL = Ls - 2 * sp.atan(es / (1 + sp.sqrt(1 - f ** 2 - g ** 2) + ec))
+    lam = KL - f * sp.sin(KL) + g * sp.cos(KL)
+    want = sp.lambdify((Ls, f, g), [sp.diff(lam, x) for x in (Ls, f, g)])
+    got = sp.lambdify((K, f, g), list(mean_longitude_partials(K, f, g)))
+    Lk = sp.lambdify((K, f, g), true_longitude(K, f, g))
+    for Kv, fv, gv in [(0.3, 0.1, -0.2), (2.9, -0.4, 0.3), (-2.0, 0.02, 0.01)]:
+        assert got(Kv, fv, gv) == pytest.approx(want(Lk(Kv, fv, gv), fv, gv), rel=1e-12)
+
+
+def _rates(problem, values):
+    """The problem's dynamics at ``values`` (states, controls and params by name),
+    recorded back on its graph."""
+    G = problem.graph
+    return np.array(G.evaluate([G.from_sympy(e) for e in problem.dynamics], values), dtype=float)
+
+
+def _on_graph(G, exprs, values):
+    return np.array(G.evaluate([G.from_sympy(sp.sympify(e)) for e in exprs], values), dtype=float)
+
+
+def _params(T):
+    return {"T_max": T, "c": 1.0, "J_2": J2}
+
+
+def test_coasting_rates_are_kozais():
+    """No thrust: the mean elements' rates are the first-order secular rates of J2."""
+    prob = averaged_transfer(objective="time", nodes=24)
+    vals = {**STATE, **_params(0.0), "t": 0.0}
+    for j in range(24):
+        vals.update({f"u_r_{j}": 1.0, f"u_t_{j}": 0.0, f"u_n_{j}": 0.0})
+    r = _rates(prob, vals)
+    p, f, g, h, k = (STATE[x] for x in "pfghk")
+    e2, s2 = f * f + g * g, h * h + k * k
+    a = p / (1 - e2)
+    n = math.sqrt(1 / a ** 3)
+    i = 2 * math.atan(math.sqrt(s2))
+    kk = n * J2 / p ** 2
+    draan, dargp = -1.5 * kk * math.cos(i), 0.75 * kk * (5 * math.cos(i) ** 2 - 1)
+    dM = 0.75 * kk * math.sqrt(1 - e2) * (3 * math.cos(i) ** 2 - 1)
+    w = draan + dargp
+    assert r[:6] == pytest.approx([0.0, -g * w, f * w, -k * draan, h * draan, n + dM + w], rel=1e-9, abs=1e-14)
+
+
+def test_a_constant_thrust_is_the_time_average_of_gauss():
+    """A fixed RTN thrust at every node: the averaged slow rates are the time average of
+    Gauss's equations over the orbit, by a fine quadrature in the true longitude."""
+    from analytical_astro_prop import equinoctial
+    from analytical_astro_prop.forces import Gravity
+    T, u = 1e-3, np.array([0.3, 0.9, -0.3]) / np.linalg.norm([0.3, 0.9, -0.3])
+    prob = averaged_transfer(objective="time", zonal_degree=1, nodes=24)
+    vals = {**STATE, "T_max": T, "c": 1.0, "t": 0.0}
+    for j in range(24):
+        vals.update({f"u_r_{j}": u[0], f"u_t_{j}": u[1], f"u_n_{j}": u[2]})
+    got = _rates(prob, vals)
+    els = sp.symbols("p f g h k L", real=True)
+    osc = sp.lambdify(els, equinoctial(Gravity(1), els, [T / STATE["m"] * ui for ui in u]))
+    p, f, g, h, k = (STATE[x] for x in "pfghk")
+    Ls = np.linspace(0, 2 * np.pi, 4001)[:-1]
+    q = 1 + f * np.cos(Ls) + g * np.sin(Ls)
+    dt = 1 / q ** 2                                         # dt/dL up to a constant
+    rates = np.array([np.broadcast_to(np.asarray(r, float), Ls.shape) for r in osc(p, f, g, h, k, Ls)])
+    want = (rates[:5] * dt).sum(axis=1) / dt.sum()
+    assert got[:5] == pytest.approx(want, rel=1e-10, abs=1e-15)
+
+
+def test_the_control_law_is_the_osculating_one_at_each_node():
+    """A4: each node's direction minimizes its own term, -b_j / |b_j|."""
+    prob = averaged_transfer(objective="time", zonal_degree=1, nodes=3)
+    sysm = derive(prob)
+    G = prob.graph
+    vals = {**{s.name: v for s, v in zip(sysm.states, STATE.values())},
+            **{l.name: 0.1 * (i + 1) * (-1) ** i for i, l in enumerate(sysm.costates)},
+            **{s.name: 1.0 for s in sysm.params}, sysm.time.name: 0.0}
+    for j in range(3):
+        u = [sp.Symbol(f"u_{c}_{j}", real=True) for c in "rtn"]
+        b = _on_graph(G, [sp.diff(sysm.hamiltonian_full, ui) for ui in u], vals)
+        law = _on_graph(G, [sysm.control_law[ui] for ui in u], vals)
+        assert law == pytest.approx(-b / np.linalg.norm(b), rel=1e-12)
+
+
+def test_parameters_match_the_osculating_transfer():
+    """The same parameter vector serves both problems."""
+    from auto_optimal_control.orbits import low_thrust_transfer
+    for objective in ("time", "fuel"):
+        a = averaged_transfer(objective=objective, nodes=2, free_node=True)
+        b = low_thrust_transfer(objective=objective, free_node=True)
+        assert [str(s) for s in a.params] == [str(s) for s in b.params]
+    with pytest.raises(ValueError):
+        averaged_transfer(objective="energy")
+    assert CanonicalUnits.of(EARTH).length == EARTH.radius
+
+
+def test_a_perturbation_averages_as_the_problems_own_j2():
+    """analytical-astro-prop's J2 as a force model (orbit_forces.perturbation), averaged
+    with each node at its own time, gives the averaged problem's own J2 rates at w = 1;
+    each node's wrapped time is a kink."""
+    from analytical_astro_prop.forces import Gravity, SympyForce
+
+    from auto_optimal_control import orbit_forces
+    units = CanonicalUnits.of(EARTH)
+    j2 = Gravity(EARTH.mu, EARTH.radius, {2: J2})
+    pert = orbit_forces.perturbation([SympyForce(lambda t, r, v: j2.perturbation(r))], None, 0.0, units,
+                                     name="test_avg_j2")
+    own = averaged_transfer(objective="time", nodes=6)
+    forced = averaged_transfer(objective="time", zonal_degree=1, perturbation=pert, nodes=6)
+    assert len(forced.kinks) == 6 and not own.kinks
+    u = np.array([0.2, 0.9, -0.4]) / np.linalg.norm([0.2, 0.9, -0.4])
+    vals = {**STATE, "T_max": 1e-3, "c": 1.0, "J_2": J2, "w": 1.0, "t": 3.0}
+    for j in range(6):
+        vals.update({f"u_r_{j}": u[0], f"u_t_{j}": u[1], f"u_n_{j}": u[2]})
+    assert _rates(forced, vals) == pytest.approx(_rates(own, vals), rel=1e-11, abs=1e-15)
+
+
+def test_the_warm_start_draws_the_averaged_answer_first():
+    import types
+    result = types.SimpleNamespace(solution=types.SimpleNamespace(lam0=np.arange(1.0, 8.0), tf=42.0))
+    costates, final_time = averaged_warm_start(result, spread=0.1)
+    rng = np.random.default_rng(0)
+    assert costates(rng) == pytest.approx(np.arange(1.0, 8.0)) and final_time(rng) == 42.0
+    later = costates(rng)
+    assert later != pytest.approx(np.arange(1.0, 8.0)) and later == pytest.approx(np.arange(1.0, 8.0), rel=0.6)

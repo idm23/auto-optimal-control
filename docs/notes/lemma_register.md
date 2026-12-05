@@ -2144,6 +2144,66 @@ $\square$
 *Cost.* A candidate tried before it is ready fails its exact solve and spends that
 solve's evaluations (`attempt_evaluations`); rule R91 is judged on that trade.
 
+### AV. The averaged transfer's Hamiltonian is the average of the minimized one — proved (elementary)
+
+*Setting.* `averaged.averaged_transfer`: mean elements $\bar x = (p, f, g, h, k, \lambda, m)$,
+quadrature nodes $s_j = -\pi + 2\pi(j + \tfrac12)/N$ with equal weights $\omega_j = 1/N$
+(the trapezoid rule for the mean over a period), the eccentric longitude
+$K_j = s_j$ (fixed: the window is any period, so it need not follow $\lambda$), and one control $u_j$ per node (a unit vector, and a throttle for
+minimum fuel). The dynamics and the running cost are
+$\bar F = \sum_j w_j(\bar x)\, F(\bar x, L_j, t_j, u_j)$ and
+$\bar\ell = \sum_j w_j \ell(u_j)$ with $w_j = \omega_j D_j$,
+$D_j = 1 - f\cos K_j - g\sin K_j$.
+
+1. *Time weight (A1).* Along a Keplerian orbit $\lambda = K - f\sin K + g\cos K$ and
+   $\lambda' = n$, so $dt = D\,dK/n$ and the time average over one period $2\pi/n$ of
+   any $\phi$ is $\frac{1}{2\pi}\int D(K)\,\phi\,dK$ over any window of length $2\pi$ in
+   $K$. The nodes' $w_j$ are this rule's weights; at a node the time is
+   $t + \operatorname{wrap}(\lambda(K_j) - \lambda)/n$, within half a period of now (the wrap,
+   into $[-\pi, \pi)$, is a kink of a time-dependent force's average). *Proof:*
+   differentiate Kepler's equation; a periodic integrand's mean over a period does not
+   depend on where the period starts.
+2. *True longitude (A2).* $L(K) = K + 2\arctan\big(e_s / (1 + \beta - e_c)\big)$ with
+   $e_s = f\sin K - g\cos K$, $e_c = f\cos K + g\sin K$, $\beta = \sqrt{1 - f^2 - g^2}$,
+   and $dL/dK = \beta / D$. *Proof:* the equinoctial form of
+   $\tan\frac{\nu - E}{2} = e\sin E/(1 + \sqrt{1-e^2} - e\cos E)$ and
+   $d\nu/dE = \sqrt{1-e^2}/(1 - e\cos E)$, rotated by $\omega + \Omega$.
+3. *The mean longitude's rate (A3).* With $\lambda(f, g, L)$,
+   $\lambda' = n + \partial_L\lambda\,L'_{\text{pert}} + \partial_f\lambda\,f' + \partial_g\lambda\,g'$,
+   where $L'_{\text{pert}} = L' - \sqrt{\mu p}\,(q/p)^2$ and, at fixed $L$,
+   $\partial_L\lambda = D^2/\beta$, $\partial_f\lambda = -\sin K + D\,\partial_f K$,
+   $\partial_g\lambda = \cos K + D\,\partial_g K$, $\partial_{f,g} K = -\partial_{f,g}L|_K / (dL/dK)$.
+   *Proof:* the chain rule; $\partial_L\lambda\,\sqrt{\mu p}(q/p)^2 = n$ is Kepler's
+   second law.
+4. *Separation (the lemma).* $\bar H = \sum_j w_j\,(\ell(u_j) + \lambda^\top F(\bar x, L_j, t_j, u_j))$
+   is a sum of terms each in one $u_j$, and $w_j > 0$ (for $f^2 + g^2 < 1$, $D > 0$,
+   and the weights are positive). So
+   $\min_{u_1..u_N} \bar H = \sum_j w_j \min_{u_j} H_j$: the problem's Hamiltonian,
+   minimized over its controls, is the quadrature of the osculating Hamiltonian
+   minimized pointwise, the averaged Hamiltonian of Geffroy & Epenoy (1997), and the
+   minimizer at each node is the osculating law there ($u_j = -b_j/\|b_j\|$; the
+   throttle by the sign of its switching function). *Proof:* minimization of a sum of
+   functions of disjoint variables, each scaled by a positive weight.
+
+*Consequences.* The maximum principle of the averaged problem is the canonical system of
+the quadrature of the averaged Hamiltonian, with no change to `pontryagin.derive`. As
+$N \to \infty$ the quadrature converges to the time average for smooth integrands,
+spectrally: the trapezoid rule over a period is exact for harmonics below the $N$-th
+(those of order a multiple of $N$ alias to the mean), so the averaged rates depend on
+where the window sits, $\lambda$, only through the $N$-th harmonic and above. A rule
+exact for polynomials instead (Gauss-Legendre) leaves a ripple in $\lambda$ whose
+following cost 5870 right-hand sides per day's raise at $N = 8$ against 218 at
+$N = 16$ (the ripple's size falls fast with $N$). A throttle switch inside the window is
+a kink, where convergence is algebraic. Time-dependent forces make the integrand
+non-periodic by their change over one revolution; the rule's error is then of second
+order in the node spacing times that change.
+
+*Use.* `averaged.averaged_transfer` builds the problem; `averaged.warm_start` takes its
+extremal's costates and final time as the osculating transfer's first draw (the mean
+longitude's costate for the true longitude's, both near zero). Tests:
+`tests/test_averaged.py` (A1-A3 against Kepler's equation and the osculating
+equations, A4 on the derived control law).
+
 ### Observation O14: minimum fuel on the orbit census's raise (2026-11-27)
 
 The coplanar raise from 1.1 to 1.3 Earth radii (`orbit_census.py`, family `fuel`), with
