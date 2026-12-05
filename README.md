@@ -675,9 +675,13 @@ On the 400 to 550 km raise at 53° under J2 (`benchmarks/full_force_raise.py --a
 | through the average | **19 s, `t_f` 104.43** | 92 s, the same extremal |
 
 In minimum time the averaged answer (`t_f` 103.31, Edelbaum's 103.5) leads the
-osculating solve to an extremal 5.7% faster than the one the draws find. In minimum fuel
-the averaged throttles stop at their smoothed answer, which seeds the osculating
-problem's own smoothing; the route is slower than the draws there.
+osculating solve to an extremal 5.7% faster than the one the draws find. Both meet the
+target's osculating elements; they arrive at opposite phases of J2's short-period swing in
+the semi-major axis, the faster one with a mean of 544.9 km against 552.2 km, which is
+where most of its time is saved. An osculating target rewards arriving on that swing;
+targeting mean elements is the next step. In minimum fuel the averaged throttles stop at
+their smoothed answer, which seeds the osculating problem's own smoothing; the route is
+slower than the draws there.
 
 ## What `derive` produces
 

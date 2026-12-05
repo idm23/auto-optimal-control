@@ -54,6 +54,7 @@ from analytical_astro_prop.elements import (cartesian_to_equinoctial, equinoctia
                                             equinoctial_to_keplerian)
 
 from auto_optimal_control import rules
+from auto_optimal_control.averaged import averaged_transfer, through_average
 from auto_optimal_control.homotopy import Homotopy
 from auto_optimal_control.orbit_forces import per_mass
 from auto_optimal_control.orbits import low_thrust_transfer
@@ -88,9 +89,16 @@ def case(objective, tf=None):
             "costates": ([-1 / T] * 7, [1 / T] * 7), "final_time": (0.5 * est, 3 * est)}
 
 
-def homotopy(objective, cache, perturbation=None):
-    h = Homotopy(low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True,
-                                     perturbation=perturbation), cache_dir=cache)
+def homotopy(objective, cache, perturbation=None, averaged=None):
+    """The solver of the transfer; with ``averaged`` (a node count), of its averaged
+    problem in mean elements (:func:`auto_optimal_control.averaged.averaged_transfer`)."""
+    if averaged:
+        problem = averaged_transfer(objective=objective, zonal_degree=2, free_node=True,
+                                    perturbation=perturbation, nodes=averaged)
+    else:
+        problem = low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True,
+                                      perturbation=perturbation)
+    h = Homotopy(problem, cache_dir=cache)
     for r in rules.CENSUS_RULES:
         rules.set_rule(h, r, True)
     h.solve_seconds = h.active_set_seconds = 3600
@@ -423,6 +431,7 @@ def export(path, objective, row, c, sched, times, states, frame):
         "thrust_mN_per_kg": T * UNITS.acceleration * 1e6, "isp_s": 3000,
         "spacecraft": {"mass_kg": MASS, "area_m2": AREA, "cd": CD, "cr": CR},
         "tf_days": row["tf_days"], "revolutions": row["revolutions"], "solve_sec": row["solve_sec"],
+        "averaged": row.get("averaged"),
         "propellant_pct": 100 * (1 - row["mass_final"]), "switches": row["switches"],
         "tf_factor": FUEL_FACTOR if objective == "fuel" else None,
         "labels": LABELS,
@@ -450,6 +459,8 @@ def main():
     ap.add_argument("--frame", choices=("pole", "gcrf"), default="pole",
                     help="pose the problem in the Earth's equator at the epoch, or in the GCRF")
     ap.add_argument("--resolve", action="store_true", help="step 2: re-solve under the full forces")
+    ap.add_argument("--averaged", type=int, default=0, metavar="NODES",
+                    help="step 1 through the averaged problem in mean elements at NODES per revolution")
     args = ap.parse_args()
     warnings.simplefilter("ignore")
     out = Path(args.out)
@@ -460,9 +471,19 @@ def main():
     for objective in args.objective:
         h = homotopy(objective, args.cache)
         c = case(objective, None if objective == "time" else FUEL_FACTOR * tf_min)
-        t0 = time.time()
-        r = h.solve(c["params"], c["costates"], c["final_time"])
-        sec = time.time() - t0
+        averaged = None
+        if args.averaged:
+            ha = homotopy(objective, args.cache, averaged=args.averaged)
+            t0 = time.time()
+            r, ra = through_average(h, ha, c["params"], c["costates"], c["final_time"])
+            sec = time.time() - t0
+            averaged = {"nodes": args.averaged, "exact": bool(ra.exact),
+                        "tf_days": None if ra.solution is None else float(ra.solution.tf) * UNITS.time / 86400}
+            print(f"  averaged: {averaged}", flush=True)
+        else:
+            t0 = time.time()
+            r = h.solve(c["params"], c["costates"], c["final_time"])
+            sec = time.time() - t0
         print(f"{objective}: exact {r.exact} in {sec:.1f} s: {r.message}", flush=True)
         if not r.exact:
             continue
@@ -471,7 +492,8 @@ def main():
         if objective == "time":
             tf_min = float(r.solution.tf)
         sched = Schedule(tr)
-        row = {"frame": args.frame, "solve_sec": sec, "tf_days": float(r.solution.tf) * UNITS.time / 86400,
+        row = {"frame": args.frame, "solve_sec": sec, "averaged": averaged,
+               "tf_days": float(r.solution.tf) * UNITS.time / 86400,
                "revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), "mass_final": float(z[-1, 6]),
                "switches": len(sched.switches), "aoc_end": summary(z[-1, :6], c["xf"]), "replays": {}}
         print(json.dumps({k: v for k, v in row.items() if k != "replays"}), flush=True)
