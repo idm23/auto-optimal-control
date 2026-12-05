@@ -2217,7 +2217,8 @@ order in the node spacing times that change.
 *Use.* `averaged.averaged_transfer` builds the problem; `averaged.warm_start` takes its
 extremal's costates and final time as the osculating transfer's first draw (the mean
 longitude's costate for the true longitude's), and `averaged.through_average` runs both.
-`orbits.low_thrust_transfer(target="mean")` targets $x - \eta(x)$ (A5). Tests:
+`orbits.low_thrust_transfer(target="mean")` targets $x - \eta(x)$ (A5), and
+`averaged_transfer(start="mean")` starts from $x_0 - \eta(x_0)$: both ends in mean elements. Tests:
 `tests/test_averaged.py` (A1-A3 against Kepler's equation and the osculating
 equations, A4 on the derived control law, A5 against a J2 flight's window mean).
 

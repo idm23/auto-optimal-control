@@ -686,12 +686,16 @@ osculating problem's own smoothing; the route is slower than the draws there.
 order: `x - eta(x)`, `eta` the short-periodic part of the zonal terms and the
 perturbation (`averaged.mean_elements`, lemma AV's A5; one Gauss-Legendre quadrature for
 the zero-mean antiderivative). The orbit the spacecraft is left on is then the target, and
-the draws and the average find the same extremal:
+the draws and the average find the same extremal. `averaged_transfer(start="mean")` starts
+the averaged problem from the start's mean elements too:
 
 | mean target | minimum time | minimum fuel (1.5 times the minimum time) |
 |---|---|---|
 | from the draws | 73 s, `t_f` 108.52 | 96 s |
-| through the average | **21 s**, the same | 115 s, the same |
+| through the average, osculating start | 21 s, the same | 115 s, the same |
+| through the average, mean start | **8.8 s**, the same | 431 s, the same |
+
+The averaged throttles converge slowly, so minimum fuel solves from the draws.
 
 ## What `derive` produces
 

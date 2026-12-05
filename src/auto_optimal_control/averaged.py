@@ -148,7 +148,7 @@ class _NodeRates:
 
 
 def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, perturbation=None, nodes=16,
-                      name=None):
+                      start="osculating", name=None):
     """The transfer of :func:`~auto_optimal_control.orbits.low_thrust_transfer`, with the
     same arguments and parameters, in mean elements averaged over ``nodes`` evenly
     spaced points per revolution.
@@ -223,6 +223,13 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     es, ec = f0 * sp.sin(L0) - g0 * sp.cos(L0), f0 * sp.cos(L0) + g0 * sp.sin(L0)
     K0 = L0 - 2 * sp.atan(es / (1 + sp.sqrt(1 - f0 ** 2 - g0 ** 2) + ec))
     lam0 = K0 - f0 * sp.sin(K0) + g0 * sp.cos(K0)
+    # the start's own elements, or their mean (A5): both ends of the transfer in mean elements
+    if start not in ("osculating", "mean"):
+        raise ValueError(f"start is 'osculating' or 'mean', not {start!r}")
+    first = list(x0[:5])
+    if start == "mean":
+        first = _mean_elements(R, x0, 0, 1, w, nodes=max(N, 24))
+        name += "_mean_start"
     # with a perturbation, each node's time wraps once a revolution: a kink
     kinks = []
     if perturbation is not None:
@@ -230,7 +237,7 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     problem = OptimalControlProblem(
         name=name, time=t, states=[p, f, g, h, k, lam, m], controls=controls, params=params,
         dynamics=[*dynamics, mass_rate], running_cost=cost,
-        initial_state=[*x0[:5], lam0, 1], final_state=final_state, terminal_constraints=terminal,
+        initial_state=[*first, lam0, 1], final_state=final_state, terminal_constraints=terminal,
         final_time=tf if fuel else None, control_sets=sets, kinks=kinks)
     problem.graph = G
     return problem
@@ -246,7 +253,10 @@ def mean_elements(elements, time, m=1, *, zonal_degree=2, perturbation=None, w=1
     ``nodes`` points per revolution for the averages and Gauss-Legendre points for the
     antiderivative. With the problem's own zonal terms and ``perturbation`` as in
     :func:`averaged_transfer`."""
-    R = _NodeRates(zonal_degree, perturbation)
+    return _mean_elements(_NodeRates(zonal_degree, perturbation), elements, time, m, w, nodes)
+
+
+def _mean_elements(R, elements, time, m, w, nodes):
     G = R.graph
     p, f, g, h, k, lam = R.elements
     n = G.from_sympy(R.n)

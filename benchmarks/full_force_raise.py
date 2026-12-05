@@ -94,8 +94,11 @@ def homotopy(objective, cache, perturbation=None, averaged=None, target="osculat
     ``averaged`` (a node count), of its averaged problem in mean elements
     (:func:`auto_optimal_control.averaged.averaged_transfer`)."""
     if averaged:
+        # to a mean target, from the start's mean too: the averaged problem in mean elements
+        # at both ends
         problem = averaged_transfer(objective=objective, zonal_degree=2, free_node=True,
-                                    perturbation=perturbation, nodes=averaged)
+                                    perturbation=perturbation, nodes=averaged,
+                                    start="mean" if target == "mean" else "osculating")
     else:
         problem = low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True,
                                       perturbation=perturbation, target=target)
@@ -477,7 +480,7 @@ def main():
         c = case(objective, None if objective == "time" else FUEL_FACTOR * tf_min)
         averaged = None
         if args.averaged and objective == "time":
-            ha = homotopy(objective, args.cache, averaged=args.averaged)
+            ha = homotopy(objective, args.cache, averaged=args.averaged, target=args.target)
             t0 = time.time()
             r, ra = through_average(h, ha, c["params"], c["costates"], c["final_time"])
             sec = time.time() - t0

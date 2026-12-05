@@ -219,3 +219,22 @@ def test_a_mean_target_constrains_the_mean_elements():
     derive(prob)
     with pytest.raises(ValueError):
         low_thrust_transfer(target="apoapsis")
+
+
+def test_a_mean_start_is_the_starts_mean_elements():
+    """start="mean": the averaged transfer starts from x0 - eta(x0) (A5), on its own graph."""
+    from hybrid_variational_compiler import Outlined
+    from auto_optimal_control.averaged import averaged_transfer, mean_elements
+    prob = averaged_transfer(objective="time", free_node=True, nodes=8, start="mean")
+    assert "_mean_start" in prob.name
+    x0 = sp.symbols("p_0 f_0 g_0 h_0 k_0 L_0", real=True)
+    want = mean_elements(x0, 0, nodes=24)
+    vals = {"p_0": 1.06, "f_0": 0.003, "g_0": -0.001, "h_0": 0.44, "k_0": 0.02, "L_0": 0.8, "J_2": J2}
+
+    def evaluate(exprs):
+        G = next(iter(sp.Add(*exprs).atoms(Outlined))).graph
+        return G.evaluate([G.from_sympy(e) for e in exprs], vals)
+    got = evaluate([prob.initial_state[s] for s in prob.states[:5]])
+    assert got == pytest.approx(evaluate(want), rel=1e-13, abs=1e-15)
+    assert np.abs(np.array(got) - [vals[s] for s in ("p_0", "f_0", "g_0", "h_0", "k_0")]).max() > 1e-5
+    derive(prob)
