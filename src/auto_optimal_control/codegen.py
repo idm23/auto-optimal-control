@@ -222,7 +222,8 @@ class _Function:
 
         What each input of the tape is called here comes from the functions' own
         arguments. The boundary residuals work on ``tf`` and ``zf``, which go by
-        ``t`` and ``z`` in these statements, as they do everywhere else.
+        ``t`` and ``z`` in these statements, as they do everywhere else, whether or not a
+        step reads them.
         """
         nodes = [node for e in exprs for node in sp.sympify(e).atoms(Outlined)]
         if not nodes:
@@ -231,7 +232,9 @@ class _Function:
         names = {}
         for node in nodes:
             names.update(zip(tape.input_names(int(node.args[0])), map(str, node.args[1:])))
-        boundary = any(text == "tf" or text.startswith("zf[") for text in names.values())
+        # a boundary function (its arguments tf and zf) calls the steps' helpers with t and z
+        # even when no step reads them: a start's own steps read only the parameters
+        boundary = "zf" in self.args
         if boundary:
             names = {name: "t" if text == "tf" else text.replace("zf[", "z[")
                      for name, text in names.items()}

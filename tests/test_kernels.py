@@ -191,3 +191,35 @@ def test_a_problems_kinks_join_the_kernels_kink_guards(kernel_cache):
     b = k.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12)
     assert b["z"] == pytest.approx(a["z"], rel=1e-10, abs=1e-12)
     assert b["stm"] == pytest.approx(a["stm"], rel=1e-9, abs=1e-11)
+
+
+def test_a_start_on_a_graph(kernel_cache):
+    """An initial state that is a graph step of the parameters (as a mean start is), large
+    enough to be split into helper functions: the boundary functions carry its steps though
+    no step reads ``tf`` or ``zf`` (fixed final time), and the start and its parameter
+    gradients are evaluated on the graph."""
+    import hybrid_variational_compiler as hvc
+    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.problem import OptimalControlProblem
+    P = double_integrator_min_energy()
+    T, a, b = P.params
+    G = hvc.Graph()
+    terms = range(1, 401)
+    start = G.outlined(G.from_sympy(sum(sp.sin(j * a) / j ** 2 for j in terms)), {"a": a})
+    x0 = sum(np.sin(j * 0.7) / j ** 2 for j in terms)
+    dx0 = sum(np.cos(j * 0.7) / j for j in terms)
+    Q = OptimalControlProblem(
+        name="double_integrator_min_energy_graph_start", time=P.time, states=P.states, controls=P.controls,
+        params=P.params, dynamics=P.dynamics, running_cost=P.running_cost,
+        initial_state=[start, b], final_state={s: 0 for s in P.states}, final_time=T)
+    Q.graph = G
+    k = build_kernels(derive(Q), cache_dir=kernel_cache)
+    p = np.array([1.5, 0.7, -0.4])
+    assert k.initial_state(p) == pytest.approx([x0, -0.4], rel=1e-13)
+    X, _, _ = k.start_gradients(p)
+    assert X == pytest.approx(np.array([[0, dx0, 0], [0, 0, 1]]), rel=1e-12)
+    r = Homotopy(Q, cache_dir=kernel_cache).solve(p, ([-10, -10], [10, 10]))
+    assert r.exact
+    z = np.asarray(r.shooting.trajectory(r.solution.v, n_points=5)["z"])
+    assert z[0, :2] == pytest.approx([x0, -0.4], rel=1e-12)
+    assert z[-1, :2] == pytest.approx([0, 0], abs=1e-10)
