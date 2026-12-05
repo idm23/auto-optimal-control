@@ -929,10 +929,25 @@ def _singular_arc(problem, H, law, costates, sw):
 
 def bang_bang_controls(problem):
     """The controls the Hamiltonian is linear in, on a :class:`Box`: the control law alone."""
+    if not any(isinstance(cs, Box) for cs in problem.control_sets):
+        return ()
     taken = {s.name for s in (problem.time, *problem.states, *problem.controls, *problem.params)}
     costates = tuple(_new_symbol(f"lam_{s.name}", taken, real=True) for s in problem.states)
     H = problem.running_cost + sp.Add(*[l * f for l, f in zip(costates, problem.dynamics)])
     return tuple(sw.control for sw in _control_law(problem, H)[1])
+
+
+def substitute_law(expr, law):
+    """``expr`` with the controls replaced by their laws, as ``expr.subs(law)`` gives it
+    (a law may hold a control eliminated after it), by structural replacement: ``subs``
+    tries every subexpression against every key, which on a problem with many controls
+    and large laws costs minutes."""
+    controls = set(law)
+    for _ in range(len(law) + 1):
+        if not expr.free_symbols & controls:
+            return expr
+        expr = expr.xreplace(law)
+    return expr.subs(law)
 
 
 def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABOVE_OPS,
@@ -964,8 +979,8 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
 
     # dH/dx with the controls still symbolic, then u* substituted: correct
     # for interior, saturated and bang-bang controls alike.
-    state_dynamics = tuple(_simplified(f.subs(law)) for f in problem.dynamics)
-    costate_dynamics = tuple(_simplified(-sp.diff(H, s).subs(law)) for s in problem.states)
+    state_dynamics = tuple(_simplified(substitute_law(f, law)) for f in problem.dynamics)
+    costate_dynamics = tuple(_simplified(-substitute_law(sp.diff(H, s), law)) for s in problem.states)
 
     # Path-constraint penalties depend on the state only, so they leave the
     # control law alone and add w max(0, g) dg/dx to -lambda'.

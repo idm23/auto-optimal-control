@@ -67,6 +67,7 @@ import sympy as sp
 from sympy.printing.c import C99CodePrinter
 
 from auto_optimal_control.functions import greater, lesser
+from auto_optimal_control.pontryagin import substitute_law
 from auto_optimal_control.riding import riding_kernels
 from hybrid_variational_compiler import Graph, Unsupported, cgen
 from hybrid_variational_compiler.symbolic import OUTLINED_PREFIX, Outlined
@@ -340,8 +341,8 @@ def _arc_dynamics(pmp, flags):
     :func:`_arc_costate_rates`, or :class:`_ArcGraph`'s.
     """
     law = {u: _smooth(e) for u, e in zip(pmp.control_law, _arc_laws(pmp, flags))}
-    xdot = [f.subs(law) for f in pmp.problem.dynamics]
-    cost = pmp.problem.running_cost.subs(law) + pmp.barrier
+    xdot = [substitute_law(f, law) for f in pmp.problem.dynamics]
+    cost = substitute_law(pmp.problem.running_cost, law) + pmp.barrier
     for flag, c in _arc_penalties(pmp, flags):
         cost += flag * c.penalty / 2 * c.expr ** 2
     return [_smooth(e) for e in xdot], _smooth(cost)
@@ -351,7 +352,7 @@ def _arc_costate_rates(pmp, flags):
     """``-dH/dx`` at the arc's laws, in SymPy (where :class:`_ArcGraph` cannot record ``H``)."""
     law = {u: _smooth(e) for u, e in zip(pmp.control_law, _arc_laws(pmp, flags))}
     H = pmp.hamiltonian_full - pmp.penalty      # the penalty is added per arc below
-    lamdot = [-sp.diff(H, x).subs(law) for x in pmp.states]
+    lamdot = [-substitute_law(sp.diff(H, x), law) for x in pmp.states]
     for flag, c in _arc_penalties(pmp, flags):
         lamdot = [e - flag * c.penalty * c.expr * sp.diff(c.expr, x)
                   for e, x in zip(lamdot, pmp.states)]
