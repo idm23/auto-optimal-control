@@ -651,6 +651,34 @@ sol = shoot.solve(v)            # h(t_f) = 1.01283692, t_f = 0.19885626
 form, and Goddard's rocket, with and without the dynamic-pressure limit,
 against the literature (below).
 
+## Orbit transfers through their average
+
+`averaged.averaged_transfer()` poses the transfer of `orbits.low_thrust_transfer()`, with
+the same arguments and parameters, in mean elements: `p, f, g, h, k`, the mean longitude
+and the mass, their rates averaged over a revolution with every force where and when the
+orbit passes (the first-order average of the semianalytic satellite theory). The control
+goes inside the average, one thrust direction (and throttle) per quadrature node, so
+minimizing the Hamiltonian node by node gives the averaged Hamiltonian of Geffroy &
+Epenoy (lemma AV in `docs/notes/lemma_register.md`). The drift is one compiled
+quadrature per rate (hybrid-variational-compiler 0.4.0); the nodes sit at fixed
+eccentric longitudes, so a force that does not depend on the time leaves the rates free
+of the mean longitude and the integration takes long steps (146 right-hand sides with
+the STM for a day's raise at eight nodes, against 8702 for the osculating problem).
+
+`averaged.through_average(exact, averaged, params, costates, final_time)` solves the
+averaged problem from the costate draws and then the osculating one from its answer.
+On the 400 to 550 km raise at 53° under J2 (`benchmarks/full_force_raise.py --averaged 8`):
+
+| | minimum time | minimum fuel (1.5 times the minimum time) |
+|---|---|---|
+| osculating problem from the draws | 154 s, `t_f` 110.75 | 63 s |
+| through the average | **19 s, `t_f` 104.43** | 92 s, the same extremal |
+
+In minimum time the averaged answer (`t_f` 103.31, Edelbaum's 103.5) leads the
+osculating solve to an extremal 5.7% faster than the one the draws find. In minimum fuel
+the averaged throttles stop at their smoothed answer, which seeds the osculating
+problem's own smoothing; the route is slower than the draws there.
+
 ## What `derive` produces
 
 `derive(problem)` returns a `PontryaginSystem`:
