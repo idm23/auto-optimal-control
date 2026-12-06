@@ -100,7 +100,7 @@ class _NodeRates:
     (the control matrix), each force at the point's time: ``t`` plus the mean longitude's
     offset from ``lam``, wrapped to within half a period."""
 
-    def __init__(self, zonal_degree, perturbation):
+    def __init__(self, zonal_degree, perturbation, graph=None):
         self.t = t = sp.Symbol("t", real=True)
         p = sp.Symbol("p", positive=True)
         f, g, h, k, lam = sp.symbols("f g h k lam", real=True)
@@ -109,7 +109,8 @@ class _NodeRates:
         self.w = sp.Symbol("w", real=True)
         self.J = J = {n: sp.Symbol(f"J_{n}", real=True) for n in range(2, zonal_degree + 1)}
         self.perturbation = perturbation
-        self.graph = G = perturbation.graph if perturbation is not None else hvc.Graph()
+        self.graph = G = (perturbation.graph if perturbation is not None
+                          else graph if graph is not None else hvc.Graph())
         gravity = Gravity(1, 1 if J else None, J)
         self._Ls, self._Ks = Ls, Ks = sp.Symbol("_L", real=True), sp.Symbol("_K", real=True)
         drift, self.matrix = _gauss(gravity, (p, f, g, h, k, Ls, Ks), sp.symbols("_D_r _D_t _D_n", real=True))
@@ -243,7 +244,8 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     return problem
 
 
-def mean_elements(elements, time, m=1, *, zonal_degree=2, perturbation=None, w=1, nodes=24):
+def mean_elements(elements, time, m=1, *, zonal_degree=2, perturbation=None, w=1, nodes=24, zonal=None,
+                  graph=None):
     """The mean ``p, f, g, h, k`` of the osculating modified equinoctial elements
     ``elements`` (``p .. L``) at ``time``, to first order: ``x - eta(x)``, where ``eta`` is
     the short-periodic part, the zero-mean (over the revolution, in time) antiderivative of
@@ -252,11 +254,13 @@ def mean_elements(elements, time, m=1, *, zonal_degree=2, perturbation=None, w=1
     perturbation's weight; the zonal ``J_n`` as symbols), standing for steps of a graph:
     ``nodes`` points per revolution for the averages and Gauss-Legendre points for the
     antiderivative. With the problem's own zonal terms and ``perturbation`` as in
-    :func:`averaged_transfer`."""
-    return _mean_elements(_NodeRates(zonal_degree, perturbation), elements, time, m, w, nodes)
+    :func:`averaged_transfer`; ``zonal`` maps degrees ``n`` to expressions to use for the
+    ``J_n`` in place of their symbols. Without a perturbation the steps go on ``graph`` if
+    given (a problem's kernels take one graph)."""
+    return _mean_elements(_NodeRates(zonal_degree, perturbation, graph), elements, time, m, w, nodes, zonal)
 
 
-def _mean_elements(R, elements, time, m, w, nodes):
+def _mean_elements(R, elements, time, m, w, nodes, zonal=None):
     G = R.graph
     p, f, g, h, k, lam = R.elements
     n = G.from_sympy(R.n)
@@ -294,7 +298,8 @@ def _mean_elements(R, elements, time, m, w, nodes):
     es, ec = f * sp.sin(Lq) - g * sp.cos(Lq), f * sp.cos(Lq) + g * sp.sin(Lq)
     out = G.substitute(out, {K0s.name: G.from_sympy(Lq - 2 * sp.atan(es / (1 + sp.sqrt(1 - f ** 2 - g ** 2) + ec)))})
     po, fo, go, ho, ko, Lo = elements
-    symbols = {**R.symbols, "p": po, "f": fo, "g": go, "h": ho, "k": ko, _TIME: time, "m": m, "w": w, _TRUE: Lo}
+    symbols = {**R.symbols, "p": po, "f": fo, "g": go, "h": ho, "k": ko, _TIME: time, "m": m, "w": w, _TRUE: Lo,
+               **{str(R.J[n]): v for n, v in (zonal or {}).items()}}
     return [x - G.outlined(e, symbols) for x, e in zip(elements[:5], out)]
 
 

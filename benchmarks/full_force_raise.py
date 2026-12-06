@@ -90,7 +90,7 @@ def case(objective, tf=None):
 
 
 def homotopy(objective, cache, perturbation=None, averaged=None, target="osculating"):
-    """The solver of the transfer to an ``"osculating"`` or ``"mean"`` target; with
+    """The solver of the transfer to an ``"osculating"``, ``"mean"`` or ``"zonal_mean"`` target; with
     ``averaged`` (a node count), of its averaged problem in mean elements
     (:func:`auto_optimal_control.averaged.averaged_transfer`)."""
     if averaged:
@@ -272,10 +272,13 @@ def resolve(objective, r, c, Q, frame, cache, target="osculating"):
     tf = c["final_time"][1] if objective == "time" else c["params"][-1]
     pert = orbit_forces.perturbation(resolve_forces(), Epoch.from_utc(*EPOCH), 1.05 * tf * UNITS.time, UNITS,
                                      rotation=Q, name=f"ffr_all_{frame}")
-    h = homotopy(objective, cache, perturbation=pert, target=target)
-    start = types.SimpleNamespace(exact=True, solution=r.solution, params=[*c["params"], 0.0],
+    # a mean target stays J2's (the conventional mean): the field's other short-period
+    # terms, its eclipses and its atmosphere's tables would make the target rough
+    zonal = [c["params"][2]] if target == "mean" else []
+    h = homotopy(objective, cache, perturbation=pert, target="zonal_mean" if target == "mean" else target)
+    start = types.SimpleNamespace(exact=True, solution=r.solution, params=[*c["params"], 0.0, *zonal],
                                   arcs=r.arcs, objective=r.objective)
-    full = [*c["params"], 1.0]
+    full = [*c["params"], 1.0, *zonal]
     full[2] = 0.0                                          # J_2: the field has it
     t0 = time.time()
     out = h.solve(full, c["costates"], c["final_time"], start=start, start_only=True)

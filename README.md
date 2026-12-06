@@ -697,6 +697,13 @@ the averaged problem from the start's mean elements too:
 
 The averaged throttles converge slowly, so minimum fuel solves from the draws.
 
+`target="zonal_mean"` takes the mean of the zonal terms alone, the conventional mean
+elements, with their own parameters `Jbar_n`. The raise's re-solve under the full forces
+moves `J_2` into the field, so this target stays fixed and smooth while it runs. A mean of every
+force carries the eclipses, the atmosphere's tables and the field's high harmonics into
+the target: there Newton's residual stops near 1e-6, against about 1e-10 for the zonal
+mean.
+
 ## What `derive` produces
 
 `derive(problem)` returns a `PontryaginSystem`:

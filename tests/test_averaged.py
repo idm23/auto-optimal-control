@@ -221,6 +221,33 @@ def test_a_mean_target_constrains_the_mean_elements():
         low_thrust_transfer(target="apoapsis")
 
 
+def test_a_zonal_mean_target_holds_still_under_a_continuation(kernel_cache):
+    """target="zonal_mean": J2's mean (A5) with its own Jbar_2, last among the params; with
+    J_2 handed to a perturbation (J_2 = 0, w = 1) it is the mean target of J_2 alone. It
+    goes on the perturbation's graph: the kernels build."""
+    from analytical_astro_prop.forces import Gravity, SympyForce
+    from hybrid_variational_compiler import Outlined
+    from auto_optimal_control import orbit_forces
+    from auto_optimal_control.build import build_kernels
+    from auto_optimal_control.orbits import low_thrust_transfer
+    rough = low_thrust_transfer(objective="time", free_node=True, target="mean")
+    j2 = Gravity(EARTH.mu, EARTH.radius, {2: J2})
+    pert = orbit_forces.perturbation([SympyForce(lambda t, r, v: j2.perturbation(r))], None, 0.0,
+                                     CanonicalUnits.of(EARTH), name="test_zmean_j2")
+    prob = low_thrust_transfer(objective="time", free_node=True, target="zonal_mean", perturbation=pert)
+    assert "_zonal_mean_target" in prob.name
+    assert [str(s) for s in prob.params[-2:]] == ["w", "Jbar_2"]
+
+    def evaluate(exprs, vals):
+        G = next(iter(sp.Add(*exprs).atoms(Outlined))).graph
+        return G.evaluate([G.from_sympy(e) for e in exprs], vals)
+    vals = {"p": 1.08, "f": 0.01, "g": -0.02, "h": 0.4, "k": 0.1, "L": 2.0, "t": 0.3, "m": 0.9,
+            "p_f": 1.07, "f_f": 0.0, "g_f": 0.0, "h_f": 0.45, "k_f": 0.0}
+    got = evaluate(prob.terminal_constraints, {**vals, "J_2": 0.0, "w": 1.0, "Jbar_2": J2})
+    assert got == pytest.approx(evaluate(rough.terminal_constraints, {**vals, "J_2": J2}), rel=1e-13, abs=1e-15)
+    build_kernels(derive(prob), cache_dir=kernel_cache)
+
+
 def test_a_mean_start_is_the_starts_mean_elements():
     """start="mean": the averaged transfer starts from x0 - eta(x0) (A5), on its own graph."""
     from hybrid_variational_compiler import Outlined

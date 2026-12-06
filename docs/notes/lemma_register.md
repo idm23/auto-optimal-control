@@ -2199,7 +2199,13 @@ $D_j = 1 - f\cos K_j - g\sin K_j$.
    The integrand of $H$ is smooth but not periodic in $s$: Gauss-Legendre points, spectral.
    `averaged.mean_elements` gives $x - \eta(x)$; against the mean of a J2 flight over the
    revolution centred on now its error is under $10^{-3}$ of each element's short-period
-   swing (the second order).
+   swing (the second order). The map is as smooth in $x$ as the forces are along the
+   orbit: a force with a kink in position (an eclipse's edge, an atmosphere's table)
+   moves a quadrature point across it as $x$ moves, so $\eta$ has a kink too; and a
+   field's terms above the rule's degree in $K$ alias. A target in such a mean is rough
+   at the solver's tolerance, so a target held through a continuation uses the zonal
+   terms alone (`target="zonal_mean"`, the conventional mean elements, with their own
+   $\bar J_n$): smooth, and fixed while $J_n$ and $w$ move.
 
 *Consequences.* The maximum principle of the averaged problem is the canonical system of
 the quadrature of the averaged Hamiltonian, with no change to `pontryagin.derive`. As
@@ -2218,7 +2224,9 @@ order in the node spacing times that change.
 extremal's costates and final time as the osculating transfer's first draw (the mean
 longitude's costate for the true longitude's), and `averaged.through_average` runs both.
 `orbits.low_thrust_transfer(target="mean")` targets $x - \eta(x)$ (A5), and
-`averaged_transfer(start="mean")` starts from $x_0 - \eta(x_0)$: both ends in mean elements. Tests:
+`averaged_transfer(start="mean")` starts from $x_0 - \eta(x_0)$: both ends in mean elements;
+`target="zonal_mean"` holds the zonal terms' mean through the raise's continuation to the
+full forces. Tests:
 `tests/test_averaged.py` (A1-A3 against Kepler's equation and the osculating
 equations, A4 on the derived control law, A5 against a J2 flight's window mean).
 
