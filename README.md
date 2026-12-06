@@ -678,10 +678,31 @@ In minimum time the averaged answer (`t_f` 103.31, Edelbaum's 103.5) leads the
 osculating solve to an extremal 5.7% faster than the one the draws find. Both meet the
 target's osculating elements; they arrive at opposite phases of J2's short-period swing in
 the semi-major axis, the faster one with a mean of 544.9 km against 552.2 km, which is
-where most of its time is saved. An osculating target rewards arriving on that swing;
-targeting mean elements is the next step. In minimum fuel the averaged throttles stop at
-their smoothed answer, which seeds the osculating problem's own smoothing; the route is
-slower than the draws there.
+where most of its time is saved. An osculating target rewards arriving on that swing.
+In minimum fuel the averaged throttles stop at their smoothed answer, which seeds the
+osculating problem's own smoothing; the route is slower than the draws there.
+
+`low_thrust_transfer(target="mean")` targets the final elements' mean instead, to first
+order: `x - eta(x)`, `eta` the short-periodic part of the zonal terms and the
+perturbation (`averaged.mean_elements`, lemma AV's A5; one Gauss-Legendre quadrature for
+the zero-mean antiderivative). The orbit the spacecraft is left on is then the target, and
+the draws and the average find the same extremal. `averaged_transfer(start="mean")` starts
+the averaged problem from the start's mean elements too:
+
+| mean target | minimum time | minimum fuel (1.5 times the minimum time) |
+|---|---|---|
+| from the draws | 73 s, `t_f` 108.52 | 96 s |
+| through the average, osculating start | 21 s, the same | 115 s, the same |
+| through the average, mean start | **8.8 s**, the same | 431 s, the same |
+
+The averaged throttles converge slowly, so minimum fuel solves from the draws.
+
+`target="zonal_mean"` takes the mean of the zonal terms alone, the conventional mean
+elements, with their own parameters `Jbar_n`. The raise's re-solve under the full forces
+moves `J_2` into the field, so this target stays fixed and smooth while it runs. A mean of every
+force carries the eclipses, the atmosphere's tables and the field's high harmonics into
+the target: there Newton's residual stops near 1e-6, against about 1e-10 for the zonal
+mean.
 
 ## What `derive` produces
 

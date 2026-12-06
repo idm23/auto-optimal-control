@@ -33,7 +33,7 @@ ELEMENTS = ("p", "f", "g", "h", "k", "L")
 
 
 def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, perturbation=None,
-                        name=None):
+                        target="osculating", name=None):
     """A low-thrust orbit transfer.
 
     ``objective`` is ``"time"`` (thrust always on at ``T_max``, minimize ``t_f``) or
@@ -50,6 +50,17 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
     ``m`` in units of the initial mass. Its ``name`` attribute, if any, names the
     problem's kernels with it, and its ``kinks`` method, if any (the time and the
     elements), gives the problem's kinks.
+
+    ``target`` is ``"osculating"`` (the final elements are the target's) or ``"mean"``:
+    the final elements' mean, to first order in the forces
+    (:func:`auto_optimal_control.averaged.mean_elements`, of the zonal terms and the
+    perturbation, which then must come from
+    :func:`auto_optimal_control.orbit_forces.perturbation`), are the target's: the orbit
+    the spacecraft is left on, not the point it arrives at. ``"zonal_mean"`` takes the mean
+    of the zonal terms alone (the conventional mean elements), with their own parameters
+    ``Jbar_2 .. Jbar_degree``, last: the target then stays put, and smooth, while a
+    continuation moves ``J_n`` and ``w`` (a perturbation's field may hold the zonal terms),
+    and the forces' kinks (eclipses, the atmosphere's tables) stay out of it.
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
@@ -87,12 +98,32 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
     name = name or f"low_thrust_{objective}" + (f"_j{zonal_degree}" if J else "_two_body")
     if perturbation is not None and name is not None:
         name += "_" + getattr(perturbation, "name", "perturbed")
+    if target not in ("osculating", "mean", "zonal_mean"):
+        raise ValueError(f"target is 'osculating', 'mean' or 'zonal_mean', not {target!r}")
+    final = (p, f, g, h, k)
+    if target == "mean":
+        from auto_optimal_control.averaged import mean_elements
+        final = mean_elements((p, f, g, h, k, L), t, m, zonal_degree=zonal_degree, perturbation=perturbation,
+                              w=sp.Symbol("w", real=True))
+        name += "_mean_target"
+    elif target == "zonal_mean":
+        from auto_optimal_control.averaged import mean_elements
+        Jbar = {n: sp.Symbol(f"Jbar_{n}", real=True) for n in J}
+        params.extend(Jbar.values())
+        final = mean_elements((p, f, g, h, k, L), t, m, zonal_degree=zonal_degree, zonal=Jbar,
+                              graph=getattr(perturbation, "graph", None))
+        name += "_zonal_mean_target"
     if free_node:
         name += "_free_node"
-        final_state = dict(zip((p, f, g), xf[:3]))
-        terminal = [h ** 2 + k ** 2 - (xf[3] ** 2 + xf[4] ** 2)]
+        terminal = [final[3] ** 2 + final[4] ** 2 - (xf[3] ** 2 + xf[4] ** 2)]
+        pairs = zip(final[:3], xf[:3])
     else:
-        final_state, terminal = dict(zip((p, f, g, h, k), xf)), []
+        terminal, pairs = [], zip(final, xf)
+    if target != "osculating":
+        final_state = {}
+        terminal = [e - v for e, v in pairs] + terminal
+    else:
+        final_state = dict(pairs)
     return OptimalControlProblem(
         name=name, time=t, states=[p, f, g, h, k, L, m], controls=controls, params=params,
         dynamics=[*rates, -T * throttle / c], running_cost=cost,

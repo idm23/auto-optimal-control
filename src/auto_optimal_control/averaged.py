@@ -50,6 +50,7 @@ MEAN_ELEMENTS = ("p", "f", "g", "h", "k", "lam")
 _S = "_average_s"                       # the quadrature's input: the offset in eccentric longitude
 _TIME = "_transfer_time"                # the transfer's time on the graph (as in orbit_forces)
 _TIME_SYMBOL = sp.Symbol(_TIME, real=True)
+_TRUE = "_true_longitude"               # a point's true longitude, for its mean elements
 
 
 def true_longitude(K, f, g):
@@ -92,8 +93,63 @@ def _gauss(gravity, mee, D):
     return [r.subs(zero) for r in rates], [[sp.diff(r, d) for d in D] for r in rates]
 
 
+class _NodeRates:
+    """The rates of the elements at a point of the orbit given by its eccentric longitude,
+    on a graph (the perturbation's, if any): Gauss's equations for ``p .. k`` and the mean
+    longitude's rate beyond ``n``, without thrust (the drift) and per unit acceleration
+    (the control matrix), each force at the point's time: ``t`` plus the mean longitude's
+    offset from ``lam``, wrapped to within half a period."""
+
+    def __init__(self, zonal_degree, perturbation, graph=None):
+        self.t = t = sp.Symbol("t", real=True)
+        p = sp.Symbol("p", positive=True)
+        f, g, h, k, lam = sp.symbols("f g h k lam", real=True)
+        self.elements = (p, f, g, h, k, lam)
+        self.m = m = sp.Symbol("m", positive=True)
+        self.w = sp.Symbol("w", real=True)
+        self.J = J = {n: sp.Symbol(f"J_{n}", real=True) for n in range(2, zonal_degree + 1)}
+        self.perturbation = perturbation
+        self.graph = G = (perturbation.graph if perturbation is not None
+                          else graph if graph is not None else hvc.Graph())
+        gravity = Gravity(1, 1 if J else None, J)
+        self._Ls, self._Ks = Ls, Ks = sp.Symbol("_L", real=True), sp.Symbol("_K", real=True)
+        drift, self.matrix = _gauss(gravity, (p, f, g, h, k, Ls, Ks), sp.symbols("_D_r _D_t _D_n", real=True))
+        self.n = n = sp.sqrt((1 - f ** 2 - g ** 2) ** 3 / p ** 3)
+        # recorded once, in the longitudes' own inputs; each node substitutes its own
+        self._recorded = ([G.from_sympy(r) for r in drift] + [G.from_sympy(e) for row in self.matrix for e in row]
+                          + [G.from_sympy(1 - f * sp.cos(Ks) - g * sp.sin(Ks))])
+        self._true_L = G.from_sympy(true_longitude(Ks, f, g))
+        if perturbation is not None:
+            # within half a period of now: the mean longitude's offset, wrapped
+            ahead = Ks - f * sp.sin(Ks) + g * sp.cos(Ks) - lam
+            self._when = G.from_sympy(_TIME_SYMBOL + sp.atan2(sp.sin(ahead), sp.cos(ahead)) / n)
+        self.symbols = {"p": p, "f": f, "g": g, "h": h, "k": k, "lam": lam, "m": m, "w": self.w, _TIME: t,
+                        **{str(s): s for s in J.values()}}
+
+    def at_node(self, K):
+        """The graph steps at eccentric longitude ``K`` (a step): the weight ``D(K)``,
+        the six drift rates and the 6 x 3 control matrix."""
+        G = self.graph
+        (L,) = G.substitute([self._true_L], {self._Ks.name: K})
+        out = G.substitute(self._recorded, {self._Ls.name: L, self._Ks.name: K})
+        rates, weight = out[:6], out[-1]
+        matrix = [out[6 + 3 * i: 9 + 3 * i] for i in range(6)]
+        if self.perturbation is not None:
+            (when,) = G.substitute([self._when], {self._Ks.name: K})
+            steps = G.substitute(list(self.perturbation.steps), {"L": L, _TIME: when})
+            acc = steps[:3]
+            if len(steps) > 3:
+                inv_m = G.from_sympy(1 / self.m)
+                acc = [G.add(a, G.mul(inv_m, b)) for a, b in zip(acc, steps[3:])]
+            wv = G.input("w")
+            for i in range(6):
+                for j in range(3):
+                    rates[i] = G.add(rates[i], G.mul(matrix[i][j], G.mul(wv, acc[j])))
+        return weight, rates, matrix
+
+
 def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, perturbation=None, nodes=16,
-                      name=None):
+                      start="osculating", name=None):
     """The transfer of :func:`~auto_optimal_control.orbits.low_thrust_transfer`, with the
     same arguments and parameters, in mean elements averaged over ``nodes`` evenly
     spaced points per revolution.
@@ -112,12 +168,10 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
-    t = sp.Symbol("t", real=True)
-    p = sp.Symbol("p", positive=True)
-    f, g, h, k, lam = sp.symbols("f g h k lam", real=True)
-    m = sp.Symbol("m", positive=True)
+    R = _NodeRates(zonal_degree, perturbation)
+    G, at_node, B, n, J = R.graph, R.at_node, R.matrix, R.n, R.J
+    t, (p, f, g, h, k, lam), m, w = R.t, R.elements, R.m, R.w
     T, c = sp.symbols("T_max c", positive=True)
-    J = {n: sp.Symbol(f"J_{n}", real=True) for n in range(2, zonal_degree + 1)}
     x0 = sp.symbols("p_0 f_0 g_0 h_0 k_0 L_0", real=True)
     xf = sp.symbols("p_f f_f g_f h_f k_f", real=True)
     params = [T, c, *J.values(), *x0, *xf]
@@ -125,49 +179,14 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     if fuel:
         tf = sp.Symbol("t_f", positive=True)
         params.append(tf)
-    w = sp.Symbol("w", real=True)
     if perturbation is not None:
         params.append(w)
-    G = perturbation.graph if perturbation is not None else hvc.Graph()
-    gravity = Gravity(1, 1 if J else None, J)
-    Ls, Ks = sp.Symbol("_L", real=True), sp.Symbol("_K", real=True)
-    Ds = sp.symbols("_D_r _D_t _D_n", real=True)
-    drift, B = _gauss(gravity, (p, f, g, h, k, Ls, Ks), Ds)
-    n = sp.sqrt((1 - f ** 2 - g ** 2) ** 3 / p ** 3)
-
-    # recorded once, in the longitudes' own inputs; each node substitutes its own
-    recorded = [G.from_sympy(r) for r in drift] + [G.from_sympy(e) for row in B for e in row]
-    recorded.append(G.from_sympy(1 - f * sp.cos(Ks) - g * sp.sin(Ks)))
-    true_L = G.from_sympy(true_longitude(Ks, f, g))
-
-    def at_node(K):
-        """The graph steps of a node at eccentric longitude ``K`` (a step): its weight
-        ``D(K)``, its drift and its control matrix."""
-        (L,) = G.substitute([true_L], {Ks.name: K})
-        out = G.substitute(recorded, {Ls.name: L, Ks.name: K})
-        rates, weight = out[:6], out[-1]
-        matrix = [out[6 + 3 * i: 9 + 3 * i] for i in range(6)]
-        if perturbation is not None:
-            # within half a period of now: the mean longitude's offset, wrapped
-            ahead = Ks - f * sp.sin(Ks) + g * sp.cos(Ks) - lam
-            when = G.from_sympy(_TIME_SYMBOL + sp.atan2(sp.sin(ahead), sp.cos(ahead)) / n, symbols={Ks: K})
-            steps = G.substitute(list(perturbation.steps), {"L": L, _TIME: when})
-            acc = steps[:3]
-            if len(steps) > 3:
-                inv_m = G.from_sympy(1 / m)
-                acc = [G.add(a, G.mul(inv_m, b)) for a, b in zip(acc, steps[3:])]
-            wv = G.input("w")
-            for i in range(6):
-                for j in range(3):
-                    rates[i] = G.add(rates[i], G.mul(matrix[i][j], G.mul(wv, acc[j])))
-        return weight, rates, matrix
 
     N = int(nodes)
     s_nodes, s_weights = [-math.pi + 2 * math.pi * (j + 0.5) / N for j in range(N)], [1.0 / N] * N
     weight, rates, _ = at_node(G.input(_S))
     averages = [G.quadrature(G.mul(weight, r), _S, s_nodes, s_weights) for r in rates]
-    symbols = {"p": p, "f": f, "g": g, "h": h, "k": k, "lam": lam, "m": m, "w": w, _TIME: t,
-               **{str(s): s for s in J.values()}}
+    symbols = R.symbols
     dynamics = [G.outlined(a, symbols) for a in averages]
     dynamics[5] = dynamics[5] + n
     controls, sets = [], []
@@ -205,6 +224,13 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     es, ec = f0 * sp.sin(L0) - g0 * sp.cos(L0), f0 * sp.cos(L0) + g0 * sp.sin(L0)
     K0 = L0 - 2 * sp.atan(es / (1 + sp.sqrt(1 - f0 ** 2 - g0 ** 2) + ec))
     lam0 = K0 - f0 * sp.sin(K0) + g0 * sp.cos(K0)
+    # the start's own elements, or their mean (A5): both ends of the transfer in mean elements
+    if start not in ("osculating", "mean"):
+        raise ValueError(f"start is 'osculating' or 'mean', not {start!r}")
+    first = list(x0[:5])
+    if start == "mean":
+        first = _mean_elements(R, x0, 0, 1, w, nodes=max(N, 24))
+        name += "_mean_start"
     # with a perturbation, each node's time wraps once a revolution: a kink
     kinks = []
     if perturbation is not None:
@@ -212,10 +238,69 @@ def averaged_transfer(*, objective="time", zonal_degree=2, free_node=False, pert
     problem = OptimalControlProblem(
         name=name, time=t, states=[p, f, g, h, k, lam, m], controls=controls, params=params,
         dynamics=[*dynamics, mass_rate], running_cost=cost,
-        initial_state=[*x0[:5], lam0, 1], final_state=final_state, terminal_constraints=terminal,
+        initial_state=[*first, lam0, 1], final_state=final_state, terminal_constraints=terminal,
         final_time=tf if fuel else None, control_sets=sets, kinks=kinks)
     problem.graph = G
     return problem
+
+
+def mean_elements(elements, time, m=1, *, zonal_degree=2, perturbation=None, w=1, nodes=24, zonal=None,
+                  graph=None):
+    """The mean ``p, f, g, h, k`` of the osculating modified equinoctial elements
+    ``elements`` (``p .. L``) at ``time``, to first order: ``x - eta(x)``, where ``eta`` is
+    the short-periodic part, the zero-mean (over the revolution, in time) antiderivative of
+    the forces' rates less their average, divided by ``n`` (lemma AV, A5). SymPy
+    expressions of their arguments (``m``, the mass, for forces on the surface; ``w``, a
+    perturbation's weight; the zonal ``J_n`` as symbols), standing for steps of a graph:
+    ``nodes`` points per revolution for the averages and Gauss-Legendre points for the
+    antiderivative. With the problem's own zonal terms and ``perturbation`` as in
+    :func:`averaged_transfer`; ``zonal`` maps degrees ``n`` to expressions to use for the
+    ``J_n`` in place of their symbols. Without a perturbation the steps go on ``graph`` if
+    given (a problem's kernels take one graph)."""
+    return _mean_elements(_NodeRates(zonal_degree, perturbation, graph), elements, time, m, w, nodes, zonal)
+
+
+def _mean_elements(R, elements, time, m, w, nodes, zonal=None):
+    G = R.graph
+    p, f, g, h, k, lam = R.elements
+    n = G.from_sympy(R.n)
+    K0s = sp.Symbol("_K0", real=True)
+    K0 = G.input(K0s.name)
+    N = int(nodes)
+    trap = [-math.pi + 2 * math.pi * (j + 0.5) / N for j in range(N)], [1.0 / N] * N
+    D, F, _ = R.at_node(G.input(_S))
+    means = [G.quadrature(G.mul(D, r), _S, *trap) for r in F[:5]]
+    # h_i(K) = (F_i(K) - mean_i) D(K) / n: d eta_i / dK, zero mean in K
+    def slope(i, D, F):
+        return G.div(G.mul(G.sub(F[i], means[i]), D), n)
+    cosK, sinK = G.unary("cos", G.input(_S)), G.unary("sin", G.input(_S))
+    xs, ws = np.polynomial.legendre.leggauss(N)
+    gl = (list(math.pi * (xs + 1)), list(ws / 2))             # s in [0, 2 pi], mean weights
+    ETA = "_eta_s"
+    Dw, Fw, _ = R.at_node(G.add(K0, G.input(ETA)))
+    fv, gv = G.input("f"), G.input("g")
+    out = []
+    for i in range(5):
+        # the zero-mean antiderivative in K: mean over s of (s - pi) h(K0 + s)
+        H = G.quadrature(G.mul(G.sub(G.input(ETA), G.const(math.pi)), slope(i, Dw, Fw)), ETA, *gl)
+        # zero mean in time (weight D): c = (f b1 - g a1) / 2, h's first harmonics
+        here = slope(i, D, F)
+        a1 = G.mul(G.const(2.0), G.quadrature(G.mul(here, cosK), _S, *trap))
+        b1 = G.mul(G.const(2.0), G.quadrature(G.mul(here, sinK), _S, *trap))
+        c = G.mul(G.const(0.5), G.sub(G.mul(fv, b1), G.mul(gv, a1)))
+        out.append(G.sub(H, c))
+    # the window's time: now, at the point's own mean longitude
+    lam_here = G.from_sympy(K0s - f * sp.sin(K0s) + g * sp.cos(K0s))
+    out = G.substitute(out, {"lam": lam_here})
+    # the point's eccentric longitude from its true one, on the graph: the outlined steps'
+    # arguments stay the elements themselves
+    Lq = sp.Symbol(_TRUE, real=True)
+    es, ec = f * sp.sin(Lq) - g * sp.cos(Lq), f * sp.cos(Lq) + g * sp.sin(Lq)
+    out = G.substitute(out, {K0s.name: G.from_sympy(Lq - 2 * sp.atan(es / (1 + sp.sqrt(1 - f ** 2 - g ** 2) + ec)))})
+    po, fo, go, ho, ko, Lo = elements
+    symbols = {**R.symbols, "p": po, "f": fo, "g": go, "h": ho, "k": ko, _TIME: time, "m": m, "w": w, _TRUE: Lo,
+               **{str(R.J[n]): v for n, v in (zonal or {}).items()}}
+    return [x - G.outlined(e, symbols) for x, e in zip(elements[:5], out)]
 
 
 def warm_start(result, spread=0.0):

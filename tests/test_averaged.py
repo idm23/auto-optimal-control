@@ -159,3 +159,109 @@ def test_the_warm_start_draws_the_averaged_answer_first():
     assert costates(rng) == pytest.approx(np.arange(1.0, 8.0)) and final_time(rng) == 42.0
     later = costates(rng)
     assert later != pytest.approx(np.arange(1.0, 8.0)) and later == pytest.approx(np.arange(1.0, 8.0), rel=0.6)
+
+
+@pytest.mark.parametrize("ecc", [0.001, 0.05])
+def test_mean_elements_are_the_osculating_flights_window_mean(ecc):
+    """A5: x - eta(x) against the mean of the osculating elements over the revolution
+    centred on now, flown under J2 (first order: what is left is J2 squared, against a
+    short-period swing of J2 itself)."""
+    from scipy.integrate import solve_ivp
+    from analytical_astro_prop import equinoctial
+    from analytical_astro_prop.forces import Gravity
+    from auto_optimal_control.averaged import mean_elements
+    els = sp.symbols("p f g h k L", real=True)
+    t = sp.Symbol("t", real=True)
+    mean = mean_elements(els, t, nodes=24)
+    from hybrid_variational_compiler import Outlined
+    G = next(iter(mean[0].atoms(Outlined))).graph
+    rates = sp.lambdify(els, equinoctial(Gravity(1, 1, {2: J2}), els))
+    a = 1.08
+    x = np.array([a * (1 - ecc ** 2), ecc * math.cos(0.7), ecc * math.sin(0.7), 0.42, 0.13, 1.1])
+    period = 2 * math.pi * a ** 1.5
+    ts = np.linspace(-period / 2, period / 2, 801)
+    rhs = lambda _, y: np.array(rates(*y), dtype=float)
+    fwd = solve_ivp(rhs, (0, period / 2), x, t_eval=ts[ts >= 0], rtol=1e-12, atol=1e-13).y
+    back = solve_ivp(rhs, (0, -period / 2), x, t_eval=ts[ts <= 0][::-1], rtol=1e-12, atol=1e-13).y[:, ::-1]
+    flight = np.hstack([back[:, :-1], fwd])
+    # the mean over the window by the trapezoid rule on evenly spaced times
+    window = (flight[:5, :-1].sum(axis=1) + flight[:5, 1:].sum(axis=1)) / 2 / (len(ts) - 1)
+    got = np.array(G.evaluate([G.from_sympy(e) for e in mean],
+                              {**dict(zip("pfghk", x[:5])), "L": x[5], "t": 0.0, "J_2": J2}), dtype=float)
+    swing = np.ptp(flight[:5], axis=1)
+    assert np.all(swing > 1e-5)
+    print('error / swing', np.abs(got - window) / swing, 'moved / swing', np.abs(x[:5] - window) / swing)
+    assert np.all(np.abs(got - window) < 2e-3 * swing + 1e-9)
+    assert np.abs(x[:5] - window).max() > 1e-4               # the map moved the elements
+
+
+def test_a_mean_target_constrains_the_mean_elements():
+    """target="mean": the terminal constraints are the mean elements (A5) less the target's,
+    the node's as the mean inclination's; the problem derives."""
+    from auto_optimal_control.averaged import mean_elements
+    from auto_optimal_control.orbits import low_thrust_transfer
+    prob = low_thrust_transfer(objective="time", free_node=True, target="mean")
+    assert prob.name.endswith("_mean_target_free_node")
+    assert len(prob.terminal_constraints) == 4
+    p, f, g, h, k, L, m = prob.states
+    want = mean_elements((p, f, g, h, k, L), prob.time, m)
+    from hybrid_variational_compiler import Outlined
+
+    def evaluate(exprs, vals):
+        G = next(iter(sp.Add(*exprs).atoms(Outlined))).graph
+        return G.evaluate([G.from_sympy(e) for e in exprs], vals)
+    vals = {"p": 1.08, "f": 0.01, "g": -0.02, "h": 0.4, "k": 0.1, "L": 2.0, "t": 0.0, "m": 1.0, "J_2": J2,
+            "p_f": 1.07, "f_f": 0.0, "g_f": 0.0, "h_f": 0.45, "k_f": 0.0}
+    got = evaluate(prob.terminal_constraints, vals)
+    mean = evaluate(want, vals)
+    assert got == pytest.approx([mean[0] - 1.07, mean[1], mean[2], mean[3] ** 2 + mean[4] ** 2 - 0.45 ** 2],
+                                rel=1e-13, abs=1e-15)
+    derive(prob)
+    with pytest.raises(ValueError):
+        low_thrust_transfer(target="apoapsis")
+
+
+def test_a_zonal_mean_target_holds_still_under_a_continuation(kernel_cache):
+    """target="zonal_mean": J2's mean (A5) with its own Jbar_2, last among the params; with
+    J_2 handed to a perturbation (J_2 = 0, w = 1) it is the mean target of J_2 alone. It
+    goes on the perturbation's graph: the kernels build."""
+    from analytical_astro_prop.forces import Gravity, SympyForce
+    from hybrid_variational_compiler import Outlined
+    from auto_optimal_control import orbit_forces
+    from auto_optimal_control.build import build_kernels
+    from auto_optimal_control.orbits import low_thrust_transfer
+    rough = low_thrust_transfer(objective="time", free_node=True, target="mean")
+    j2 = Gravity(EARTH.mu, EARTH.radius, {2: J2})
+    pert = orbit_forces.perturbation([SympyForce(lambda t, r, v: j2.perturbation(r))], None, 0.0,
+                                     CanonicalUnits.of(EARTH), name="test_zmean_j2")
+    prob = low_thrust_transfer(objective="time", free_node=True, target="zonal_mean", perturbation=pert)
+    assert "_zonal_mean_target" in prob.name
+    assert [str(s) for s in prob.params[-2:]] == ["w", "Jbar_2"]
+
+    def evaluate(exprs, vals):
+        G = next(iter(sp.Add(*exprs).atoms(Outlined))).graph
+        return G.evaluate([G.from_sympy(e) for e in exprs], vals)
+    vals = {"p": 1.08, "f": 0.01, "g": -0.02, "h": 0.4, "k": 0.1, "L": 2.0, "t": 0.3, "m": 0.9,
+            "p_f": 1.07, "f_f": 0.0, "g_f": 0.0, "h_f": 0.45, "k_f": 0.0}
+    got = evaluate(prob.terminal_constraints, {**vals, "J_2": 0.0, "w": 1.0, "Jbar_2": J2})
+    assert got == pytest.approx(evaluate(rough.terminal_constraints, {**vals, "J_2": J2}), rel=1e-13, abs=1e-15)
+    build_kernels(derive(prob), cache_dir=kernel_cache)
+
+
+def test_a_mean_start_is_the_starts_mean_elements():
+    """start="mean": the averaged transfer starts from x0 - eta(x0) (A5), on its own graph."""
+    from hybrid_variational_compiler import Outlined
+    from auto_optimal_control.averaged import averaged_transfer, mean_elements
+    prob = averaged_transfer(objective="time", free_node=True, nodes=8, start="mean")
+    assert "_mean_start" in prob.name
+    x0 = sp.symbols("p_0 f_0 g_0 h_0 k_0 L_0", real=True)
+    want = mean_elements(x0, 0, nodes=24)
+    vals = {"p_0": 1.06, "f_0": 0.003, "g_0": -0.001, "h_0": 0.44, "k_0": 0.02, "L_0": 0.8, "J_2": J2}
+
+    def evaluate(exprs):
+        G = next(iter(sp.Add(*exprs).atoms(Outlined))).graph
+        return G.evaluate([G.from_sympy(e) for e in exprs], vals)
+    got = evaluate([prob.initial_state[s] for s in prob.states[:5]])
+    assert got == pytest.approx(evaluate(want), rel=1e-13, abs=1e-15)
+    assert np.abs(np.array(got) - [vals[s] for s in ("p_0", "f_0", "g_0", "h_0", "k_0")]).max() > 1e-5
+    derive(prob)

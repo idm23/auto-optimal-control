@@ -30,6 +30,7 @@ import numpy as np
 import sympy as sp
 
 import fast_numerical_integration
+from hybrid_variational_compiler import Outlined
 from auto_optimal_control.codegen import c_identifier, generate_c
 from fast_numerical_integration.integrators import solve_hybrid
 
@@ -80,6 +81,40 @@ setup(
     script_args=["build_ext", "--inplace"],
 )
 '''
+
+
+def _lambdify(params, exprs):
+    """``sp.lambdify(params, exprs)`` (a list, or a tuple of lists and lists of lists), or,
+    when the expressions use graph steps (:class:`Outlined`, as a mean start's do), their
+    evaluation on that graph, the last parameters' values remembered."""
+    flat = []
+
+    def walk(e):
+        if isinstance(e, (list, tuple)):
+            return [walk(x) for x in e]
+        flat.append(sp.sympify(e))
+        return len(flat) - 1
+    shape = walk(exprs)
+    graphs = {node.graph for e in flat for node in e.atoms(Outlined)}
+    if not graphs:
+        return sp.lambdify(params, exprs, modules="numpy")
+    if len(graphs) > 1:
+        raise ValueError("the initial state's graph steps belong to more than one graph")
+    (G,) = graphs
+    ids = [G.from_sympy(e) for e in flat]
+    names = [str(q) for q in params]
+    memo = {}
+
+    def fill(node, out):
+        return [fill(x, out) for x in node] if isinstance(node, list) else out[node]
+
+    def fn(*values):
+        key = tuple(float(v) for v in values)
+        if key not in memo:
+            memo.clear()
+            memo[key] = [float(v) for v in G.evaluate(ids, dict(zip(names, key)))]
+        return fill(shape, memo[key])
+    return fn
 
 
 class BuildError(RuntimeError):
@@ -278,7 +313,7 @@ class Kernels:
             problem = self.system.problem
             exprs = [sp.sympify(problem.initial_state[s]).subs(problem.time, problem.initial_time)
                      if s in problem.initial_state else sp.nan for s in self.system.states]
-            self._initial_state_fn = sp.lambdify(list(self.system.params), exprs, modules="numpy")
+            self._initial_state_fn = _lambdify(list(self.system.params), exprs)
         values = np.asarray(params, dtype=float).reshape(-1)
         return np.array(self._initial_state_fn(*values), dtype=float).reshape(len(self.system.states))
 
@@ -296,7 +331,7 @@ class Kernels:
             tf = sp.Integer(0) if self.FREE_FINAL_TIME else sp.sympify(problem.final_time)
             exprs = ([[sp.diff(e, q) for q in ps] for e in rows], [sp.diff(t0, q) for q in ps],
                      [sp.diff(tf, q) for q in ps])
-            self._start_gradients_fn = sp.lambdify(ps, exprs, modules="numpy")
+            self._start_gradients_fn = _lambdify(ps, exprs)
         n, NP = len(self.system.states), len(self.system.params)
         values = np.asarray(params, dtype=float).reshape(-1)
         X, T0, TF = self._start_gradients_fn(*values) if NP else ([[]] * n, [], [])
