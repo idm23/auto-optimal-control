@@ -164,10 +164,10 @@ def test_regulator_exact(reg: "Kernels", duration: float, a: float) -> None:
     assert sol.v == pytest.approx([a * a, -a * a, a, duration - a], abs=1e-10)
     assert sh.cost(sol.v) == pytest.approx(2 * a ** 3 / 3, abs=1e-12)
     d = sh.diagnostics(sol.v)
-    assert d["singular_legendre"] == [(2.0, 2.0)]
-    assert d["singular_bound_violation"] == [0.0]
-    assert np.allclose(d["singular_u"][0], 0.0)
-    assert d["held_sign_violation"][0] < 1e-12
+    assert d.singular_legendre == [(2.0, 2.0)]
+    assert d.singular_bound_violation == [0.0]
+    assert np.allclose(d.singular_u[0], 0.0)
+    assert d.held_sign_violation[0] < 1e-12
     tr = sh.trajectory(sol.v)
     on = tr.singular == 0
     assert np.abs(tr.z[on, 0]).max() < 1e-12
@@ -247,10 +247,10 @@ def test_goddard_exact(god: "Kernels") -> None:
     assert traj.z[-1, 2] == pytest.approx(GODDARD[4], abs=1e-10)
     assert 0 < t_in < t_out < exact.tf
     d = sh.diagnostics(exact.v)
-    lo, hi = d["singular_u"][0]
+    lo, hi = d.singular_u[0]
     assert 0 < lo[0] < hi[0] < GODDARD[3]
-    assert d["singular_legendre"][0][0] > 0
-    assert d["held_sign_violation"][0] < 1e-10
+    assert d.singular_legendre[0][0] > 0
+    assert d.held_sign_violation[0] < 1e-10
 
 
 # -- Goddard with a dynamic-pressure limit ------------------------------------
@@ -293,10 +293,10 @@ def test_goddard_dynamic_pressure(god_q_solution: "tuple[MultiArcShooting, Shoot
     on = tr.arc == 0
     assert np.abs(q[on] - 10).max() < 1e-9
     d = sh.diagnostics(sol.v)
-    assert np.atleast_1d(pi)[0] > 0 and d["boundary_mu"][0][0] > -1e-12
-    assert d["boundary_bound_violation"] == [0.0] and d["singular_bound_violation"] == [0.0]
-    assert d["singular_legendre"][0][0] > 0
-    assert d["held_sign_violation"][0] < 1e-10
+    assert np.atleast_1d(pi)[0] > 0 and d.boundary_mu[0][0] > -1e-12
+    assert d.boundary_bound_violation == [0.0] and d.singular_bound_violation == [0.0]
+    assert d.singular_legendre[0][0] > 0
+    assert d.held_sign_violation[0] < 1e-10
 
 
 def test_joined_needs_a_boundary_arc(god: "Kernels") -> None:

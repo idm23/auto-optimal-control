@@ -774,11 +774,11 @@ def run_goddard(cache_dir: "Path | None" = None, seed: int = 0) -> list[Result]:
         d = r.shooting.diagnostics(r.solution.v)
         details = {**_details(r), "junctions": [np.round(np.atleast_1d(a[:2] if isinstance(
                        a, tuple) else a), 6).tolist() for a in r.shooting.unpack_arcs(r.solution.v)],
-                   "Legendre-Clebsch min": d["singular_legendre"][0][0]}
+                   "Legendre-Clebsch min": d.singular_legendre[0][0]}
         if q:
             assert r.solution is not None
             details["max q - q_max"] = r.solution.max_violation
-            details["mu min"] = d["boundary_mu"][0][0]
+            details["mu min"] = d.boundary_mu[0][0]
         seconds = time.perf_counter() - start
         label = ", q <= 10" if q else ""
         refs = (hq_ref, tfq_ref) if q else (h_ref, tf_ref)

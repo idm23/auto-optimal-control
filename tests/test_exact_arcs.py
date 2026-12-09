@@ -32,6 +32,7 @@ from auto_optimal_control.shooting import (
     MultiArcShooting,
     ShootingError,
     SingleShooting,
+    SolveOptions,
     arc_values,
     continuation,
     parameter_continuation,
@@ -51,7 +52,7 @@ def penalty_solution(
 ) -> "tuple[float, ShootingSolution]":
     v0 = SingleShooting(k, [first, 1.0]).solve(list(guess)).v
     path = parameter_continuation(k, [first, 1.0], "rho", np.logspace(0, np.log10(rho_max), 13),
-                                  v0, solve_options={"tol": 1e-9})
+                                  v0, solve_options=SolveOptions(tol=1e-9))
     return path[-1]
 
 
@@ -122,7 +123,7 @@ def train_smoothed(
     single = SingleShooting(k, [*TRAIN, 1.0, 1.0])
     v0 = single.solve(single.pack([-0.85, -1.5], tf=3.8)).v
     rho, pen = parameter_continuation(k, [*TRAIN, 1.0, 1.0], "rho", np.logspace(0, 1.5, 7), v0,
-                                      solve_options={"tol": 1e-9})[-1]
+                                      solve_options=SolveOptions(tol=1e-9))[-1]
     arcs = [("boundary", "v_max")]
     shoot, v = MultiArcShooting.from_penalty(k, [*TRAIN, 1.0, 0.0], arcs, pen, [*TRAIN, 1.0, rho])
     v = shoot.solve(v).v
@@ -268,10 +269,10 @@ def test_bryson_denham_boundary_arc_is_exact(
     np.testing.assert_allclose(pi, [4 / (9 * ell ** 2), 8 / (9 * ell)], rtol=1e-6)
     assert shoot.cost(sol.v) == pytest.approx(4 / (9 * ell), rel=1e-10)
     d = shoot.diagnostics(sol.v)
-    assert d["free_arc_violation"][0] < 1e-12
-    mu_lo, _mu_hi = d["boundary_mu"][0]
+    assert d.free_arc_violation[0] < 1e-12
+    mu_lo, _mu_hi = d.boundary_mu[0]
     assert mu_lo > -1e-6                     # mu >= 0 along the arc
-    np.testing.assert_allclose(d["boundary_u"][0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(d.boundary_u[0], 0.0, atol=1e-12)
 
 
 def test_bryson_denham_touch_point_is_exact(
@@ -285,7 +286,7 @@ def test_bryson_denham_touch_point_is_exact(
     assert nu == pytest.approx(9.6, rel=1e-10)
     assert shoot.cost(sol.v) == pytest.approx(2.24, rel=1e-12)
     d = shoot.diagnostics(sol.v)
-    assert d["touch_nu"][0] > 0 and d["free_arc_violation"][0] < 1e-12
+    assert d.touch_nu[0] > 0 and d.free_arc_violation[0] < 1e-12
 
 
 def test_order_one_boundary_arc_is_exact(
@@ -321,7 +322,7 @@ def test_bounded_order_one_arc_is_exact(
     np.testing.assert_allclose(tr.u[early, 0], 8.0, atol=1e-12)    # saturated
     assert np.abs(tr.u[:, 0]).max() <= 8.0 + 1e-12
     d = shoot.diagnostics(sol.v)
-    assert d["boundary_bound_violation"] == [0.0] and sol.max_violation < 1e-10
+    assert d.boundary_bound_violation == [0.0] and sol.max_violation < 1e-10
 
 
 def test_bang_bang_boundary_arc_is_exact(
@@ -341,7 +342,7 @@ def test_bang_bang_boundary_arc_is_exact(
     np.testing.assert_array_equal(u[(t > 1 + 1e-9) & (t < 3 - 1e-9)], 0.0)
     np.testing.assert_array_equal(u[t > 3 + 1e-9], -1.0)
     d = shoot.diagnostics(sol.v)
-    assert d["boundary_mu"][0][0] > -1e-12                            # mu = -lam_v >= 0
+    assert d.boundary_mu[0][0] > -1e-12                            # mu = -lam_v >= 0
     # The smoothed runs approach it: t_f = 4 + O(eps).
     eps, smooth = train_smoothed[-1]
     assert eps == pytest.approx(1e-4) and smooth.tf - 4.0 == pytest.approx(0, abs=1e-8)

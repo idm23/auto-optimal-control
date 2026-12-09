@@ -131,7 +131,7 @@ def test_arm_rides_both_joints_limits(
     assert isinstance(r.shooting, MultiArcShooting)
     assert r.solution is not None
     d = r.shooting.diagnostics(r.solution.v)
-    assert all(lo > -1e-6 * max(1, hi) for lo, hi in d["boundary_mu"])
+    assert all(lo > -1e-6 * max(1, hi) for lo, hi in d.boundary_mu)
 
 
 def test_arm_without_active_limits_is_the_quintic(arm: Homotopy) -> None:

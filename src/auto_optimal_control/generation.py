@@ -30,7 +30,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Collection, Container, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, overload
 
 import numpy as np
@@ -67,7 +67,8 @@ class RejectedError(Exception):
         self.reason = reason
 
 
-class Checks(TypedDict):
+@dataclass(frozen=True)
+class Checks:
     """What :meth:`ExtremalGenerator.check` finds of an extremal."""
 
     violation: float
@@ -75,19 +76,6 @@ class Checks(TypedDict):
     pi_min: float
     bound_violation: float
     hamiltonian: float
-
-
-class ExtremalChecks(TypedDict, total=False):
-    """An extremal's :class:`Checks` (none when it was stored without them), the limit
-    it was anchored on (None if that arc closed) and why it was truncated."""
-
-    violation: float
-    multiplier_min: float
-    pi_min: float
-    bound_violation: float
-    hamiltonian: float
-    anchored: str | None
-    truncated: str | bool
 
 
 @dataclass
@@ -99,7 +87,9 @@ class Extremal:
     per arc, in the order entered, ``(t_in, t_out, pi)``. ``junction_residual``
     is the largest junction condition (and ``H(t0)`` when the final time is
     free) left after the projection, ``cost`` the running cost, and
-    ``checks`` what :meth:`ExtremalGenerator.check` found.
+    ``checks`` what :meth:`ExtremalGenerator.check` found (None when it was stored
+    without them), ``anchored`` the limit it was anchored on (None if that arc closed
+    or it was not anchored) and ``truncated`` why it was truncated (False if not).
     """
 
     x0: NDArray[np.float64]
@@ -112,7 +102,9 @@ class Extremal:
     values: tuple[tuple[float, ...], ...]
     cost: float
     junction_residual: float
-    checks: ExtremalChecks = field(default_factory=lambda: ExtremalChecks())
+    checks: Checks | None = None
+    anchored: str | None = None
+    truncated: str | bool = False
 
     @property
     def structure(self) -> tuple[tuple[str, int], ...]:
@@ -1306,7 +1298,7 @@ class ExtremalGenerator:
         # The anchored arc, if it survived the rest of the motion (later limits can close it).
         kept = [val for (kind, cc), val in zip([a for a in ext.arcs if a[0] == "enter"], ext.values, strict=True)
                 if cc == c and abs(val[0] - t_in) < 1e-6 * span]
-        ext.checks["anchored"] = k.CONSTRAINT_NAMES[c] if kept else None
+        ext.anchored = k.CONSTRAINT_NAMES[c] if kept else None
         return ext
 
     def _birth(
@@ -1438,7 +1430,7 @@ class ExtremalGenerator:
         if not self.free_time:
             raise RejectedError("cannot truncate", "the final time is fixed")
         ext = self._finish(x0, lam0, kept, tf, err)
-        ext.checks["truncated"] = why or True
+        ext.truncated = why or True
         return ext
 
     def _finish(
@@ -1460,9 +1452,8 @@ class ExtremalGenerator:
         ext = Extremal(x0=x0.copy(), lam0=np.asarray(lam0, float).copy(), t0=self.t0, tf=tf,
                        xf=zf[:n].copy(), lamf=zf[n:].copy(), arcs=entries, values=values,
                        cost=cost, junction_residual=err)
-        checks = self.check(ext)
-        ext.checks = ExtremalChecks(**checks)
-        if checks["multiplier_min"] < -1e-8 or checks["bound_violation"] > 1e-8:
+        checks = ext.checks = self.check(ext)
+        if checks.multiplier_min < -1e-8 or checks.bound_violation > 1e-8:
             raise RejectedError("multiplier or bound", str(checks))
         return ext
 
@@ -1486,18 +1477,18 @@ class ExtremalGenerator:
         when the final time is free)."""
         shoot, v = self.shooting_of(ext)
         d = shoot.diagnostics(v, n_points or 401)
-        mus = [lo for lo, _ in d["boundary_mu"]]
-        pis = [float(np.min(pi)) for pi in d["boundary_pi"]]
+        mus = [lo for lo, _ in d.boundary_mu]
+        pis = [float(np.min(pi)) for pi in d.boundary_pi]
         tr = shoot.trajectory(v, n_points or 401)
         k, p = self.kernels, self.params
         h = []
         for ti, zi, aid in zip(tr.t, tr.z, tr.arc, strict=True):
             h.append(k.hamiltonian(ti, zi, p) if aid < 0 else k.boundary_hamiltonian(aid, ti, zi, p))
-        return {"violation": float(np.max(d["free_arc_violation"], initial=0.0)),
-                "multiplier_min": float(min(mus, default=0.0)),
-                "pi_min": float(min(pis, default=0.0)),
-                "bound_violation": float(max(d["boundary_bound_violation"], default=0.0)),
-                "hamiltonian": float(np.ptp(h)) if h else 0.0}
+        return Checks(violation=float(np.max(d.free_arc_violation, initial=0.0)),
+                      multiplier_min=float(min(mus, default=0.0)),
+                      pi_min=float(min(pis, default=0.0)),
+                      bound_violation=float(max(d.boundary_bound_violation, default=0.0)),
+                      hamiltonian=float(np.ptp(h)) if h else 0.0)
 
     def conjugate_points(
         self, ext: Extremal, n_times: int = 12,

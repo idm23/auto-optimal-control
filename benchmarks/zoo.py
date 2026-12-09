@@ -555,14 +555,14 @@ def run_case(name: str, args: argparse.Namespace) -> dict[str, Json]:
     row.update(outcome="solved", objective=float(r.objective), tf=float(r.solution.tf),
                rel=float((r.objective - case.reference) / max(abs(case.reference), 1e-12)),
                arcs=[str(a)[:80] for a in r.arcs])
-    from auto_optimal_control.conjugate import conjugate_times
+    from auto_optimal_control.conjugate import ConjugateTimes, conjugate_times
     try:
         if r.shooting is None:
             raise ValueError("the result has no shooting problem")
         rep = conjugate_times(r.shooting, r.solution.v)
         row["conjugate"] = ({"times": list(rep.times), "fixed_final_state": rep.fixed_final_state,
                              "refuted": rep.local_minimum_refuted}
-                            if rep.applies else {"skipped": rep.reason})
+                            if isinstance(rep, ConjugateTimes) else {"skipped": rep.reason})
     except Exception as exc:
         row["conjugate"] = {"error": repr(exc)[:200]}
     return row

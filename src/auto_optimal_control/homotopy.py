@@ -126,9 +126,12 @@ from auto_optimal_control.shooting import (
     ArcEntry,
     ArcTrajectory,
     ArcValues,
+    HybrBudget,
+    LmBudget,
     MultiArcOptions,
     MultiArcShooting,
     NamedEntry,
+    RootBudget,
     Sampler,
     ShootingError,
     SingleShooting,
@@ -1688,9 +1691,9 @@ class Homotopy:
         except _FAILURES:
             return "diagnostics failed"
         small = 1e-7
-        if any(nu < -small for nu in d["touch_nu"]):
+        if any(nu < -small for nu in d.touch_nu):
             return "touch jump negative"
-        if any(lo < -small * max(1.0, abs(hi)) for lo, hi in d["boundary_mu"]):
+        if any(lo < -small * max(1.0, abs(hi)) for lo, hi in d.boundary_mu):
             return "mu negative (Lemma H)"
         # Order 1: mu = int_t^{t_out} eta with eta >= 0, so mu must not rise along an arc
         # (docs/notes/structure_certificates.md, Lemma H).
@@ -1698,11 +1701,11 @@ class Homotopy:
         rising = (1, 2) if getattr(self, "order2_rise", False) else (1,)
         order1 = [q in rising for kind, _, q in shoot.arcs if kind == "boundary"]
         if any(o and rise > 1e-6 * max(1.0, abs(hi))
-               for o, rise, (_, hi) in zip(order1, d["boundary_mu_rise"], d["boundary_mu"], strict=True)):
+               for o, rise, (_, hi) in zip(order1, d.boundary_mu_rise, d.boundary_mu, strict=True)):
             return "mu rises (Lemma H)"
-        if any(lo < -small * max(1.0, abs(hi)) for lo, hi in d["singular_legendre"]):
+        if any(lo < -small * max(1.0, abs(hi)) for lo, hi in d.singular_legendre):
             return "Legendre condition"
-        if any(w > 1e-6 for w in d["held_sign_violation"].values()):
+        if any(w > 1e-6 for w in d.held_sign_violation.values()):
             return "held control sign"
         return None
 
@@ -1751,7 +1754,7 @@ class Homotopy:
                             guess = np.asarray(base, dtype=float)
                             method = "hybr"
                         sol = shoot.solve(guess, method=method, tol=_scaled(tol, guess),
-                                          options=_budget(method, self.attempt_evaluations))
+                                          budget=_budget(method, self.attempt_evaluations))
                     except _FAILURES:
                         continue
                     tried += 1
@@ -3133,7 +3136,7 @@ class Homotopy:
             entries, _ = self._mas_entries(arcs, values)
             sh = self._smoothed(entries, self._eps_at(le), off)
             r = sh.solve_chord(v, tol=max(1e-6, 0.0)) if self.kr.system.riding is not None else \
-                sh.solve(v, tol=1e-6, options=_budget("hybr", self.path_evaluations))
+                sh.solve(v, tol=1e-6, budget=_budget("hybr", self.path_evaluations))
             if r.success:
                 return (arcs, values), sh, r
         return None
@@ -3810,7 +3813,7 @@ class Homotopy:
             # On an arc that reaches a fixed end on the limit, the terminal row and the
             # riding say the same thing: rank-deficient, which needs the damped solver.
             return sh, sh.solve_damped(guess, tol=path_tol, max_steps=40, max_seconds=30.0)
-        options = _budget("hybr", self.path_evaluations)
+        budget = _budget("hybr", self.path_evaluations)
         if self.kr.system.riding is not None:
             # Limits ridden at run time make every evaluation dear: a cheap attempt
             # first, and only a step that gets close earns the slower solve.
@@ -3854,13 +3857,13 @@ class Homotopy:
                     return sh, nr
             if not r.residual_norm < self.path_fallback:
                 return sh, r               # MINPACK only near the answer, as before
-        r = sh.solve(guess, tol=path_tol, options=options)
+        r = sh.solve(guess, tol=path_tol, budget=budget)
         if (not r.success and r.residual_norm < 1e-2 and arcs and sh.tangent_junctions):
             # A control at its bound at a junction jumps there: H continuity, not tangency.
             if state is not None:
                 state.solves += 1
             sh.tangent_junctions = False
-            alt = sh.solve(guess, tol=path_tol, options=options)
+            alt = sh.solve(guess, tol=path_tol, budget=budget)
             if alt.success:
                 return sh, alt
             sh.tangent_junctions = True
@@ -4613,7 +4616,7 @@ class Homotopy:
                     sol = shoot.solve_newton(v, tol=tol) if self.exact_newton else None
                     if sol is None or not sol.success:
                         sol = shoot.solve(v, method=method, tol=tol,
-                                          options=_budget(method, 4 * self.attempt_evaluations))
+                                          budget=_budget(method, 4 * self.attempt_evaluations))
                     if not sol.success and method == "hybr" and kx.system.riding is not None:
                         other = shoot.solve_chord(v, tol=tol)
                         sol = other if other.residual_norm < sol.residual_norm else sol
@@ -4660,8 +4663,8 @@ class Homotopy:
                     # splits of it (R5, R27's gap, R18's trim) are offered to the exact
                     # problem, each solved from this answer and judged as any other.
                     d = shoot.diagnostics(sol.v)
-                    clean = (not np.any(np.asarray(d["free_arc_violation"]) > 1e-8)
-                             and not np.any(np.asarray(d["boundary_bound_violation"]) > 1e-8))
+                    clean = (not np.any(np.asarray(d.free_arc_violation) > 1e-8)
+                             and not np.any(np.asarray(d.boundary_bound_violation) > 1e-8))
                     options_s = self._split_rising(shoot, sol.v) if clean else None
                     if clean and not options_s:
                         # The rise is a jump at one instant (another limit's junction moves
@@ -4697,13 +4700,13 @@ class Homotopy:
         except _FAILURES as exc:
             return f"diagnostics failed: {exc}"
         names = shoot.kernels.CONSTRAINT_NAMES
-        violated = {names[c]: round(float(g), 6) for c, g in enumerate(d["free_arc_violation"])
+        violated = {names[c]: round(float(g), 6) for c, g in enumerate(d.free_arc_violation)
                     if g > 1e-8}
         return (f"violated off their arcs {violated}, controls past their bounds on arcs "
-                f"{np.round(d['boundary_bound_violation'], 6).tolist()}, touch nu "
-                f"{np.round(d['touch_nu'], 6).tolist()}, mu rises "
-                f"{[float(f'{x:.3g}') for x in d.get('boundary_mu_rise', [])]}, mu ranges "
-                f"{[(round(a, 6), round(b, 6)) for a, b in d['boundary_mu']]}")
+                f"{np.round(d.boundary_bound_violation, 6).tolist()}, touch nu "
+                f"{np.round(d.touch_nu, 6).tolist()}, mu rises "
+                f"{[float(f'{x:.3g}') for x in d.boundary_mu_rise]}, mu ranges "
+                f"{[(round(a, 6), round(b, 6)) for a, b in d.boundary_mu]}")
 
     def _neighbour_state(
         self, start: HomotopyResult | None, le: float, scale: NDArray[np.float64],
@@ -5740,7 +5743,7 @@ class Homotopy:
                 # To the path's accuracy: the exact solve at the end polishes it.
                 shoot = smoothed
                 shoot.max_nfev = self.attempt_nfev
-                candidate = shoot.solve(seed_v, tol=max(tol, 1e-6), options=_budget("hybr", 80))
+                candidate = shoot.solve(seed_v, tol=max(tol, 1e-6), budget=_budget("hybr", 80))
                 if candidate.success:
                     sol = candidate
         for e0 in eps_start if sol is None else ():
@@ -6294,7 +6297,7 @@ class Homotopy:
                     try:
                         sh = shooting_at(s)
                         sol = sh.solve(w, method=method, tol=_scaled(step_tol, w),
-                                       options=_budget(method, self.attempt_evaluations))
+                                       budget=_budget(method, self.attempt_evaluations))
                     except _FAILURES:
                         continue
                     if sol.success:
@@ -6446,11 +6449,11 @@ def _scaled(tol: float, v: NDArray[np.float64]) -> float:
     return tol * max(1.0, float(np.abs(np.asarray(v, dtype=float)).max(initial=0.0)))
 
 
-def _budget(method: str, n: int) -> dict[str, float]:
-    """MINPACK options with an evaluation budget."""
+def _budget(method: str, n: int) -> RootBudget:
+    """MINPACK's stopping rules with an evaluation budget."""
     if method == "lm":
-        return {"xtol": 1e-14, "ftol": 1e-14, "maxiter": int(n)}
-    return {"xtol": 1e-13, "maxfev": int(n)}
+        return LmBudget(maxiter=int(n))
+    return HybrBudget(maxfev=int(n))
 
 
 def solve(

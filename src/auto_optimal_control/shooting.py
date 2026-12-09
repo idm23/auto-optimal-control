@@ -185,7 +185,8 @@ class Integrator(Tolerances):
     method: "MethodName"
 
 
-class ArcDiagnostics(TypedDict):
+@dataclass(frozen=True, eq=False)
+class ArcDiagnostics:
     """:meth:`MultiArcShooting.diagnostics`: per limit, per arc and per switching function."""
 
     free_arc_violation: NDArray[np.float64]
@@ -318,6 +319,29 @@ class ShootingSolution:
     @property
     def z0(self) -> NDArray[np.float64]:
         return np.concatenate([self.x0, self.lam0])
+
+
+@dataclass(frozen=True)
+class HybrBudget:
+    """The stopping rules of MINPACK's ``hybrd`` (``scipy.optimize.root``, method
+    ``"hybr"``): the step tolerance and the evaluations allowed (0: SciPy's default)."""
+
+    xtol: float = 1e-13
+    maxfev: int = 0
+
+
+@dataclass(frozen=True)
+class LmBudget:
+    """The stopping rules of MINPACK's ``lmder`` (method ``"lm"``): the step and residual
+    tolerances and the iterations allowed (0: SciPy's default)."""
+
+    xtol: float = 1e-14
+    ftol: float = 1e-14
+    maxiter: int = 0
+
+
+#: A MINPACK solve's stopping rules, for its method.
+RootBudget: TypeAlias = HybrBudget | LmBudget
 
 
 class SingleShooting:
@@ -677,12 +701,13 @@ class SingleShooting:
         guess: ArrayLike,
         method: str = "hybr",
         tol: float = 1e-10,
-        options: Mapping[str, float] | None = None,
+        budget: RootBudget | None = None,
     ) -> ShootingSolution:
         """Solve ``R(v) = 0`` from ``guess`` with ``scipy.optimize.root``.
 
         ``method`` is ``"hybr"`` (Powell hybrid, the default) or ``"lm"``
-        (Levenberg-Marquardt), and both use the exact Jacobian. Unknowns whose
+        (Levenberg-Marquardt), and both use the exact Jacobian; ``budget`` is the
+        method's stopping rules (its defaults when None). Unknowns whose
         propagation fails are reported to the solver as a large residual,
         so a poor guess fails the solve without raising. ``success`` means
         ``||R|| < tol``.
@@ -692,8 +717,12 @@ class SingleShooting:
         except ImportError as exc:      # pragma: no cover
             raise ImportError("SingleShooting.solve needs SciPy: "
                               "pip install auto-optimal-control[shooting]") from exc
-        if options is None:
-            options = {"xtol": 1e-13} if method == "hybr" else {"xtol": 1e-14, "ftol": 1e-14}
+        b = budget if budget is not None else HybrBudget() if method == "hybr" else LmBudget()
+        if isinstance(b, HybrBudget) != (method == "hybr"):
+            raise ValueError(f"a {type(b).__name__} does not fit method {method!r}")
+        # SciPy's options for the method, built for the call.
+        options = ({"xtol": b.xtol, "maxfev": b.maxfev} if isinstance(b, HybrBudget)
+                   else {"xtol": b.xtol, "ftol": b.ftol, "maxiter": b.maxiter})
         if self.fast_residuals:
             sol = root(self._safe_residual, np.asarray(guess, dtype=float),
                        jac=lambda v: self._safe(v)[1], method=method, options=options)
@@ -1004,12 +1033,12 @@ class SingleShooting:
         deadline: float | None = None,
         method: str = "hybr",
         tol: float = 1e-10,
-        options: Mapping[str, float] | None = None,
+        budget: RootBudget | None = None,
     ) -> tuple[ShootingSolution | None, int]:
         """Solve from random guesses ``sample(rng) -> v`` until one succeeds.
 
         ``seed`` is an int or a ``numpy.random.Generator`` (to continue one
-        stream across calls); ``method``, ``tol`` and ``options`` go to :meth:`solve`.
+        stream across calls); ``method``, ``tol`` and ``budget`` go to :meth:`solve`.
         Returns ``(solution, tries)``. The solution is the first success, or else the
         smallest residual found (None if no draw gave a guess). A ``sample`` that raises
         :class:`ShootingError` (for example in :meth:`guess_multipliers`)
@@ -1026,7 +1055,7 @@ class SingleShooting:
                 guess = sample(rng)
             except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
                 continue
-            sol = self.solve(guess, method=method, tol=tol, options=options)
+            sol = self.solve(guess, method=method, tol=tol, budget=budget)
             if best is None or sol.residual_norm < best.residual_norm:
                 best = sol
             if sol.success:
@@ -2569,7 +2598,7 @@ class MultiArcShooting(SingleShooting):
         guess: ArrayLike,
         method: str | None = None,
         tol: float = 1e-10,
-        options: Mapping[str, float] | None = None,
+        budget: RootBudget | None = None,
     ) -> ShootingSolution:
         """As :meth:`SingleShooting.solve`. ``method`` defaults to ``"hybr"``,
         or ``"lm"`` with bang-bang controls: there the control jumps at a
@@ -2581,7 +2610,7 @@ class MultiArcShooting(SingleShooting):
         ``S``, so each is Newton's step on the smooth ``S``."""
         if method is None:
             method = "lm" if self.kernels.N_SWITCHING else "hybr"
-        sol = super().solve(guess, method=method, tol=tol, options=options)
+        sol = super().solve(guess, method=method, tol=tol, budget=budget)
         if sol.success or not np.isfinite(sol.residual_norm) or sol.residual_norm > 1e-3:
             return sol
         v, best, steps = sol.v, sol.residual_norm, 0
@@ -2795,7 +2824,7 @@ class MultiArcShooting(SingleShooting):
     def diagnostics(self, v: NDArray[np.float64], n_points: int = 401) -> ArcDiagnostics:
         """Checks of a solution beyond the residual.
 
-        Returns a dict with ``free_arc_violation`` (per constraint, wherever it
+        Returns an :class:`ArcDiagnostics`: ``free_arc_violation`` (per constraint, wherever it
         is not ridden: free arcs and other limits' arcs), ``touch_nu``
         (should be >= 0), ``boundary_pi``, and per boundary arc the range of
         its multiplier ``mu`` (should be >= 0) and of its controls along the
@@ -2820,16 +2849,21 @@ class MultiArcShooting(SingleShooting):
             if off.any():
                 free[c] = max(float(tr.g[off, c].max()), 0.0)
         _, bound = self._violations(tr)
-        out: ArcDiagnostics = {"free_arc_violation": free,
-               "boundary_bound_violation": bound,
-               "touch_nu": [float(arc_values(a)[1]) for (kind, *_), a in zip(self.arcs, arcs, strict=True)
-                            if kind == "touch"],
-               "boundary_pi": [np.asarray(arc_values(a)[2], dtype=float)
-                               for (kind, *_), a in zip(self.arcs, arcs, strict=True) if kind == "boundary"],
-               "boundary_mu": [], "boundary_mu_rise": [], "boundary_u": [],
-               "singular_u": [], "singular_legendre": [],
-               "singular_bound_violation": self._singular_bound_violation(tr),
-               "held_sign_violation": {}}
+        out = ArcDiagnostics(
+            free_arc_violation=free,
+            boundary_bound_violation=bound,
+            touch_nu=[float(arc_values(a)[1]) for (kind, *_), a in zip(self.arcs, arcs, strict=True)
+                      if kind == "touch"],
+            boundary_pi=[np.asarray(arc_values(a)[2], dtype=float)
+                         for (kind, *_), a in zip(self.arcs, arcs, strict=True) if kind == "boundary"],
+            boundary_mu=[],
+            boundary_mu_rise=[],
+            boundary_u=[],
+            singular_u=[],
+            singular_legendre=[],
+            singular_bound_violation=self._singular_bound_violation(tr),
+            held_sign_violation={},
+        )
         for kind, c, _ in self.arcs:
             if kind == "boundary":
                 on = tr.active[:, c]
@@ -2838,7 +2872,7 @@ class MultiArcShooting(SingleShooting):
                     m_ = np.atleast_1d(k.boundary_multiplier(aid, ti, zi, p))
                     mu.append(float(m_[0] if aid < k.N_CONSTRAINTS
                                     else m_[list(k.arc_constraints(aid)).index(c)]))
-                out["boundary_mu"].append((min(mu), max(mu)))
+                out.boundary_mu.append((min(mu), max(mu)))
                 # mu(t) = int_t^{t_out} eta with eta >= 0 (order 1): it may not rise along an
                 # arc. The largest rise within each stretch of riding c (several arcs of c are
                 # separate stretches).
@@ -2848,21 +2882,21 @@ class MultiArcShooting(SingleShooting):
                     m_run = np.asarray(mu, dtype=float)[run]
                     if len(m_run):
                         rise = max(rise, float(np.max(m_run - np.minimum.accumulate(m_run))))
-                out["boundary_mu_rise"].append(rise)
-                out["boundary_u"].append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
+                out.boundary_mu_rise.append(rise)
+                out.boundary_u.append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
             elif kind.startswith("singular"):
                 on = tr.singular == c
                 lc = [k.singular_legendre(c, ti, zi, p)
                       for ti, zi in zip(tr.t[on], tr.z[on], strict=True)]
-                out["singular_legendre"].append((min(lc), max(lc)))
-                out["singular_u"].append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
+                out.singular_legendre.append((min(lc), max(lc)))
+                out.singular_u.append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
         for c in self.frozen:
             on = np.flatnonzero(tr.held[:, c] >= 0)
             worst = -np.inf
             for i in on:
                 s = k.switching(tr.t[i], tr.z[i], p)[c]
                 worst = max(worst, s if tr.held[i, c] == 1 else -s)
-            out["held_sign_violation"][c] = float(worst)
+            out.held_sign_violation[c] = float(worst)
         return out
 
     # -- starting points ----------------------------------------------------
@@ -3026,24 +3060,26 @@ class MultiArcShooting(SingleShooting):
         return shoot, shoot.pack_arcs(base, values)
 
 
-class ShootingOptions(TypedDict, total=False):
-    """The keyword options of :class:`SingleShooting` (its constructor's)."""
+@dataclass(frozen=True)
+class ShootingOptions:
+    """The options of :class:`SingleShooting` (its constructor's), with its defaults."""
 
-    x0: ArrayLike | None
-    method: "MethodName"
-    rtol: float
-    atol: float
-    max_switches: int
-    terminate: bool
-    n_interior: int
+    x0: ArrayLike | None = None
+    method: "MethodName" = "DOP853"
+    rtol: float = 1e-12
+    atol: float = 1e-12
+    max_switches: int = 10000
+    terminate: bool = False
+    n_interior: int = 4
 
 
-class SolveOptions(TypedDict, total=False):
-    """The keyword options of :meth:`SingleShooting.solve`."""
+@dataclass(frozen=True)
+class SolveOptions:
+    """The options of :meth:`SingleShooting.solve`, with its defaults."""
 
-    method: str
-    tol: float
-    options: Mapping[str, float] | None
+    method: str = "hybr"
+    tol: float = 1e-10
+    budget: "RootBudget | None" = None
 
 
 class ContinuationOptions(TypedDict, total=False):
@@ -3074,13 +3110,15 @@ def parameter_continuation(
     """
     params = np.asarray(params, dtype=float).reshape(-1).copy()
     i = list(kernels.param_names).index(name) if isinstance(name, str) else int(name)
-    shooting = ShootingOptions(**(shooting_options or {}))
-    solving = SolveOptions(**(solve_options or {}))
+    so = shooting_options or ShootingOptions()
+    solving = solve_options or SolveOptions()
 
     def solve_at(value: float, guess: NDArray[np.float64]) -> ShootingSolution:
         p = params.copy()
         p[i] = value
-        return SingleShooting(kernels, p, **shooting).solve(guess, **solving)
+        shoot = SingleShooting(kernels, p, x0=so.x0, method=so.method, rtol=so.rtol, atol=so.atol,
+                               max_switches=so.max_switches, terminate=so.terminate, n_interior=so.n_interior)
+        return shoot.solve(guess, method=solving.method, tol=solving.tol, budget=solving.budget)
 
     return continuation(solve_at, params[i], values, v0, **continuation_options)
 

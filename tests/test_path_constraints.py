@@ -18,7 +18,7 @@ import sympy as sp
 from auto_optimal_control.kernel_types import FreePropagationFailure, PropagationFailureReason, expect_success
 from auto_optimal_control.pontryagin import constraint_derivatives, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
-from auto_optimal_control.shooting import ShootingError, SingleShooting, parameter_continuation
+from auto_optimal_control.shooting import ShootingError, SingleShooting, SolveOptions, parameter_continuation
 
 if TYPE_CHECKING:
     from auto_optimal_control.build import Kernels
@@ -203,7 +203,7 @@ def test_boundary_arc_continuation_approaches_closed_form(bd: "Kernels") -> None
     ell = 0.1
     v = SingleShooting(bd, [ell, 1.0]).solve([0, 2.0, 0, 0]).v
     path = parameter_continuation(bd, [ell, 1.0], "rho", np.logspace(0, 5, 21), v,
-                                  solve_options={"tol": 1e-8})
+                                  solve_options=SolveOptions(tol=1e-8))
     rho, sol = path[-1]
     r = expect_success(bd.propagate(0, sol.z0, 1.0, [ell, rho], cost=True))
     exact = 4 / (9 * ell)

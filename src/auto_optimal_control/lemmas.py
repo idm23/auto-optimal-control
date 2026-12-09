@@ -158,7 +158,7 @@ def check(
     k, p = shoot.kernels, shoot.params
     d = shoot.diagnostics(v)
     order1 = [q == 1 for kind, _, q in shoot.arcs if kind == "boundary"]
-    for o, (lo, hi), rise in zip(order1, d["boundary_mu"], d["boundary_mu_rise"], strict=True):
+    for o, (lo, hi), rise in zip(order1, d.boundary_mu, d.boundary_mu_rise, strict=True):
         if o and (lo < -1e-7 * max(1.0, abs(hi)) or rise > 1e-6 * max(1.0, abs(hi))):
             out.h += 1
     _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)

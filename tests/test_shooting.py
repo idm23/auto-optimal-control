@@ -14,7 +14,7 @@ from auto_optimal_control.build import build_kernels
 from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import OptimalControlProblem
-from auto_optimal_control.shooting import ShootingError, ShootingSolution, SingleShooting, continuation
+from auto_optimal_control.shooting import HybrBudget, ShootingError, ShootingSolution, SingleShooting, continuation
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -237,7 +237,7 @@ def test_failed_propagation(compiled: "Mapping[str, tuple[PontryaginSystem, Nume
     with pytest.raises(ShootingError, match="not after"):
         shoot.residual(shoot.pack([1.0, 1.0], tf=-1.0))
     # solve() reports failure instead of raising.
-    sol = shoot.solve(shoot.pack([1.0, 1.0], tf=-1.0), options={"maxfev": 5})
+    sol = shoot.solve(shoot.pack([1.0, 1.0], tf=-1.0), budget=HybrBudget(maxfev=5))
     assert not sol.success
 
 

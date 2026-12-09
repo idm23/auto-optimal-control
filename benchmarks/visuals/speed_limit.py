@@ -40,6 +40,7 @@ from auto_optimal_control.shooting import (
     MultiArcShooting,
     ShootingSolution,
     SingleShooting,
+    SolveOptions,
     arc_values,
     continuation,
     parameter_continuation,
@@ -102,7 +103,7 @@ def speed_limit_record(
     sol, _ = single.multistart(sample, n_tries=200, seed=0)
     assert sol is not None
     path = parameter_continuation(ks, [*base, 1.0, 1.0], "rho", np.logspace(0, 1.5, 7), sol.v,
-                                  solve_options={"tol": 1e-9})
+                                  solve_options=SolveOptions(tol=1e-9))
     rho, pen = path[-1]
     arcs = [("boundary", "v_max")]
     shoot, v = RecordingMultiArcShooting.from_penalty(ks, [*base, 1.0, 0.0], arcs, pen,
