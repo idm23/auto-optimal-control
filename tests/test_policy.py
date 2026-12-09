@@ -158,10 +158,10 @@ def test_two_axes_lexicographic_is_bang_bang_then_quintic() -> None:
     assert r.solution.tf == pytest.approx(1.01 * T1, rel=1e-12)
     assert r.shooting is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=2001)
-    s = tr["t"] / tr["t"][-1]
+    s = tr.t / tr.t[-1]
     # The slack axis, minimizing its jerk energy in the time given, is the quintic.
-    assert np.abs(tr["z"][:, 3] - 2.0 * (10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5)).max() < 1e-9
-    assert np.abs(tr["u"][:, 0]).max() <= 1.0 + 1e-12
+    assert np.abs(tr.z[:, 3] - 2.0 * (10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5)).max() < 1e-9
+    assert np.abs(tr.u[:, 0]).max() <= 1.0 + 1e-12
 
 
 def test_riding_a_torque_limit_keeps_the_jerks_within_their_bounds() -> None:
@@ -219,9 +219,9 @@ def test_two_link_arm_in_minimum_time(tau: tuple[float, float], arcs: Sequence[s
     assert r.solution is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=4001)
     m1, m2, l1, l2 = ARM[:4]
-    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
     tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
-    assert np.abs(tr["u"]).max() <= 1 + 1e-9
+    assert np.abs(tr.u).max() <= 1 + 1e-9
     assert np.abs(tau1).max() <= tau[0] + 1e-8 and np.abs(tau2).max() <= tau[1] + 1e-8
     # Jerk alone limits joint 1 to (32 q1f / j_max)^(1/3); torque limits only slow it.
     assert r.solution.tf > (32 * 1.5) ** (1 / 3)

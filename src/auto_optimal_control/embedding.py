@@ -105,7 +105,7 @@ class ExtremalSet:
         d = np.load(path)
         arcs = [tuple((str(e), int(c)) for e, c in a) for a in json.loads(str(d["arcs"]))]
         values = [tuple(tuple(v) for v in vals) for vals in json.loads(str(d["values"]))]
-        return cls(float(d["t0"]), d["x0"], d["lam0"], d["tf"], d["xf"], d["lamf"], d["cost"],
+        return cls(float(d["t0"]), d["x0"], d["lam0"], d.tf, d["xf"], d["lamf"], d.cost,
                    arcs, values)
 
 
@@ -290,7 +290,7 @@ class Polisher:
         if shoot is None or solution is None or lam0 is None:
             raise ValueError("only an accepted answer is an extremal")
         v = solution.v
-        zf = shoot._evaluate(v, False)[2][-1][-1]["z"]
+        zf = shoot._evaluate(v, False)[2][-1][-1].z
         n = shoot.kernels.N_STATES
         return ExtremalSet(shoot.t0, np.atleast_2d(x0), lam0[None], np.array([polished.tf]),
                            np.atleast_2d(xf), zf[n:][None], np.array([polished.tf - shoot.t0]),

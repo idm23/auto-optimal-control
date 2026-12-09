@@ -57,9 +57,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         tr = free.shooting.trajectory(free.solution.v, n_points=400)
         best = None
         for stretch in (1.2, 1.5):
-            z = np.asarray(tr["z"])[:, :18] / np.repeat([1.0, stretch, stretch ** 2], 6)
-            guess = (np.asarray(tr["t"]) * stretch, z,
-                     np.zeros((len(tr["t"]), 6)))
+            z = np.asarray(tr.z)[:, :18] / np.repeat([1.0, stretch, stretch ** 2], 6)
+            guess = (np.asarray(tr.t) * stretch, z,
+                     np.zeros((len(tr.t), 6)))
             sol = direct.solve(problem, p, intervals=args.intervals, guess=guess,
                                regularize=args.regularize, scale_limits=scales,
                                tf_bounds=arm_census.TS)

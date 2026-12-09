@@ -111,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 logger.info(f"{key} jerk-limited: not solved ({r.message[:60]})")
                 peaks[key] = None
             else:
-                w = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, 6:12]
+                w = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001).z)[:, 6:12]
                 peaks[key] = np.abs(w).max(axis=0)
                 logger.info(f"{key}: peak rates {np.round(np.abs(w).max(axis=0), 3).tolist()}")
         peak = peaks[key]

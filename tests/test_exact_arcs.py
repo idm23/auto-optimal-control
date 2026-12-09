@@ -25,6 +25,7 @@ import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.examples import velocity_limited_move_bounded_exact
+from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import BoundaryArc, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint, UnitVector
 from auto_optimal_control.shooting import (
@@ -248,9 +249,8 @@ def test_exact_arc_kernels_match_finite_differences(
 def test_boundary_arc_holds_the_limit(bd: "Kernels") -> None:
     """Along the boundary dynamics from N = 0, g stays at zero."""
     z = np.array([0.1, 0.0, -22.2, -8.9])
-    r = bd.propagate_boundary(0, 0.3, z, 0.7, [0.1, 0.0])
-    assert r["status"] == 0
-    np.testing.assert_allclose(bd.tangency(0, 0.7, r["z"], [0.1, 0.0]), 0.0, atol=1e-12)
+    r = expect_success(bd.propagate_boundary(0, 0.3, z, 0.7, [0.1, 0.0]))
+    np.testing.assert_allclose(bd.tangency(0, 0.7, r.z, [0.1, 0.0]), 0.0, atol=1e-12)
 
 
 # --- closed forms --------------------------------------------------------------------------------
@@ -301,9 +301,9 @@ def test_order_one_boundary_arc_is_exact(
     assert t_in == pytest.approx(t1, abs=1e-12) and t_out == pytest.approx(1 - t1, abs=1e-12)
     assert shoot.cost(sol.v) == pytest.approx(4 * v ** 2 / (3 * t1), rel=1e-10)
     tr = shoot.trajectory(sol.v)
-    on = tr["arc"] == 0
-    np.testing.assert_allclose(tr["z"][on, 1], v, atol=1e-10)
-    assert tr["g"][~on].max() < 1e-10
+    on = tr.arc == 0
+    np.testing.assert_allclose(tr.z[on, 1], v, atol=1e-10)
+    assert tr.g[~on].max() < 1e-10
 
 
 def test_bounded_order_one_arc_is_exact(
@@ -317,9 +317,9 @@ def test_bounded_order_one_arc_is_exact(
     assert t_in == pytest.approx(t1, abs=1e-8) and t_out == pytest.approx(1 - t1, abs=1e-8)
     assert shoot.cost(sol.v) == pytest.approx(cost, rel=1e-11)
     tr = shoot.trajectory(sol.v, n_points=2001)
-    early = tr["t"] < s - 1e-3
-    np.testing.assert_allclose(tr["u"][early, 0], 8.0, atol=1e-12)    # saturated
-    assert np.abs(tr["u"][:, 0]).max() <= 8.0 + 1e-12
+    early = tr.t < s - 1e-3
+    np.testing.assert_allclose(tr.u[early, 0], 8.0, atol=1e-12)    # saturated
+    assert np.abs(tr.u[:, 0]).max() <= 8.0 + 1e-12
     d = shoot.diagnostics(sol.v)
     assert d["boundary_bound_violation"] == [0.0] and sol.max_violation < 1e-10
 
@@ -336,7 +336,7 @@ def test_bang_bang_boundary_arc_is_exact(
     assert np.atleast_1d(pi)[0] == pytest.approx(2.0, abs=1e-10)
     assert shoot.cost(sol.v) == pytest.approx(4.0, abs=1e-12)        # min time: J = t_f
     tr = shoot.trajectory(sol.v, n_points=801)
-    u, t = tr["u"][:, 0], tr["t"]
+    u, t = tr.u[:, 0], tr.t
     np.testing.assert_array_equal(u[t < 1 - 1e-9], 1.0)
     np.testing.assert_array_equal(u[(t > 1 + 1e-9) & (t < 3 - 1e-9)], 0.0)
     np.testing.assert_array_equal(u[t > 3 + 1e-9], -1.0)
@@ -426,11 +426,11 @@ def test_a_segment_of_zero_width_is_the_identity_with_its_end_derivatives(bd: "K
     d = np.zeros((4, n))
     dta, dtb = np.eye(n)[0], np.eye(n)[1]
     r, d0 = shoot._segment(None, None, 0.3, dta, z, d, 0.3, dtb, True, flags={})
-    np.testing.assert_array_equal(r["z"], z)
-    np.testing.assert_array_equal(r["stm"], np.eye(4))
+    np.testing.assert_array_equal(r.z, z)
+    np.testing.assert_array_equal(r.stm, np.eye(4))
     delta = 1e-7
     r1, d1 = shoot._segment(None, None, 0.3, dta, z, d, 0.3 + delta, dtb, True, flags={})
-    np.testing.assert_allclose((r1["z"] - z) / delta, r["dz_dt1"], rtol=1e-5, atol=1e-8)
+    np.testing.assert_allclose((r1.z - z) / delta, r.dz_dt1, rtol=1e-5, atol=1e-8)
     np.testing.assert_allclose(d1, d0, atol=1e-5)
 
 
@@ -485,11 +485,11 @@ def test_a_riding_arc_has_exact_parameter_sensitivities(
     np.testing.assert_allclose(
         k.boundary_dfdp(0, t, z, p),
         fd_jacobian(lambda q: np.asarray(k.boundary_rhs(0, t, z, q)), p), atol=1e-7)
-    r = k.propagate_boundary(0, 0.2, z, 0.6, p, stm=True, param_sensitivity=True)
-    plain = k.propagate_boundary(0, 0.2, z, 0.6, p, stm=True)
-    np.testing.assert_allclose(r["z"], plain["z"], atol=1e-12)
-    stm, plain_stm, dz_dp = r["stm"], plain["stm"], r["dz_dp"]
+    r = expect_success(k.propagate_boundary(0, 0.2, z, 0.6, p, stm=True, param_sensitivity=True))
+    plain = expect_success(k.propagate_boundary(0, 0.2, z, 0.6, p, stm=True))
+    np.testing.assert_allclose(r.z, plain.z, atol=1e-12)
+    stm, plain_stm, dz_dp = r.stm, plain.stm, r.dz_dp
     assert stm is not None and plain_stm is not None and dz_dp is not None
     np.testing.assert_allclose(stm, plain_stm, atol=1e-10)
-    fd = fd_jacobian(lambda q: np.asarray(k.propagate_boundary(0, 0.2, z, 0.6, q)["z"]), p, h=1e-6)
+    fd = fd_jacobian(lambda q: np.asarray(expect_success(k.propagate_boundary(0, 0.2, z, 0.6, q)).z), p, h=1e-6)
     np.testing.assert_allclose(dz_dp, fd, atol=1e-6 * max(1.0, np.abs(fd).max()))

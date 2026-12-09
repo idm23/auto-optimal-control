@@ -140,20 +140,20 @@ def export_case(
         data["switches"] = row.get("switches")
     if result is not None and result.shooting is not None and result.solution is not None and row["exact"]:
         tr = result.shooting.trajectory(result.solution.v, n_points=2)
-        revs = abs(float(tr["z"][-1][5] - tr["z"][0][5])) / (2 * np.pi)
+        revs = abs(float(tr.z[-1][5] - tr.z[0][5])) / (2 * np.pi)
         n = int(min(N_MAX, max(400, N_PER_REV * revs)))
         tr = result.shooting.trajectory(result.solution.v, n_points=n)
-        z, u = np.asarray(tr["z"], dtype=float), np.asarray(tr["u"], dtype=float)
+        z, u = np.asarray(tr.z, dtype=float), np.asarray(tr.u, dtype=float)
         _, _, wh, ir, it = frames(z)
         thrust = u[:, :1] * ir + u[:, 1:2] * it + u[:, 2:3] * wh
-        data.update(t=_round(tr["t"], 4), r=_round(positions(z)), u=_round(thrust, 3),
+        data.update(t=_round(tr.t, 4), r=_round(positions(z)), u=_round(thrust, 3),
                     revolutions=revs, mass_final=float(z[-1, 6]))
         if u.shape[1] > 3:
             data["throttle"] = _round(u[:, 3], 3)
         step = max(1, n // N_ELEMENTS)
         a, e, i = keplerian(z[::step])
         us = u[::step]
-        elements: dict[str, Json] = {"t": _round(tr["t"][::step], 4), "a": _round(a, 5), "e": _round(e, 5),
+        elements: dict[str, Json] = {"t": _round(tr.t[::step], 4), "a": _round(a, 5), "e": _round(e, 5),
                             "i": _round(np.degrees(i), 4), "m": _round(z[::step, 6], 5),
                             # the steering: in the orbit's plane from the transverse
                             # direction towards the radial, and out of the plane

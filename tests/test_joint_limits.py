@@ -16,6 +16,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.pontryagin import OUTLINE_ABOVE_OPS
 from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, Tolerances
@@ -109,7 +110,7 @@ def test_the_route_derivative_is_exact(kernel_cache: "Path") -> None:
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     res, jac, segs = sh._evaluate(v, jac=True)
-    zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+    zf = np.asarray(segs[-1][-1].z, dtype=float)
     for dle, doff in ((1.0, np.zeros(h.nc)), (0.0, np.full(h.nc, 0.05)), (0.5, np.full(h.nc, 0.02))):
         exact = h._route_rows(sh, v, dle, doff, res, jac, zf)
         # The residual carries the integrator's noise (about 1e-10), which a difference
@@ -162,7 +163,7 @@ def test_lemma_of_the_offsets_move_only_the_limits_values(kernel_cache: "Path") 
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     res, _, segs = sh._evaluate(v, jac=True)
-    zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+    zf = np.asarray(segs[-1][-1].z, dtype=float)
     assert sh.limit_rows
     for c in range(h.nc):
         doff = np.zeros(h.nc)
@@ -193,7 +194,7 @@ def solve(
     assert r.exact, r.message
     assert r.shooting is not None
     assert r.solution is not None
-    return r, r.shooting.trajectory(r.solution.v, 4000)["z"]
+    return r, r.shooting.trajectory(r.solution.v, 4000).z
 
 
 def test_loose_joint_limits_change_nothing(arm: Homotopy) -> None:
@@ -266,7 +267,7 @@ def assert_riding_sensitivities(
     for _kind, aid, ta, tb, za, _, _ in riding:
         assert aid is not None
         tm = 0.5 * (ta + tb)
-        zm = np.asarray(k.propagate_boundary(aid, ta, za, tm, p)["z"], dtype=float)
+        zm = np.asarray(expect_success(k.propagate_boundary(aid, ta, za, tm, p)).z, dtype=float)
         exact = k.boundary_dfdp(aid, tm, zm, p)
         fd = central(lambda q, aid=aid, tm=tm, zm=zm: k.boundary_rhs(aid, tm, zm, q))
         np.testing.assert_allclose(exact, fd, atol=1e-6 * max(1.0, np.abs(fd).max()))
@@ -291,10 +292,11 @@ def assert_riding_sensitivities(
         # the scale, and the difference's truncation O(1e-8) (at 1e-10 the noise is
         # larger than the difference's accuracy on the arm).
         tight: Tolerances = {"rtol": 1e-12, "atol": 1e-14}
-        dz_dp = k.propagate_boundary(aid, ta, za, tb, p, stm=True, param_sensitivity=True, **tight)["dz_dp"]
+        dz_dp = expect_success(k.propagate_boundary(aid, ta, za, tb, p, stm=True, param_sensitivity=True,
+                                                    **tight)).dz_dp
         assert dz_dp is not None
         fd = central(lambda q, aid=aid, ta=ta, tb=tb, tight=tight, za=za:
-                     k.propagate_boundary(aid, ta, za, tb, q, **tight)["z"], h_=1e-4)
+                     expect_success(k.propagate_boundary(aid, ta, za, tb, q, **tight)).z, h_=1e-4)
         np.testing.assert_allclose(dz_dp, fd, atol=1e-5 * max(1.0, np.abs(fd).max()))
 
 

@@ -134,7 +134,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             continue
         assert r.shooting is not None
         assert r.solution is not None
-        q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, :6]
+        q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001).z)[:, :6]
         for kind in ("ograze", "oblock", "owall"):
             found = choose(kind, q)
             name = kind + base[4:]

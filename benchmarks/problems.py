@@ -169,7 +169,7 @@ def run_orbit_raising(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
     k, sol = r.shooting.kernels, r.solution
     assert sol is not None
     rf = k.propagate(sol.t0, sol.z0, sol.tf, r.params)
-    return [Result("orbit_raising", "r(t_f)", rf["z"][0], 1.5252775945,
+    return [Result("orbit_raising", "r(t_f)", rf.z[0], 1.5252775945,
                    "YAPSS orbit-raising example (IPOPT); Bryson & Ho 1975 pp. 66-69 give 1.525",
                    1e-6, time.perf_counter() - start, _details(r))]
 
@@ -253,8 +253,8 @@ def run_earth_mars(cache_dir: "Path | None" = None, seed: int = 0) -> list[Resul
     k, sol = r.shooting.kernels, r.solution
     assert sol is not None
     rf = k.propagate(sol.t0, sol.z0, sol.tf, r.params)
-    days = rf["switch_times"] * TU / 86400.0
-    return [Result("earth_mars", "m(t_f) [kg]", rf["z"][6] * MARS.m0, 603.935,
+    days = rf.switch_times * TU / 86400.0
+    return [Result("earth_mars", "m(t_f) [kg]", rf.z[6] * MARS.m0, 603.935,
                    "arXiv:2409.01490 Table 2 (HTS/L2 smoothing, rho = 1e-5)", 2e-5,
                    time.perf_counter() - start,
                    {**_details(r), "switches (days)": np.round(days, 3).tolist()})]
@@ -293,9 +293,9 @@ def run_robot_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Result
     return [Result("robot_arm", "t_f", sol.tf, 9.1409,
                    "COPS robot arm; GAMS NOA / PROPT (nh = 800 discretization)", 2e-5,
                    time.perf_counter() - start,
-                   {**_details(r), "switches": np.round(rf["switch_times"], 6).tolist(),
+                   {**_details(r), "switches": np.round(rf.switch_times, 6).tolist(),
                     "switching control": [("u_rho", "u_theta", "u_phi")[i]
-                                          for i in rf["switch_index"]]})]
+                                          for i in rf.switch_index]})]
 
 
 # =============================================================================
@@ -401,7 +401,7 @@ def run_cart_pole(cache_dir: "Path | None" = None, seed: int = 0, n_random: int 
                    seconds,
                    {"residual": r.solution.residual_norm, "random draws": n_random,
                     "extremals found (J: hits)": {j: found[j][1] for j in sorted(found)},
-                    "max |x|": float(np.abs(tr["z"][:, 0]).max()),
+                    "max |x|": float(np.abs(tr.z[:, 0]).max()),
                     "simulated end-state error": float(np.abs(x_end - [p[5], np.pi, 0, 0]).max()),
                     "published J (Kelly 2017, direct)": 58.80819,
                     "Kelly's direct method here (HS, N = 40), comparison only": float(j_direct)})]
@@ -416,7 +416,7 @@ def simulate_cart_pole(
 
     duration = p[6]
     tr = k.trajectory(0.0, np.concatenate([np.zeros(4), lam0]), duration, p, n_points=n)
-    u = CubicSpline(tr["t"], tr["u"][:, 0])
+    u = CubicSpline(tr.t, tr.u[:, 0])
 
     def f(t: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
         ut = float(u(t))
@@ -532,14 +532,14 @@ def simulate_two_link_arm(
     assert r.shooting is not None
     assert r.solution is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=20001)
-    t, u = tr["t"], tr["u"]
+    t, u = tr.t, tr.u
     keep = np.concatenate([[True], np.diff(t) > 0])
     jerk = interp1d(t[keep], u[keep], axis=0)
     duration = params[4]
     sol = solve_ivp(lambda s, x: np.concatenate([x[2:6], jerk(min(s, t[-1]))]), (0, duration),
                     np.zeros(6), rtol=1e-10, atol=1e-12, max_step=1e-3)
     m1, m2, l1, l2 = params[:4]
-    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
     tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     cost = float(np.trapezoid(0.5 * (u[keep] ** 2).sum(axis=1), t[keep]))
     return cost, sol.y[:, -1], float(np.abs(tau1).max()), float(np.abs(tau2).max())
@@ -581,14 +581,14 @@ def simulate_two_link_arm_min_time(
     assert r.shooting is not None
     assert r.solution is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=20001)
-    t, u = tr["t"], tr["u"]
+    t, u = tr.t, tr.u
     keep = np.concatenate([[True], np.diff(t) > 0])
     jerk = interp1d(t[keep], u[keep], axis=0)
     tf, jmax = t[-1], params[6]
     sol = solve_ivp(lambda s, x: np.concatenate([x[2:6], jerk(min(s, tf))]), (0, tf),
                     np.zeros(6), rtol=1e-10, atol=1e-12, max_step=1e-3)
     m1, m2, l1, l2 = params[:4]
-    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
     tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     cost = tf + weight * float(np.trapezoid(0.5 * ((u[keep] / jmax) ** 2).sum(axis=1), t[keep]))
     return (cost, sol.y[:, -1], float(np.abs(tau1).max()), float(np.abs(tau2).max()),
@@ -671,7 +671,7 @@ def run_six_joint_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
         assert r.shooting is not None
         assert r.solution is not None
         tr = r.shooting.trajectory(r.solution.v, n_points=40001)
-        t, u = tr["t"], tr["u"]
+        t, u = tr.t, tr.u
         keep = np.concatenate([[True], np.diff(t) > 0])
         jerk = interp1d(t[keep], u[keep], axis=0)
         sol = solve_ivp(lambda ti, x, jerk=jerk, t=t: np.concatenate([x[6:], jerk(min(ti, t[-1]))]), (0, t[-1]),
@@ -718,7 +718,7 @@ def run_six_joint_arm_min_time(cache_dir: "Path | None" = None, seed: int = 0) -
                        time.perf_counter() - start, _details(r)))
     assert r.shooting is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=4001)
-    tau = torques(tr["z"][:, :6], tr["z"][:, 6:12], tr["z"][:, 12:18])
+    tau = torques(tr.z[:, :6], tr.z[:, 6:12], tr.z[:, 12:18])
     peak = np.abs(tau).max(axis=0)
     ends = 1.001 * np.maximum(np.abs(tau[0]), np.abs(tau[-1]))
 
@@ -730,7 +730,7 @@ def run_six_joint_arm_min_time(cache_dir: "Path | None" = None, seed: int = 0) -
         assert r.shooting is not None
         assert r.solution is not None
         tr = r.shooting.trajectory(r.solution.v, n_points=40001)
-        t, u = tr["t"], tr["u"]
+        t, u = tr.t, tr.u
         keep = np.concatenate([[True], np.diff(t) > 0])
         jerk = interp1d(t[keep], u[keep], axis=0)
         sol = solve_ivp(lambda ti, x, jerk=jerk, t=t: np.concatenate([x[6:], jerk(min(ti, t[-1]))]), (0, t[-1]),

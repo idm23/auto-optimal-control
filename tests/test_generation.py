@@ -116,7 +116,7 @@ def test_generated_extremals_with_tangential_entries_meet_every_condition(smooth
         for (_kind, c), (t_in, _, pi) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
             # dg/dt = 0 at the end of the free arc before the entry: the arrival is tangential.
             before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            rate = np.atleast_1d(k.constraint_rate(t_in, before[-1]["z"], p))[c]
+            rate = np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]
             assert abs(rate) < 1e-7
             assert pi >= -1e-12
             entered += 1
@@ -255,7 +255,7 @@ def test_anchored_extremals_start_on_an_exact_entry(smooth: Homotopy) -> None:
                                                            strict=True)]
         t_in = next(t for cc, t in entries if cc == c)
         before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-        assert abs(np.atleast_1d(k.constraint_rate(t_in, before[-1]["z"], p))[c]) < 1e-7
+        assert abs(np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]) < 1e-7
 
 
 def test_a_constructed_anchor_is_a_peak_of_the_limit(smooth: Homotopy) -> None:
@@ -296,7 +296,7 @@ def test_the_entry_rows_have_exact_jacobians(smooth: Homotopy) -> None:
         _, _, segs = shoot._evaluate(v, jac=False)
         for (_kind, c), (t_in, _, _) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
             before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            z = np.asarray(before[-1]["z"], dtype=float)
+            z = np.asarray(before[-1].z, dtype=float)
             # Off the junction a little, where every row is smooth.
             z = z + 1e-3 * np.random.default_rng(checked).normal(size=len(z)) * np.abs(z).clip(1e-2)
             for gap in (False, True):

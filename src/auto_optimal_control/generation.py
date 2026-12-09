@@ -38,6 +38,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.build import running_cost
 from auto_optimal_control.homotopy import OFF
+from auto_optimal_control.kernel_types import PropagationFailure, PropagationSuccess
 from auto_optimal_control.shooting import MultiArcShooting, Segment, ShootingError, Tolerances
 
 if TYPE_CHECKING:
@@ -367,7 +368,7 @@ class ExtremalGenerator:
                 self._out_of_time()
                 try:
                     r = k.propagate_boundary(aid, t_prev, z, tg, p, **self._capped)
-                    z_next = r["z"] if r["status"] == 0 else None
+                    z_next = r.z if isinstance(r, PropagationSuccess) else None
                 except RuntimeError:
                     z_next = None
                 m = mu_at(tg, z_next) if z_next is not None else np.nan
@@ -384,7 +385,7 @@ class ExtremalGenerator:
                         mid = 0.5 * (lo + hi)
                         try:
                             rm = k.propagate_boundary(aid, t_prev, z, mid, p, **self._capped)
-                            ok = rm["status"] == 0 and np.isfinite(mu_at(mid, rm["z"]))
+                            ok = isinstance(rm, PropagationSuccess) and np.isfinite(mu_at(mid, rm.z))
                         except RuntimeError:
                             ok = False
                         if ok:
@@ -400,10 +401,10 @@ class ExtremalGenerator:
                     for _ in range(60):
                         mid = 0.5 * (lo + hi)
                         rm = k.propagate_boundary(aid, lo, zlo, mid, p, **self._capped)
-                        if mu_at(mid, rm["z"]) < 0:
+                        if mu_at(mid, rm.z) < 0:
                             hi = mid
                         else:
-                            lo, zlo = mid, rm["z"]
+                            lo, zlo = mid, rm.z
                         if hi - lo < 1e-14 * max(1.0, abs(hi)):
                             break
                     exit_at = 0.5 * (lo + hi)
@@ -593,9 +594,9 @@ class ExtremalGenerator:
         else:
             assert aid is not None, "a boundary segment names its arc"
             r = k.propagate_boundary(aid, ta, za, t, p, **self._capped)
-        if r["status"] != 0:
-            raise ShootingError(f"propagation failed with status {r['status']}")
-        return r["z"]
+        if isinstance(r, PropagationFailure):
+            raise ShootingError(f"propagation failed with status {int(r.reason)}")
+        return r.z
 
     def _violations(
         self, shoot: MultiArcShooting, v: NDArray[np.float64], segs: Sequence[Segment],
@@ -603,7 +604,7 @@ class ExtremalGenerator:
         """``(c, t_start, t_end, peak)`` of the earliest violated limit off its arcs, or None."""
         k = self.kernels
         tr = shoot.trajectory(v, self.n_points)
-        t, g, active = tr["t"], tr["g"], tr["active"]
+        t, g, active = tr.t, tr.g, tr.active
         tol_g = 1e-9 * np.maximum(1.0, np.max(np.abs(g), axis=0))
         found = []
         for c in range(k.N_CONSTRAINTS):
@@ -651,14 +652,14 @@ class ExtremalGenerator:
         worst = None
         for _pos, i in enumerate(order):
             c = arcs[i][0]
-            on = np.flatnonzero(tr["active"][:, c])
+            on = np.flatnonzero(tr.active[:, c])
             if not len(on):
                 continue
             ts, mus = [], []
             for j in on:
-                aid = tr["arc"][j]
-                m_ = np.atleast_1d(k.boundary_multiplier(aid, tr["t"][j], tr["z"][j], p))
-                ts.append(tr["t"][j])
+                aid = tr.arc[j]
+                m_ = np.atleast_1d(k.boundary_multiplier(aid, tr.t[j], tr.z[j], p))
+                ts.append(tr.t[j])
                 mus.append(float(m_[list(k.arc_constraints(aid)).index(c)]))
             ts, mus = np.array(ts), np.array(mus)
             scale = max(1e-12, float(np.max(np.abs(mus))))
@@ -1155,7 +1156,7 @@ class ExtremalGenerator:
         except RuntimeError:
             h = 1e-4
             r = k.propagate(t, z, t - h, p, constraint_events=False, **self._capped)
-            if r["status"] != 0 or k.constraint(t - h, r["z"], p)[c] >= 0:
+            if isinstance(r, PropagationFailure) or k.constraint(t - h, r.z, p)[c] >= 0:
                 raise RejectedError("anchor not reached from inside") from None
             return z
         if not curvature < 0:
@@ -1179,13 +1180,13 @@ class ExtremalGenerator:
         def rows(z: NDArray[np.float64], jac: bool) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
             e = self._entry_rows(c, self.t0, z)
             r = k.propagate(t_a, z, self.t0, p, stm=jac, constraint_events=False, **self._capped)
-            if r["status"] != 0:
-                raise ShootingError(f"propagation failed with status {r['status']}")
-            res = np.r_[e, r["z"][idx] - target]
+            if isinstance(r, PropagationFailure):
+                raise ShootingError(f"propagation failed with status {int(r.reason)}")
+            res = np.r_[e, r.z[idx] - target]
             if not jac:
                 return res, None
             jac_full = self._entry_jacobian(c, self.t0, z)
-            return res, np.vstack([jac_full, np.asarray(r["stm"])[idx]])
+            return res, np.vstack([jac_full, np.asarray(r.stm)[idx]])
 
         z = za.copy()
         scale = np.r_[np.full(n, max(float(np.sqrt(np.mean(z[:n] ** 2))), 1e-3)),
@@ -1263,21 +1264,21 @@ class ExtremalGenerator:
         # just after the last point where a limit is broken.
         eps = 1e-7 * before
         r = k.propagate(t_a, za, t_a - eps, p, constraint_events=False, **self._capped)
-        rb = k.propagate(t_a - eps, r["z"], self.t0, p, constraint_events=False, **self._capped)
-        if rb["status"] != 0:
-            raise RejectedError("propagation failed", f"status {rb['status']}")
+        rb = k.propagate(t_a - eps, r.z, self.t0, p, constraint_events=False, **self._capped)
+        if isinstance(rb, PropagationFailure):
+            raise RejectedError("propagation failed", f"status {int(rb.reason)}")
         ts = np.linspace(self.t0, t_a - eps, 400)
-        tr = k.trajectory(self.t0, rb["z"], t_a - eps, p, t_eval=ts, constraint_events=False,
+        tr = k.trajectory(self.t0, rb.z, t_a - eps, p, t_eval=ts, constraint_events=False,
                           **self.options)
-        tol_g = 1e-9 * np.maximum(1.0, np.abs(tr["g"]).max(axis=0))
-        broken = np.flatnonzero((tr["g"] > tol_g).any(axis=1))
+        tol_g = 1e-9 * np.maximum(1.0, np.abs(tr.g).max(axis=0))
+        broken = np.flatnonzero((tr.g > tol_g).any(axis=1))
         t_start = self.t0
         if len(broken):
             lo, hi = float(ts[broken[-1]]), float(ts[min(broken[-1] + 1, len(ts) - 1)])
             for _ in range(50):                      # the last crossing, by bisection
                 mid = 0.5 * (lo + hi)
-                zm = k.propagate(t_a - eps, r["z"], mid, p, constraint_events=False,
-                                 **self._capped)["z"]
+                zm = k.propagate(t_a - eps, r.z, mid, p, constraint_events=False,
+                                 **self._capped).z
                 if (k.constraint(mid, zm, p) > tol_g).any():
                     lo = mid
                 else:
@@ -1287,10 +1288,10 @@ class ExtremalGenerator:
                 raise RejectedError("violated before the anchor", "the start is fixed")
             if t_a - t_start < 1e-3 * before:
                 raise RejectedError("violated just before the anchor")
-            rb = k.propagate(t_a - eps, r["z"], t_start, p, constraint_events=False, **self._capped)
+            rb = k.propagate(t_a - eps, r.z, t_start, p, constraint_events=False, **self._capped)
         # Shift time so the motion starts at t0 (the problem does not depend on time).
         shift = t_start - self.t0
-        x0, lam0 = rb["z"][:n], rb["z"][n:]
+        x0, lam0 = rb.z[:n], rb.z[n:]
         t_in = t_a - shift
         tf = t_in + float(after)
         arcs = [(c, t_in, np.nan, 0.0)]
@@ -1452,7 +1453,7 @@ class ExtremalGenerator:
         shoot, order = self._shooting(x0, arcs)
         v = self._pack(shoot, order, lam0, arcs, tf)
         _, _, segs = shoot._evaluate(v, jac=False, record=True)
-        zf = segs[-1][-1]["z"]
+        zf = segs[-1][-1].z
         cost = running_cost(r for *_, r in segs)
         entries = tuple((kind, int(c)) for kind, c in shoot.entries)
         values = tuple((arcs[i][1], arcs[i][2], arcs[i][3]) for i in order)
@@ -1490,7 +1491,7 @@ class ExtremalGenerator:
         tr = shoot.trajectory(v, n_points or 401)
         k, p = self.kernels, self.params
         h = []
-        for ti, zi, aid in zip(tr["t"], tr["z"], tr["arc"], strict=True):
+        for ti, zi, aid in zip(tr.t, tr.z, tr.arc, strict=True):
             h.append(k.hamiltonian(ti, zi, p) if aid < 0 else k.boundary_hamiltonian(aid, ti, zi, p))
         return {"violation": float(np.max(d["free_arc_violation"], initial=0.0)),
                 "multiplier_min": float(min(mus, default=0.0)),
@@ -1540,7 +1541,7 @@ class ExtremalGenerator:
             m = dx @ null
             if self.free_time:
                 zt = shoot._evaluate(v, jac=False)[2][-1][-1]
-                m = np.hstack([m, zt["dz_dt1"][:n, None]])
+                m = np.hstack([m, zt.dz_dt1[:n, None]])
             sign, _ = np.linalg.slogdet(m) if m.shape[0] == m.shape[1] else (np.nan, 0)
             signs.append(sign)
         return times, np.array(signs)

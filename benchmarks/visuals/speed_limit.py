@@ -161,8 +161,8 @@ def _sample(
     shoot: MultiArcShooting, v: NDArray[np.float64], tt: NDArray[np.float64],
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], float, NDArray[np.float64]]:
     tr = shoot.trajectory(v, n_points=1200)
-    _, idx = np.unique(tr["t"], return_index=True)
-    times, zs, us = tr["t"][idx], tr["z"][idx], tr["u"][idx, 0]
+    _, idx = np.unique(tr.t, return_index=True)
+    times, zs, us = tr.t[idx], tr.z[idx], tr.u[idx, 0]
     tf = float(times[-1])
     s = tt * tf                          # on [0, t_f], resampled on a fixed grid of N_T points
     return (np.column_stack([np.interp(s, times, zs[:, i]) for i in range(4)]),
@@ -180,8 +180,8 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     viol: list[float] = []
     for rho, s in parts["penalty"]:
         tr = ks.trajectory(0, s.z0, s.tf, [V, D, UMAX, 1.0, rho], t_eval=tt * s.tf)
-        zs.append(tr["z"])
-        us.append(tr["u"][:, 0])
+        zs.append(tr.z)
+        us.append(tr.u[:, 0])
         tfs.append(s.tf)
         viol.append(s.max_violation)
     out.update(rho=np.array([r for r, _ in parts["penalty"]]), pen_z=np.array(zs),

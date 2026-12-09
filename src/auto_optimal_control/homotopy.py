@@ -315,7 +315,8 @@ class SolveOptions(TypedDict, total=False):
     tol: float
 
 
-class Reading(TypedDict):
+@dataclass(frozen=True, eq=False)
+class Reading:
     """A regularized solution as :meth:`Homotopy._read` labels it: the samples ``t``,
     ``z``, ``u``, the duration ``T`` from ``t0`` to ``tf``, the start ``z0``, per limit
     its violated intervals, and per bang-bang control its bound labels (1, 0, -1)."""
@@ -985,12 +986,12 @@ class Homotopy:
         if isinstance(shooting, MultiArcShooting):
             _, _, segs = shooting._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
             running = running_cost(r for *_, r in segs)
-            tf, xf = segs[-1][3], segs[-1][-1]["z"][:shooting.kernels.N_STATES]
+            tf, xf = segs[-1][3], segs[-1][-1].z[:shooting.kernels.N_STATES]
         else:
             x0, lam0, _, tf = shooting.unpack(v)
             r = shooting.kernels.propagate(shooting.t0, np.concatenate([x0, lam0]), tf,
                                            shooting.params, cost=True, **self.options)
-            running, xf = running_cost([r]), r["z"][:shooting.kernels.N_STATES]
+            running, xf = running_cost([r]), r.z[:shooting.kernels.N_STATES]
         return running + float(self._terminal(tf, list(xf), list(self.params)))
 
     def _end_functions(self) -> tuple[EndFn | None, EndFn | None]:
@@ -1091,22 +1092,22 @@ class Homotopy:
             lam0[states] = lam
             z0 = np.concatenate([shoot.x0, lam0])
             r = shoot._propagate(z0, tf, stm=with_jacobian)
-            zf, phi = r["z"], r["stm"]
+            zf, phi = r.z, r.stm
             psi = k.residual(z0, zf, nu, tf, shoot.params)[n:][rows]
             if not with_jacobian:
                 ham = np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))
                 return np.concatenate([psi, ham]) if free else psi
             assert phi is not None, "the STM is propagated with the Jacobian"
             jac = k.residual_jacobian(z0, zf, nu, tf, shoot.params)
-            r_zf = jac["zf"][n:][rows]
+            r_zf = jac.zf[n:][rows]
             columns = n + states
             jac_full = r_zf @ phi[:, columns]
             if not free:
                 return psi, jac_full
             h_t, h_z = k.hamiltonian_gradient(tf, zf, shoot.params)
             ham = np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))
-            top = np.hstack([jac_full, (r_zf @ r["dz_dt1"])[:, None]])
-            bottom = np.concatenate([h_z @ phi[:, columns], [float(h_t) + h_z @ r["dz_dt1"]]])
+            top = np.hstack([jac_full, (r_zf @ r.dz_dt1)[:, None]])
+            bottom = np.concatenate([h_z @ phi[:, columns], [float(h_t) + h_z @ r.dz_dt1]])
             return np.concatenate([psi, ham]), np.vstack([top, bottom])
         return system
 
@@ -1164,7 +1165,7 @@ class Homotopy:
                 except _FAILURES:
                     r = None
                 if r is not None:
-                    return whole.pack(lam0, r["z"][n:n + k.N_MULTIPLIERS], duration)
+                    return whole.pack(lam0, r.z[n:n + k.N_MULTIPLIERS], duration)
             # Otherwise the one-at-a-time traces below.
         paths = []
         for states, rows in blocks:
@@ -1200,7 +1201,7 @@ class Homotopy:
             r = whole._propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
         except _FAILURES:
             return None
-        return whole.pack(lam0, r["z"][n:n + k.N_MULTIPLIERS], duration)
+        return whole.pack(lam0, r.z[n:n + k.N_MULTIPLIERS], duration)
 
     @staticmethod
     def _common_time(paths: Sequence[Sequence[tuple[float, None, float]]]) -> float:
@@ -1251,7 +1252,7 @@ class Homotopy:
         def hamiltonian(lam_: NDArray[np.float64], tf: float) -> float:
             lam0 = np.zeros(k.N_STATES)
             lam0[states] = lam_
-            zf = shoot._propagate(np.concatenate([shoot.x0, lam0]), tf, stm=False)["z"]
+            zf = shoot._propagate(np.concatenate([shoot.x0, lam0]), tf, stm=False).z
             return float(np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))[0])
 
         h0 = hamiltonian(lam, duration)
@@ -1342,14 +1343,13 @@ class Homotopy:
             tr: ArcTrajectory | Trajectory = shoot.trajectory(v, n_points)   # stitched across its nodes
         else:
             single = kr.trajectory(shoot.t0, z0, tf, p, n_points=n_points, **self.options)
-            tr, crossings = single, (single["constraint_times"], single["constraint_index"])
-        t, zs, us = tr["t"], tr["z"], tr["u"]
+            tr, crossings = single, (single.constraint_times, single.constraint_index)
+        t, zs, us = tr.t, tr.z, tr.u
         duration = tf - shoot.t0
-        out: Reading = {"t": t, "z": zs, "u": us, "T": duration, "t0": shoot.t0, "tf": tf, "z0": z0,
-               "violated": [], "labels": {}}
+        out = Reading(t=t, z=zs, u=us, T=duration, t0=shoot.t0, tf=tf, z0=z0, violated=[], labels={})
         if barrier_scale is not None:
             for c in range(self.nc):
-                g = tr["g"][:, c]
+                g = tr.g[:, c]
                 margin = -float(g.max())
                 spans = []
                 if margin < BARRIER_NEAR * barrier_scale[c]:
@@ -1360,7 +1360,7 @@ class Homotopy:
                         merged[-1] = (merged[-1][0], b)
                     else:
                         merged.append((a, b))
-                out["violated"].append(merged)
+                out.violated.append(merged)
         # Violated intervals, from the located crossings and g between them.
         if crossings is None and barrier_scale is None and self.nc:
             raise ValueError("a multi-arc solution is read with barrier_scale (no crossings are located on it)")
@@ -1369,7 +1369,7 @@ class Homotopy:
             cross = np.sort(times[index == c])
             ts = np.concatenate([[shoot.t0], cross, [tf]])
             mids = 0.5 * (ts[:-1] + ts[1:])
-            gm = np.interp(mids, t, tr["g"][:, c])
+            gm = np.interp(mids, t, tr.g[:, c])
             spans = [(a, b) for a, b, g in zip(ts[:-1], ts[1:], gm, strict=True) if g > 0 and b > a]
             merged = []
             for a, b in spans:
@@ -1377,7 +1377,7 @@ class Homotopy:
                     merged[-1] = (merged[-1][0], b)
                 else:
                     merged.append((a, b))
-            out["violated"].append(merged)
+            out.violated.append(merged)
         controls = list(kr.system.controls)
         for u in self.bang_bang:
             j = controls.index(u)
@@ -1387,7 +1387,7 @@ class Homotopy:
             lab = np.zeros(len(t), dtype=int)
             lab[us[:, j] >= hi - tol] = 1
             lab[us[:, j] <= lo + tol] = -1
-            out["labels"][u] = lab
+            out.labels[u] = lab
         return out
 
     @staticmethod
@@ -1411,9 +1411,9 @@ class Homotopy:
         while a limit without exact arcs is violated).
         """
         kx = self.exact_kernels
-        t, duration = read["t"], read["T"]
+        t, duration = read.t, read.T
         options = []                       # per violated interval: kinds to try
-        for c, spans in enumerate(read["violated"]):
+        for c, spans in enumerate(read.violated):
             for a, b in spans:
                 if not kx.EXACT_ARCS[c]:
                     return [], False
@@ -1423,7 +1423,7 @@ class Homotopy:
                 elif kx.CONSTRAINT_ORDERS[c] >= 3:
                     kinds = ["touch"]          # no arcs at order 3 or more
                 options.append([(k, c, a, b) for k in kinds])
-        limited = [(a, b) for spans in read["violated"] for a, b in spans]
+        limited = [(a, b) for spans in read.violated for a, b in spans]
 
         def on_limit(a: float, b: float) -> float:
             return sum(max(0.0, min(b, y) - max(a, x)) for x, y in limited)
@@ -1432,7 +1432,7 @@ class Homotopy:
         singular_choices = []              # per control: list of run subsets
         ramps = {}                         # per control: pieces that count against readiness
         near = 0.02 * duration
-        for u, lab in read["labels"].items():
+        for u, lab in read.labels.items():
             # Stretches strictly between the bounds, cut where a limit is
             # violated (the control there is the one riding the limit).
             pieces = []
@@ -1483,7 +1483,7 @@ class Homotopy:
         Adds the joins, the bounds held next to singular arcs and the
         switches of controls with singular arcs on free arcs.
         """
-        t, duration = read["t"], read["T"]
+        t, duration = read.t, read.T
         special = [(a, b) for kind, _, a, b in items]
         for (_a1, b1), (a2, _b2) in pairwise(special):
             if a2 < b1 - 0.02 * duration:
@@ -1507,7 +1507,7 @@ class Homotopy:
         # Labels on free arcs for frozen controls: segments and switches.
         held = {}
         for u in frozen:
-            lab = read["labels"][u]
+            lab = read.labels[u]
             segs = []                      # (start, end, label) of free labeled stretches
             for value in (1, -1):
                 for a, b in self._runs(t, free & (lab == value)):
@@ -1560,7 +1560,7 @@ class Homotopy:
         jitter_rng: "Generator | None" = None,
     ) -> tuple[list[ArcEntry], list[Guess]] | None:
         """Arc entries and their values; ``jitter_rng`` perturbs the times."""
-        duration, t0, tf = read["T"], read["t0"], read["tf"]
+        duration, t0, tf = read.T, read.t0, read.tf
         times = []
         for _, ev in timeline:
             if ev[0] in ("boundary", "touch"):
@@ -1615,7 +1615,7 @@ class Homotopy:
     ) -> list[ArcValues | float]:
         """Fill in boundary ``pi`` and touch ``nu`` from the regularized costates."""
         kx, p, n = shoot.kernels, shoot.params, shoot.kernels.N_STATES
-        t, zs = read["t"], read["z"]
+        t, zs = read.t, read.z
 
         def z_at(ti: float) -> NDArray[np.float64]:
             return np.array([np.interp(ti, t, zs[:, i]) for i in range(zs.shape[1])])
@@ -1630,7 +1630,7 @@ class Homotopy:
                 pi = np.zeros(q)
                 try:
                     za = z_at(a)
-                    back = kx.propagate_boundary(c, b, z_at(b), a, p, **self.options)["z"]
+                    back = kx.propagate_boundary(c, b, z_at(b), a, p, **self.options).z
                     _, n_x, _, _ = kx.tangency_gradient(c, a, za, p)
                     pi = np.linalg.lstsq(n_x.T, za[n:] - back[n:], rcond=None)[0]
                 except _FAILURES:
@@ -1643,7 +1643,7 @@ class Homotopy:
                 nu = 0.0
                 try:
                     _, n_x, _, _ = kx.tangency_gradient(c, tc, z_at(tc), p)
-                    w = 0.02 * read["T"]
+                    w = 0.02 * read.T
                     jump = z_at(tc - w)[n:] - z_at(tc + w)[n:]
                     nu = float(np.linalg.lstsq(n_x[:1].T, jump, rcond=None)[0][0])
                 except _FAILURES:
@@ -1858,7 +1858,7 @@ class Homotopy:
         x0, lam0, nu, tf = shoot.unpack(np.asarray(v, dtype=float))
         p = np.asarray(shoot.params, dtype=float)
         r_p = shoot.kernels.residual_jacobian(np.concatenate([x0, lam0]), zf, nu, tf,
-                                              p)["p"][shoot._rows]
+                                              p).p[shoot._rows]
         out = np.zeros(n_rows)
         out[:len(r_p)] = r_p[:, len(p) - self.nc:] @ doff
         for r, c in shoot.limit_rows:
@@ -1978,13 +1978,13 @@ class Homotopy:
         try:
             if isinstance(shoot, MultiArcShooting):
                 res, jac, segs = shoot._evaluate(v, jac=True)
-                zf = np.asarray(segs[-1][-1]["z"], dtype=float)
+                zf = np.asarray(segs[-1][-1].z, dtype=float)
                 # Kept for the margins' rates at this solution (R64, Lemma MR).
                 self._jac_eval = (shoot.memo_key(v), segs, list(shoot.segment_starts))
             else:
                 res, jac = shoot.residual_jacobian(v)
                 x0, lam0, _, tf = shoot.unpack(v)
-                zf = np.asarray(shoot._propagate(np.concatenate([x0, lam0]), tf, stm=False)["z"])
+                zf = np.asarray(shoot._propagate(np.concatenate([x0, lam0]), tf, stm=False).z)
             rhs = -self._route_rows(shoot, v, dle, doff, res, jac, zf)
             try:
                 t = np.linalg.solve(jac, rhs)
@@ -2012,7 +2012,7 @@ class Homotopy:
                 return [(t, k.constraint_batch(t, z, shoot.params), ())]
             tr = k.trajectory(shoot.t0, z0, tf, shoot.params,
                               n_points=n_points, constraint_events=False, **self.options)
-            return [(tr["t"], tr["g"], ())]
+            return [(tr.t, tr.g, ())]
         if getattr(self, "one_sampling", False):
             # The trajectory that R25's densities sample (memoized), split where the arc
             # changes: one integration of the solution serves both checks.
@@ -2027,12 +2027,12 @@ class Homotopy:
     ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
         """``_free_samples`` from a trajectory: its runs of one arc, each with the limits
         it rides (none on a free arc)."""
-        a_mat, act = tr["arc"], tr["active"]
+        a_mat, act = tr.arc, tr.active
         cuts = [0] + [i for i in range(1, len(a_mat)) if a_mat[i] != a_mat[i - 1]] + [len(a_mat)]
         out = []
         for a, b in pairwise(cuts):
             active = tuple(int(c) for c in np.flatnonzero(act[a])) if a_mat[a] >= 0 else ()
-            out.append((tr["t"][a:b], tr["g"][a:b], active))
+            out.append((tr.t[a:b], tr.g[a:b], active))
         return out
 
     def _sample_segments(
@@ -2116,22 +2116,22 @@ class Homotopy:
         for (kind, c), val in zip(arcs, values, strict=True):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
                 continue
-            on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
+            on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
             if len(on) < 3:
                 continue
             mu, eta = np.empty(len(on)), np.empty(len(on))
-            arc_ids = tr["arc"][on]
+            arc_ids = tr.arc[on]
             for aid in np.unique(arc_ids):
                 sel = arc_ids == aid
                 rows = on[sel]
-                m = k.boundary_multiplier_batch(int(aid), tr["t"][rows], tr["z"][rows], p)
+                m = k.boundary_multiplier_batch(int(aid), tr.t[rows], tr.z[rows], p)
                 col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(int(aid))).index(c)
                 mu[sel] = m[:, col]
                 # eta = -dmu/dt along the riding flow, exactly: the multiplier's own
                 # gradient (generated with it) on the arc's dynamics.
-                eta[sel] = -k.boundary_multiplier_rate_batch(int(aid), tr["t"][rows], tr["z"][rows],
+                eta[sel] = -k.boundary_multiplier_rate_batch(int(aid), tr.t[rows], tr.z[rows],
                                                              p)[:, col]
-            t = tr["t"][on]
+            t = tr.t[on]
             dt = np.diff(t)
             keep = dt > 0
             # The rise of the continuous part of mu: a jump between two samples at one
@@ -2329,7 +2329,7 @@ class Homotopy:
                                                   d_to, True, False, flags or {})
                     except _FAILURES:
                         break
-                    t_cur, z_cur, dt_cur = t_to, np.asarray(r["z"], dtype=float), d_to
+                    t_cur, z_cur, dt_cur = t_to, np.asarray(r.z, dtype=float), d_to
                 gx = np.asarray(k.tangency_first(c, t_cur, z_cur, p)[1], dtype=float)[0]
                 rate[c] = float(gx @ (np.asarray(d_cur)[:n] @ direction)) - doff[c]
                 if where == 1:
@@ -2378,7 +2378,7 @@ class Homotopy:
             tr = k.trajectory(ta, za, tb, shoot.params, n_points=m, constraint_events=False,
                               arc=shoot._free_arc(ta, za, flags or {}), frozen=sorted(flags or {}),
                               **self.options)
-            return tr["t"], tr["g"], ()
+            return tr.t, tr.g, ()
         if kind == "boundary":
             assert aid is not None, "a boundary segment names its limit"
             ts, zs = sample_segment(k.BoundaryDynamics(aid, shoot.params), ta, tb, za, m,
@@ -2801,7 +2801,7 @@ class Homotopy:
         except Exception:
             return {}
         duration = shoot.unpack(v)[3] - shoot.t0
-        ts, zs, us = np.asarray(tr["t"]), tr["z"], np.asarray(tr["u"], dtype=float)
+        ts, zs, us = np.asarray(tr.t), tr.z, np.asarray(tr.u, dtype=float)
         out = {}
         for i in touches:
             c, tc = arcs[i][1], float(values[i][0])
@@ -2848,11 +2848,11 @@ class Homotopy:
         p[len(p) - self.nc:] = 0.0                 # the offsets come last
         if isinstance(shoot, MultiArcShooting):
             _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
-            t, z = (shoot.t0, segs[0][4]) if which == 0 else (segs[-1][3], segs[-1][-1]["z"])
+            t, z = (shoot.t0, segs[0][4]) if which == 0 else (segs[-1][3], segs[-1][-1].z)
         else:
             x0, lam0, _, tf = shoot.unpack(v)
             z0 = np.concatenate([x0, lam0])
-            t, z = (shoot.t0, z0) if which == 0 else (tf, shoot._propagate(z0, tf, stm=False)["z"])
+            t, z = (shoot.t0, z0) if which == 0 else (tf, shoot._propagate(z0, tf, stm=False).z)
         return abs(float(shoot.kernels.constraint(t, z, p)[c])) < 1e-5
 
     def _end_structure(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure | None:
@@ -2893,14 +2893,14 @@ class Homotopy:
         arcs, values = self._arcs_of(shoot, v)
         tr = shoot.trajectory(v, 801)
         k, p = shoot.kernels, shoot.params
-        lo, hi = k.control_bounds_batch(tr["t"], tr["z"], p)
-        over = np.maximum(tr["u"] - hi, lo - tr["u"]).max(axis=1)
-        bad = (over > 1e-6 * np.maximum(hi - lo, 1e-12).max(axis=1)) & (tr["active"].sum(axis=1) >= 2)
+        lo, hi = k.control_bounds_batch(tr.t, tr.z, p)
+        over = np.maximum(tr.u - hi, lo - tr.u).max(axis=1)
+        bad = (over > 1e-6 * np.maximum(hi - lo, 1e-12).max(axis=1)) & (tr.active.sum(axis=1) >= 2)
         if not bad.any():
             return None
-        t_bad = tr["t"][bad]
+        t_bad = tr.t[bad]
         ta, tb = float(t_bad[0]), float(t_bad[-1])
-        margin = 1e-3 * (tr["t"][-1] - tr["t"][0])
+        margin = 1e-3 * (tr.t[-1] - tr.t[0])
         hit = [i for i, ((kind, _), val) in enumerate(zip(arcs, values, strict=True))
                if kind == "boundary" and val[0] <= tb and val[1] >= ta]
         options: list[Structure] = []
@@ -3273,7 +3273,7 @@ class Homotopy:
                 if float(np.linalg.norm(f)) < tol:
                     break
                 col = self._route_rows(shoot, x[:-1], dle, doff, res, jac,
-                                       np.asarray(segs[-1][-1]["z"], dtype=float))
+                                       np.asarray(segs[-1][-1].z, dtype=float))
                 a = np.zeros((n + 1, n + 1))
                 a[:n, :n], a[:n, n], a[n, :n] = jac, col, row
                 x = x + np.linalg.solve(a, -f)
@@ -3533,7 +3533,7 @@ class Homotopy:
         try:
             # dR/ds exact (Lemmas WS and OF, or PM), from this evaluation.
             r_s = self._route_rows(shoot, v, dle, np.asarray(doff, dtype=float), res, jac,
-                                   np.asarray(segs[-1][-1]["z"], dtype=float))
+                                   np.asarray(segs[-1][-1].z, dtype=float))
         except ValueError as exc:
             # No exact dR/ds (Lemma PM does not cover the structure): no rates either.
             raise ShootingError(f"no exact route derivative: {exc}", "other") from exc
@@ -3562,7 +3562,7 @@ class Homotopy:
         for kind, aid, ta, tb, za, _flags, rr in segs:
             if not (min(ta, tb) <= t_star + window and max(ta, tb) >= t_star - window):
                 continue
-            for tt, zz in ((ta, za), (tb, rr["z"])):
+            for tt, zz in ((ta, za), (tb, rr.z)):
                 u = np.asarray(k.control(tt, zz, p) if kind is None
                                else k.boundary_control(_arc_id(aid), tt, zz, p), dtype=float)
                 lo, hi = (np.asarray(x, dtype=float) for x in k.control_bounds(tt, zz, p))
@@ -3719,11 +3719,11 @@ class Homotopy:
             tr = shoot.trajectory(v, n_points=4001)
         except Exception:
             return None
-        inside = np.flatnonzero((tr["t"] >= a) & (tr["t"] <= b))
+        inside = np.flatnonzero((tr.t >= a) & (tr.t <= b))
         if len(inside) < 3:
             return None
-        j0 = inside[int(np.argmax(tr["g"][inside, c]))]
-        t0, z0 = float(tr["t"][j0]), tr["z"][j0]
+        j0 = inside[int(np.argmax(tr.g[inside, c]))]
+        t0, z0 = float(tr.t[j0]), tr.z[j0]
         a_, _d = obj.rate_parts(c, t0, z0)
         lo_, hi_ = (np.asarray(x, dtype=float) for x in shoot.kernels.control_bounds(t0, z0, shoot.params))
         reach = float(np.abs(a_) @ (0.5 * (hi_ - lo_)))
@@ -3748,11 +3748,11 @@ class Homotopy:
             tr = shoot.trajectory(v, n_points=4001)
         except Exception:
             return a, b
-        ts, zs = tr["t"], tr["z"]
+        ts, zs = tr.t, tr.z
         inside = np.flatnonzero((ts >= a) & (ts <= b))
         if len(inside) < 3:
             return a, b
-        g = tr["g"][inside, c]
+        g = tr.g[inside, c]
         j0 = int(np.argmax(g))
 
         def ok(j: int) -> bool:
@@ -3918,7 +3918,7 @@ class Homotopy:
                 try:
                     # dR/ds exact (Lemmas WS and OF, or PM).
                     col = self._route_rows(shoot, x[:-1], dle, doff, res, jac_full,
-                                           np.asarray(segs[-1][-1]["z"], dtype=float))
+                                           np.asarray(segs[-1][-1].z, dtype=float))
                 except ValueError:
                     col = None
             else:
@@ -4178,21 +4178,21 @@ class Homotopy:
         for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
                 continue
-            on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
+            on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
             if len(on) < 3:
                 continue
             mu = []
             for j in on:
-                aid = int(tr["arc"][j])
+                aid = int(tr.arc[j])
                 col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(aid)).index(c)
-                mu.append(float(np.atleast_1d(k.boundary_multiplier(aid, tr["t"][j], tr["z"][j], p))[col]))
+                mu.append(float(np.atleast_1d(k.boundary_multiplier(aid, tr.t[j], tr.z[j], p))[col]))
             mu = np.asarray(mu)
             jumps = np.diff(mu)
             j = int(np.argmax(jumps))
             if not jumps[j] > 1e-6 * max(1.0, float(np.abs(mu).max())):
                 continue
             if best is None or jumps[j] > best[0]:
-                best = (jumps[j], i, float(tr["t"][on[j + 1]]), mu[j], mu[j + 1])
+                best = (jumps[j], i, float(tr.t[on[j + 1]]), mu[j], mu[j + 1])
         if best is None:
             return None
         _, i, t_j, mu_lo, mu_hi = best
@@ -4225,14 +4225,14 @@ class Homotopy:
         for (kind, c), val in zip(arcs, values, strict=True):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
                 continue
-            on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
+            on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
             if len(on) < 3:
                 continue
             mu = []
             for j in on:
-                aid = int(tr["arc"][j])
+                aid = int(tr.arc[j])
                 col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(aid)).index(c)
-                mu.append(float(np.atleast_1d(k.boundary_multiplier(aid, tr["t"][j], tr["z"][j], p))[col]))
+                mu.append(float(np.atleast_1d(k.boundary_multiplier(aid, tr.t[j], tr.z[j], p))[col]))
             mu = np.asarray(mu)
             low = np.minimum.accumulate(mu)
             rise = mu - low
@@ -4240,7 +4240,7 @@ class Homotopy:
             if rise[jh] <= 1e-6:
                 continue
             jl = int(np.flatnonzero(mu[:jh + 1] == low[jh])[-1])
-            ta, tb = float(tr["t"][on[jl]]), float(tr["t"][on[jh]])
+            ta, tb = float(tr.t[on[jl]]), float(tr.t[on[jh]])
             near = sorted(range(len(times)), key=lambda e: abs(times[e] - 0.5 * (ta + tb)))[:3]
             out.append(f"{n[c]} by {rise[jh]:.3g} on [{ta:.5f}, {tb:.5f}] near "
                        + ", ".join(f"{labels[e][0]}:{n[labels[e][1]]}@{times[e]:.5f}" for e in near))
@@ -4269,13 +4269,13 @@ class Homotopy:
         for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] not in orders:
                 continue
-            on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
+            on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
             if len(on) < 3:
                 continue
             mu = []
             for j in on:
-                aid = tr["arc"][j]
-                m_ = k.boundary_multiplier(aid, tr["t"][j], tr["z"][j], p)
+                aid = tr.arc[j]
+                m_ = k.boundary_multiplier(aid, tr.t[j], tr.z[j], p)
                 mu.append(float(np.atleast_1d(m_)[0]) if aid < k.N_CONSTRAINTS
                           else float(np.atleast_1d(m_)[list(k.arc_constraints(aid)).index(c)]))
             mu = np.asarray(mu)
@@ -4285,7 +4285,7 @@ class Homotopy:
             if rise[j_hi] <= 1e-6 * max(1.0, float(np.abs(mu).max())):
                 continue
             j_lo = int(np.flatnonzero(mu[:j_hi + 1] == run_min[j_hi])[-1])
-            t_lo, t_hi = float(tr["t"][on[j_lo]]), float(tr["t"][on[j_hi]])
+            t_lo, t_hi = float(tr.t[on[j_lo]]), float(tr.t[on[j_hi]])
             score = rise[j_hi]
             if getattr(self, "relative_rise", False):
                 score = rise[j_hi] / max(float(np.abs(mu).max()), 1e-300)
@@ -4296,7 +4296,7 @@ class Homotopy:
             if best is not None and score <= best[0]:
                 continue
             best = (score, i, t_lo, t_hi, mu[j_lo], mu[j_hi], j_lo == 0, j_hi == len(on) - 1,
-                    tr["t"][on], mu, on)
+                    tr.t[on], mu, on)
         if best is None:
             return None
         _, i, t_lo, t_hi, mu_lo, mu_hi, at_entry, at_exit, t_on, mu_on, on_idx = best
@@ -4311,13 +4311,13 @@ class Homotopy:
             c_r = arcs[i][1]
             idx = np.asarray(on_idx)
             dmu_on = np.empty(len(idx))
-            ids = tr["arc"][idx]
+            ids = tr.arc[idx]
             for aid in np.unique(ids):
                 sel = ids == aid
                 col = (0 if aid < k.N_CONSTRAINTS
                        else list(k.arc_constraints(int(aid))).index(c_r))
                 dmu_on[sel] = k.boundary_multiplier_rate_batch(
-                    int(aid), tr["t"][idx[sel]], tr["z"][idx[sel]], p)[:, col]
+                    int(aid), tr.t[idx[sel]], tr.z[idx[sel]], p)[:, col]
             return self._split_rising_order2(arcs, values, i, t_lo, t_hi, mu_lo, mu_hi,
                                              at_entry, at_exit, t_on, mu_on, duration, dmu_on)
         self.diagnostics.fired("R5")
@@ -4362,13 +4362,13 @@ class Homotopy:
             c_split = arcs[i][1]
             on_idx = np.asarray(on_idx)
             eta_on = np.empty(len(on_idx))
-            ids = tr["arc"][on_idx]
+            ids = tr.arc[on_idx]
             for aid in np.unique(ids):
                 sel = ids == aid
                 col = (0 if aid < k.N_CONSTRAINTS
                        else list(k.arc_constraints(int(aid))).index(c_split))
                 eta_on[sel] = -k.boundary_multiplier_rate_batch(
-                    int(aid), tr["t"][on_idx[sel]], tr["z"][on_idx[sel]], p)[:, col]
+                    int(aid), tr.t[on_idx[sel]], tr.z[on_idx[sel]], p)[:, col]
             gap = self._split_gap(t_on, mu_on, self._split_weights(shoot, tr, on_idx, c_split),
                                   eta=eta_on)
             if gap is not None and a < gap[0] < gap[1] < b:
@@ -4417,19 +4417,19 @@ class Homotopy:
             return None
         k, p = shoot.kernels, shoot.params
         idx = np.asarray(idx)
-        j = int(np.argmin(np.abs(tr["t"][idx] - t_rise)))
-        a_vec = np.abs(np.asarray(obj.rate_parts(c, float(tr["t"][idx[j]]), tr["z"][idx[j]])[0], float))
+        j = int(np.argmin(np.abs(tr.t[idx] - t_rise)))
+        a_vec = np.abs(np.asarray(obj.rate_parts(c, float(tr.t[idx[j]]), tr.z[idx[j]])[0], float))
         moving = [kk for kk in range(len(a_vec)) if a_vec[kk] > 1e-6 * max(a_vec.max(), 1e-300)]
 
         def held(q: int) -> tuple[int, ...]:
-            lo, hi = (np.asarray(x, float) for x in k.control_bounds(tr["t"][q], tr["z"][q], p))
-            u = np.asarray(tr["u"][q], float)
+            lo, hi = (np.asarray(x, float) for x in k.control_bounds(tr.t[q], tr.z[q], p))
+            u = np.asarray(tr.u[q], float)
             return tuple(kk for kk in moving
                          if min(u[kk] - lo[kk], hi[kk] - u[kk]) <= 1e-6 * (hi[kk] - lo[kk]))
 
         for q in range(max(j - samples, 1), min(j + samples + 1, len(idx))):
             if held(idx[q]) != held(idx[q - 1]):
-                return float(tr["t"][idx[q]])
+                return float(tr.t[idx[q]])
         return None
 
     @staticmethod
@@ -4479,10 +4479,10 @@ class Homotopy:
         k, p = shoot.kernels, shoot.params
         out = np.ones(len(idx))
         for n, j in enumerate(idx):
-            t, z, u = float(tr["t"][j]), tr["z"][j], np.asarray(tr["u"][j], float)
+            t, z, u = float(tr.t[j]), tr.z[j], np.asarray(tr.u[j], float)
             lo, hi = (np.asarray(b, float) for b in k.control_bounds(t, z, p))
             f = np.flatnonzero(np.minimum(u - lo, hi - u) > 1e-6 * (hi - lo))
-            rows = [c] + [int(cc) for cc in np.flatnonzero(tr["active"][j]) if cc != c]
+            rows = [c] + [int(cc) for cc in np.flatnonzero(tr.active[j]) if cc != c]
             try:
                 a = np.array([obj.rate_parts(cc, t, z)[0] for cc in rows])[:, f]
                 m = a @ np.linalg.solve(obj.R[np.ix_(f, f)], a.T)
@@ -4736,7 +4736,7 @@ class Homotopy:
             return None
         diffs = np.array([np.asarray(k.constraint(t, z, p_here), dtype=float)
                           - np.asarray(k.constraint(t, z, p_there), dtype=float)
-                          for t, z in zip(tr["t"], tr["z"], strict=True)])
+                          for t, z in zip(tr.t, tr.z, strict=True)])
         off0 = diffs.mean(axis=0)
         if np.max(np.abs(diffs - off0)) > 1e-9 * max(1.0, float(np.max(scale))):
             return None                    # not the limits' values alone
@@ -5168,9 +5168,8 @@ class Homotopy:
                 if self.check_lemmas:
                     from auto_optimal_control.lemmas import check
                     try:
-                        for lemma, n_bad in check(done[0], done[1].v).items():
-                            if n_bad:
-                                self.diagnostics.oracle(lemma)
+                        for lemma in check(done[0], done[1].v).failed():
+                            self.diagnostics.oracle(lemma)
                     except _FAILURES:
                         self.diagnostics.oracle("check failed")
                 if changed:
@@ -5601,11 +5600,11 @@ class Homotopy:
         segs = sh._evaluate(np.asarray(v, dtype=float), jac=False)[2] if isinstance(sh, MultiArcShooting) \
             else None
         if segs is not None:
-            z_t = segs[-1][-1]["z"]
+            z_t = segs[-1][-1].z
         else:
             x0, lam0, _, tf_ = sh.unpack(v)
             z_t = sh.kernels.propagate(sh.t0, np.concatenate([x0, lam0]), tf_, sh.params,
-                                       **self.options)["z"]
+                                       **self.options).z
         duration = rr.solution.tf
         lam0 = -signs * z_t[n:]
         arcs, values = self._arcs_of(sh, v)
@@ -5789,7 +5788,7 @@ class Homotopy:
                                n_points=2001, **self.options)
             cost = abs(self._regularized_cost(shoot, v)) or 1.0
             for c in np.flatnonzero(new):
-                p_mat = np.trapezoid(np.maximum(tr["g"][:, c], 0.0) ** 2 / 2, tr["t"])
+                p_mat = np.trapezoid(np.maximum(tr.g[:, c], 0.0) ** 2 / 2, tr.t)
                 rho_ref[c] = cost / max(p_mat, 1e-300)
                 self._say(f"limit {kr.CONSTRAINT_NAMES[c]} violated: rho_ref = {rho_ref[c]:.3g}")
             return new
@@ -6015,7 +6014,7 @@ class Homotopy:
         x0, lam0, _, tf = shoot0.unpack(sol.v)
         tr = self.kr.trajectory(shoot0.t0, np.concatenate([x0, lam0]), tf, shoot0.params,
                                 n_points=2001, **self.options)
-        t, g = tr["t"], tr["g"]
+        t, g = tr.t, tr.g
         scale = np.maximum(np.maximum(g.max(axis=0) - g.min(axis=0), np.abs(g.max(axis=0))),
                            1e-12)
         off0 = np.maximum(g.max(axis=0) + BARRIER_CLEARANCE * scale, 0.0)
@@ -6060,10 +6059,10 @@ class Homotopy:
         # The unconstrained answer, with the node values its trajectory takes.
         lo = float(np.log10(BARRIER_START)) - BARRIER_RAMP
         ms = shooting_at((le0, lo, 0.0))
-        duration0 = tr["t"][0]
+        duration0 = tr.t[0]
         times = [duration0 + j / BARRIER_NODES * (tf - duration0) for j in range(1, BARRIER_NODES)]
-        z_nodes = np.array([[np.interp(tj, tr["t"], tr["z"][:, i])
-                             for i in range(tr["z"].shape[1])] for tj in times])
+        z_nodes = np.array([[np.interp(tj, tr.t, tr.z[:, i])
+                             for i in range(tr.z.shape[1])] for tj in times])
         v_start = ms.with_nodes(ms.pack_arcs(sol.v, []), z_nodes)
         state = _BarrierState(v_start)
         hits = []
@@ -6076,7 +6075,7 @@ class Homotopy:
             read = self._read(sh, r.v, barrier_scale=scale)
             accepted, tried, _ = self._attempt(read, r.v[:sh.n_base], n_jitter, rng, tol)
             step.candidates = tried
-            on = [kb.CONSTRAINT_NAMES[c] for c, sp_ in enumerate(read["violated"]) if sp_]
+            on = [kb.CONSTRAINT_NAMES[c] for c, sp_ in enumerate(read.violated) if sp_]
             self._say(f"  barrier {time.perf_counter() - started:5.1f} s: eps = {eps:.3g}  "
                       f"delta x {10.0 ** ld:.3g}  limits on: "
                       f"{', '.join(on) or 'none'}  candidates tried: {tried}, "
@@ -6335,7 +6334,7 @@ class Homotopy:
         x0, lam0, _, tf = shoot.unpack(v)
         r = shoot.kernels.propagate(shoot.t0, np.concatenate([x0, lam0]), tf, shoot.params,
                                     cost=True, **self.options)
-        xf = r["z"][:shoot.kernels.N_STATES]
+        xf = r.z[:shoot.kernels.N_STATES]
         return running_cost([r]) + float(self._terminal(tf, list(xf), list(self.params)))
 
     @staticmethod

@@ -99,7 +99,7 @@ def _sample(k: Kernels, z0: NDArray[np.float64], params: ArrayLike, tf: float, n
         tr = k.trajectory(0.0, z0, tf, params, n_points=n)
     except (RuntimeError, ValueError):
         return None
-    if tr["status"] != 0 or not np.all(np.isfinite(tr["z"])):
+    if tr.status != 0 or not np.all(np.isfinite(tr.z)):
         return None
     return tr
 
@@ -146,9 +146,9 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_tries: int = 200, ver
         tr = _sample(kh, np.concatenate([x0, v[:7]]), [*base, 1.0], tf, 201)
         if tr is None:
             continue
-        pos.append(tr["z"][:, :3])
-        thr.append(tr["u"][:, 3])
-        mass.append(tr["z"][:, 6] * m.m0)
+        pos.append(tr.z[:, :3])
+        thr.append(tr.u[:, 3])
+        mass.append(tr.z[:, 6] * m.m0)
         r_s.append(res)
     out["shoot_t"] = np.linspace(0, tf, 201)
     out["shoot_r"], out["shoot_delta"], out["shoot_R"] = np.array(pos), np.array(thr), np.array(r_s)
@@ -169,9 +169,9 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_tries: int = 200, ver
         eps.append(e)
         if tr is None:
             raise RuntimeError(f"the continuation's extremal at eps = {e:g} cannot be sampled")
-        cr.append(tr["z"][:, :3])
-        cd.append(tr["u"][:, 3])
-        cm.append(tr["z"][:, 6] * m.m0)
+        cr.append(tr.z[:, :3])
+        cd.append(tr.u[:, 3])
+        cm.append(tr.z[:, 6] * m.m0)
     out["cont_t"] = np.linspace(0, tf, 601)
     out["cont_eps"], out["cont_r"] = np.array(eps), np.array(cr)
     out["cont_delta"], out["cont_m"] = np.array(cd), np.array(cm)
@@ -182,19 +182,19 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_tries: int = 200, ver
     tr = _sample(kf, fuel.z0, base, tf, 721)
     if tr is None:
         raise RuntimeError("the fuel-optimal extremal cannot be sampled")
-    s_mat = np.array([kf.switching(ti, zi, base)[0] for ti, zi in zip(tr["t"], tr["z"], strict=True)])
+    s_mat = np.array([kf.switching(ti, zi, base)[0] for ti, zi in zip(tr.t, tr.z, strict=True)])
     r = kf.propagate(fuel.t0, fuel.z0, tf, base)
-    out["fuel_t"], out["fuel_r"] = tr["t"], tr["z"][:, :3]
-    out["fuel_delta"], out["fuel_dir"] = tr["u"][:, 3], tr["u"][:, :3]
-    out["fuel_m"], out["fuel_S"] = tr["z"][:, 6] * m.m0, s_mat
-    out["switch_t"] = r["switch_times"]
+    out["fuel_t"], out["fuel_r"] = tr.t, tr.z[:, :3]
+    out["fuel_delta"], out["fuel_dir"] = tr.u[:, 3], tr.u[:, :3]
+    out["fuel_m"], out["fuel_S"] = tr.z[:, 6] * m.m0, s_mat
+    out["switch_t"] = r.switch_times
     out["fuel_residual"] = np.asarray(fuel.residual_norm)
     say(f"fuel: m(tf) = {out['fuel_m'][-1]:.4f} kg, switches at "
         f"{np.round(out['switch_t'] / DAY, 1).tolist()} days")
 
     # Planets along the flight, and their full orbits.
-    out["earth"] = _kepler(m.r_earth, m.v_earth, tr["t"], m.mu)
-    out["mars"] = _kepler(m.r_mars, m.v_mars, tr["t"][::-1], m.mu)[::-1]
+    out["earth"] = _kepler(m.r_earth, m.v_earth, tr.t, m.mu)
+    out["mars"] = _kepler(m.r_mars, m.v_mars, tr.t[::-1], m.mu)[::-1]
     for name, r0, v0 in (("earth_orbit", m.r_earth, m.v_earth), ("mars_orbit", m.r_mars, m.v_mars)):
         p = _period(r0, v0, m.mu)
         out[name] = _kepler(r0, v0, np.linspace(0, p, 361), m.mu)

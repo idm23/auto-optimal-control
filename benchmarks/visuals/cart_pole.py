@@ -151,9 +151,9 @@ def _sample(
         tr = k.trajectory(0.0, z0, p[6], p, n_points=n)
     except (RuntimeError, ValueError):
         return None
-    if tr["status"] != 0 or not np.all(np.isfinite(tr["z"])):
+    if tr.status != 0 or not np.all(np.isfinite(tr.z)):
         return None
-    return tr["t"], tr["z"][:, :4], tr["u"][:, 0]
+    return tr.t, tr.z[:, :4], tr.u[:, 0]
 
 
 def record(cache_dir: Path | None = None, seed: int = 0, n_random: int = 400, verbose: bool = True) -> Recorded:

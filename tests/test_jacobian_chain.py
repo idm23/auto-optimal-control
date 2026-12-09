@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.kernel_types import expect_success
+
 if TYPE_CHECKING:
     from auto_optimal_control.build import Kernels
     from auto_optimal_control.numeric import NumericSystem
@@ -26,13 +28,13 @@ def residual_and_jacobian(
     """Unknowns v = [z0 (NZ), nu (NNU), tf]: R(v) and dR/dv."""
     nz, nnu = k.N_Z, k.N_MULTIPLIERS
     z0, nu, tf = v[:nz], v[nz:nz + nnu], v[-1]
-    r = k.propagate(t0, z0, tf, p, stm=True, rtol=1e-13, atol=1e-14)
-    stm = r["stm"]
+    r = expect_success(k.propagate(t0, z0, tf, p, stm=True, rtol=1e-13, atol=1e-14))
+    stm = r.stm
     assert stm is not None
-    res = k.residual(z0, r["z"], nu, tf, p)
-    jac = k.residual_jacobian(z0, r["z"], nu, tf, p)
-    d_r = np.hstack([jac["z0"] + jac["zf"] @ stm, jac["nu"],
-                    (jac["tf"] + jac["zf"] @ r["dz_dt1"])[:, None]])
+    res = k.residual(z0, r.z, nu, tf, p)
+    jac = k.residual_jacobian(z0, r.z, nu, tf, p)
+    d_r = np.hstack([jac.z0 + jac.zf @ stm, jac.nu,
+                    (jac.tf + jac.zf @ r.dz_dt1)[:, None]])
     return res, d_r
 
 
@@ -75,6 +77,6 @@ def test_zermelo_converges(compiled: "Mapping[str, tuple[PontryaginSystem, Numer
     v, norms = newton(k, guess, p)
     assert norms[-1] < 1e-12
     # Optimality: H = 0 along the solution, and the trajectory hits the target.
-    r = k.propagate(0.0, v[:4], v[-1], p, rtol=1e-13, atol=1e-14)
-    np.testing.assert_allclose(r["z"][:2], [1.0, 0.5], atol=1e-12)
+    r = expect_success(k.propagate(0.0, v[:4], v[-1], p, rtol=1e-13, atol=1e-14))
+    np.testing.assert_allclose(r.z[:2], [1.0, 0.5], atol=1e-12)
     assert abs(k.hamiltonian(0.0, v[:4], p)) < 1e-12

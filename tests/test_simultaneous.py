@@ -98,13 +98,13 @@ def _independent(
     assert r.shooting is not None
     assert r.solution is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=20001)
-    t, u = tr["t"], tr["u"]
+    t, u = tr.t, tr.u
     keep = np.concatenate([[True], np.diff(t) > 0])
     jerk = interp1d(t[keep], u[keep], axis=0)
     sol = solve_ivp(lambda s, x: np.concatenate([x[2:6], jerk(min(s, t[-1]))]), (0, duration),
                     np.zeros(6), rtol=1e-10, atol=1e-12, max_step=1e-3)
     m1, m2, l1, l2 = P[:4]
-    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
     tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     cost = float(np.trapezoid(0.5 * (u[keep] ** 2).sum(axis=1), t[keep]))
     return sol.y[:, -1], float(np.abs(tau1).max()), float(np.abs(tau2).max()), cost

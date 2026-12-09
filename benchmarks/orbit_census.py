@@ -230,7 +230,7 @@ def _row(census: Census, name: str, c: OrbitCase, r: HomotopyResult, sec: float)
         row.update({"exact": False, "tf": None, "msg": f"over the {cap:g} s cap (solved in {row['sec']} s)"})
     if row["exact"] and solution is not None and r.shooting is not None:
         tr = r.shooting.trajectory(solution.v, n_points=2000)
-        z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
+        z, u = np.asarray(tr.z), np.asarray(tr.u)
         row.update({"revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)),
                     "mass_final": float(z[-1, 6]),
                     "end_error": float(np.abs(z[-1, :5] - np.asarray(c["xf"])).max()),

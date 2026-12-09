@@ -9,7 +9,7 @@ from numpy.typing import NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.homotopy import Homotopy
-from auto_optimal_control.lemmas import LimitObjects, check
+from auto_optimal_control.lemmas import LemmaFailures, LimitObjects, check
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.shooting import MultiArcShooting
 
@@ -50,7 +50,7 @@ def test_the_lemmas_hold_on_the_path_and_the_answer(axis: "tuple[Homotopy, Homot
     assert r.exact and ("boundary", "a_max") in r.arcs
     assert r.diagnostics["oracles"] == {}
     assert r.solution is not None and r.shooting is not None
-    assert check(r.shooting, r.solution.v) == {"H": 0, "I": 0, "J": 0, "E": 0}
+    assert check(r.shooting, r.solution.v) == LemmaFailures()
 
 
 def test_the_oracles_catch_a_wrong_jump(axis: "tuple[Homotopy, HomotopyResult]") -> None:
@@ -63,7 +63,7 @@ def test_the_oracles_catch_a_wrong_jump(axis: "tuple[Homotopy, HomotopyResult]")
     sl = sh._arc_slices[0]
     v[sl.stop - 1] *= 1.2
     bad = check(sh, v)
-    assert bad["J"] + bad["E"] + bad["H"] > 0
+    assert bad.j + bad.e + bad.h > 0
 
 
 @pytest.fixture(scope="module")
@@ -91,7 +91,7 @@ def test_the_drift_axis_has_a_velocity_dependent_margin(drift: Homotopy) -> None
     assert abs(obj.margin(c, 0.0, z) - (1.0 - 0.32)) < 1e-12
     assert r.diagnostics["oracles"] == {}
     assert r.solution is not None
-    assert check(sh, r.solution.v) == {"H": 0, "I": 0, "J": 0, "E": 0}
+    assert check(sh, r.solution.v) == LemmaFailures()
 
 
 def test_the_flow_through_an_arc_is_smooth_through_zero_width(drift: Homotopy) -> None:
@@ -108,9 +108,9 @@ def test_the_flow_through_an_arc_is_smooth_through_zero_width(drift: Homotopy) -
 
     def through(w: float) -> NDArray[np.float64]:
         ride, _ = sh._segment("boundary", c, t_in, zero, z_in, unchained, t_in + w, zero, False)
-        free, _ = sh._segment(None, None, t_in + w, zero, ride["z"], unchained, t1, zero, False,
+        free, _ = sh._segment(None, None, t_in + w, zero, ride.z, unchained, t1, zero, False,
                               flags={})
-        return free["z"]
+        return free.z
 
     h = 1e-5
     zs = {k: through(k * h) for k in (-2, -1, 1, 2)}

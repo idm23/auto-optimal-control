@@ -127,9 +127,9 @@ def export_case(
             "same joint": orders["same joint"], "other joints": orders["other joints"]}
     if result is not None and result.shooting is not None and result.solution is not None and row["exact"]:
         tr = result.shooting.trajectory(result.solution.v, n_points=N_SAMPLES)
-        z = np.asarray(tr["z"], dtype=float)
+        z = np.asarray(tr.z, dtype=float)
         q_mat, w, a = z[:, :6], z[:, 6:12], z[:, 12:18]
-        data["t"] = _round(tr["t"], 5)
+        data["t"] = _round(tr.t, 5)
         data["q"] = _round(q_mat)
         data["points"] = [_round(_points(q)) for q in q_mat]
         if torques is not None:
@@ -156,7 +156,7 @@ def write_manifest(out_dir: str | Path) -> int:
         d = json.loads(f.read_text())
         cases.append({"file": f.name, "name": d["name"], "family": d["family"],
                       "index": d["index"], "setting": d["setting"], "solved": d["solved"],
-                      "seconds": d["seconds"], "tf": d["tf"], "rates": "rate_limits" in d,
+                      "seconds": d["seconds"], "tf": d.tf, "rates": "rate_limits" in d,
                       "positions": "position_limits" in d,
                       "obstacle": d.get("obstacle", {}).get("kind")})
     (out / "manifest.json").write_text(json.dumps({"cases": cases}, indent=1))

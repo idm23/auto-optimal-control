@@ -41,7 +41,7 @@ a smoothed problem, given the structure.
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import (
@@ -63,6 +63,11 @@ from numpy.random import Generator
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.expressions import substitute
+from auto_optimal_control.kernel_types import (
+    PropagationFailure,
+    PropagationFailureReason,
+    PropagationSuccess,
+)
 
 if TYPE_CHECKING:
     import sympy as sp
@@ -71,7 +76,6 @@ if TYPE_CHECKING:
 
     from auto_optimal_control.build import Kernels, Trajectory
     from auto_optimal_control.closed_form import IntegratorChains
-    from auto_optimal_control.kernel_types import Propagation
 
 MAX_NFEV = 1000000                 # right-hand-side evaluations per propagation
 
@@ -139,7 +143,8 @@ UnpackedArc: TypeAlias = float | ArcValues
 NamedEntry: TypeAlias = "tuple[str, *tuple[str, ...]]"
 
 
-class ArcTrajectory(TypedDict):
+@dataclass(frozen=True, eq=False)
+class ArcTrajectory:
     """An extremal sampled on every arc by :meth:`MultiArcShooting.trajectory`.
 
     ``t``, ``z``, ``u``, ``g`` (every path constraint); ``arc``: on boundary arcs the
@@ -164,7 +169,7 @@ class ArcTrajectory(TypedDict):
 #: z_start, flags, propagation)``; ``kind`` None for a free arc (``flags`` its held
 #: controls), ``"boundary"`` or ``"singular"``.
 Segment: TypeAlias = (
-    "tuple[str | None, int | None, float, float, NDArray[np.float64], dict[int, int] | None, Propagation]")
+    "tuple[str | None, int | None, float, float, NDArray[np.float64], dict[int, int] | None, PropagationSuccess]")
 
 
 class Tolerances(TypedDict):
@@ -479,7 +484,7 @@ class SingleShooting:
 
     # -- the system ---------------------------------------------------------
 
-    def _propagate(self, z0: NDArray[np.float64], tf: float, stm: bool) -> "Propagation":
+    def _propagate(self, z0: NDArray[np.float64], tf: float, stm: bool) -> PropagationSuccess:
         self._check_deadline()
         if not tf > self.t0:
             raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
@@ -493,10 +498,10 @@ class SingleShooting:
         tolerance: StmOptions = {"stm_rtol": self.jacobian_rtol} if stm else {}
         r = self.kernels.propagate(self.t0, z0, tf, self.params, stm=stm, **tolerance,
                                    max_nfev=self.max_nfev, **self.options)
-        if r["status"] == self.kernels.STATUS_VIOLATED:
-            raise ShootingError(f"path constraint violated at t = {r['t']}", "violated")
-        if r["status"] != 0:
-            raise ShootingError(f"propagation failed with status {r['status']}", "free_failed")
+        if isinstance(r, PropagationFailure):
+            if r.reason is PropagationFailureReason.CONSTRAINT_VIOLATED:
+                raise ShootingError(f"path constraint violated at t = {r.t}", "violated")
+            raise ShootingError(f"propagation failed with status {int(r.reason)}", "free_failed")
         return r
 
     def _closed_chains(self) -> "IntegratorChains | None":
@@ -512,7 +517,7 @@ class SingleShooting:
         """``R(v)``. Raises :class:`ShootingError` if propagation fails."""
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        zf = self._propagate(z0, tf, stm=False)["z"]
+        zf = self._propagate(z0, tf, stm=False).z
         return self.kernels.residual(z0, zf, nu, tf, self.params)[self._rows]
 
     def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -521,15 +526,15 @@ class SingleShooting:
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         r = self._propagate(z0, tf, stm=True)
-        zf = r["z"]
+        zf = r.z
         res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
         jac = k.residual_jacobian(z0, zf, nu, tf, self.params)
-        r_z0, r_zf = jac["z0"][self._rows], jac["zf"][self._rows]
-        phi = r["stm"]
+        r_z0, r_zf = jac.z0[self._rows], jac.zf[self._rows]
+        phi = r.stm
         assert phi is not None, "propagated with stm=True"
-        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jac["nu"][self._rows]]
+        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jac.nu[self._rows]]
         if k.FREE_FINAL_TIME:
-            cols.append((jac["tf"][self._rows] + r_zf @ r["dz_dt1"])[:, None])
+            cols.append((jac.tf[self._rows] + r_zf @ r.dz_dt1)[:, None])
         return res, np.hstack(cols)
 
     __call__ = residual_jacobian
@@ -569,15 +574,15 @@ class SingleShooting:
         self._check_deadline()
         r = k.propagate(self.t0, z0, tf, self.params, stm=True, param_sensitivity=True,
                         max_nfev=self.max_nfev, **self.options)
-        if r["status"] != 0:
-            raise ShootingError(f"propagation failed with status {r['status']}", "free_failed")
-        zf, phi, psi = r["z"], np.asarray(r["stm"]), np.asarray(r["dz_dp"])
+        if isinstance(r, PropagationFailure):
+            raise ShootingError(f"propagation failed with status {int(r.reason)}", "free_failed")
+        zf, phi, psi = r.z, np.asarray(r.stm), np.asarray(r.dz_dp)
         res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
         jb = k.residual_jacobian(z0, zf, nu, tf, self.params)
-        r_z0, r_zf = jb["z0"][self._rows], jb["zf"][self._rows]
-        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jb["nu"][self._rows]]
+        r_z0, r_zf = jb.z0[self._rows], jb.zf[self._rows]
+        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jb.nu[self._rows]]
         if k.FREE_FINAL_TIME:
-            cols.append((jb["tf"][self._rows] + r_zf @ r["dz_dt1"])[:, None])
+            cols.append((jb.tf[self._rows] + r_zf @ r.dz_dt1)[:, None])
         jac = np.hstack(cols)
         n = k.N_STATES
         dx0, dt0, dtf = k.start_gradients(self.params)
@@ -589,8 +594,8 @@ class SingleShooting:
         f0 = np.asarray(k.rhs(self.t0, z0, self.params), dtype=float)
         dzf = phi @ dz0 + psi - np.outer(phi @ f0, dt0)
         if not k.FREE_FINAL_TIME:
-            dzf += np.outer(np.asarray(r["dz_dt1"], dtype=float), dtf)
-        r_p = jb["p"][self._rows] + r_z0 @ dz0 + r_zf @ dzf
+            dzf += np.outer(np.asarray(r.dz_dt1, dtype=float), dtf)
+        r_p = jb.p[self._rows] + r_z0 @ dz0 + r_zf @ dzf
         return res, jac, r_p
 
     def guess_multipliers(
@@ -608,9 +613,9 @@ class SingleShooting:
             return v
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        zf = self._propagate(z0, tf, stm=False)["z"]
+        zf = self._propagate(z0, tf, stm=False).z
         res = k.residual(z0, zf, nu, tf, self.params)[self._transversality]
-        a = k.residual_jacobian(z0, zf, nu, tf, self.params)["nu"][self._transversality]
+        a = k.residual_jacobian(z0, zf, nu, tf, self.params).nu[self._transversality]
         nu = np.linalg.lstsq(a, -res, rcond=None)[0]
         return self.pack(lam0, nu, None if self.fixed_tf is not None else tf, x0_free)
 
@@ -1047,11 +1052,11 @@ class SingleShooting:
         opts.pop("terminate", None)
         tr = k.trajectory(self.t0, np.concatenate([x0, lam0]), tf, self.params,
                           n_points=n_points, **opts)
-        ts = np.concatenate([[self.t0], tr["constraint_times"], [tf]])
+        ts = np.concatenate([[self.t0], tr.constraint_times, [tf]])
         mids = 0.5 * (ts[:-1] + ts[1:])
         extra = k.trajectory(self.t0, np.concatenate([x0, lam0]), tf, self.params,
-                             t_eval=mids, **opts)["g"] if len(mids) else np.zeros((0, 1))
-        g = np.vstack([tr["g"], extra])
+                             t_eval=mids, **opts).g if len(mids) else np.zeros((0, 1))
+        g = np.vstack([tr.g, extra])
         return np.maximum(g.max(axis=0), 0.0)
 
     @overload
@@ -1607,7 +1612,7 @@ class MultiArcShooting(SingleShooting):
         jac: bool,
         cost: bool = False,
         flags: Mapping[int, int] | None = None,
-    ) -> "tuple[Propagation, NDArray[np.float64]]":
+    ) -> "tuple[PropagationSuccess, NDArray[np.float64]]":
         """Propagate a free (``kind is None``), boundary or singular arc; chain ``D = dz/dv``."""
         k, p = self.kernels, self.params
         if tb == ta:
@@ -1621,9 +1626,8 @@ class MultiArcShooting(SingleShooting):
             else:
                 assert c is not None, "a boundary or singular arc names its limit or switch"
                 f = k.boundary_rhs(c, ta, z, p) if kind == "boundary" else k.singular_rhs(c, ta, z, p)
-            r: Propagation = {
-                "t": ta, "z": np.array(z, dtype=float), "stm": np.eye(len(z)) if jac else None,
-                "cost": 0.0 if cost else None, "dz_dt1": f, "nfev": 0, "status": 0, "dz_dp": None}
+            r = PropagationSuccess(t=ta, z=np.array(z, dtype=float), stm=np.eye(len(z)) if jac else None,
+                                   cost=0.0 if cost else None, dz_dp=None, dz_dt1=f, nfev=0)
             if jac:
                 d = d + np.outer(f, dtb - dta)
             return r, d
@@ -1646,7 +1650,7 @@ class MultiArcShooting(SingleShooting):
                 free["constraint_events"] = False         # the arcs are given
                 r = k.propagate(ta, z, tb, p, stm=jac, cost=cost, arc=arc, frozen=sorted(flags or {}),
                                 max_nfev=self.max_nfev, **tolerance, **free)
-                fa = k.rhs_arc(ta, z, p, r["arc0"] if k.N_MODES else None)
+                fa = k.rhs_arc(ta, z, p, r.arc0 if k.N_MODES else None)
             elif pins is not None and self._chains is not None:
                 # Rule R60 (Lemma T''): every limit ridden bounds one chain state, so the
                 # arc is the closed-form free flow with those chains' controls at 0.
@@ -1685,17 +1689,17 @@ class MultiArcShooting(SingleShooting):
             if tb < ta:
                 failure += " backward"
             raise ShootingError(f"propagation failed on [{ta}, {tb}]: {exc}", failure) from exc
-        if r["status"] != 0:
-            raise ShootingError(f"propagation failed with status {r['status']}",
+        if isinstance(r, PropagationFailure):
+            raise ShootingError(f"propagation failed with status {int(r.reason)}",
                                 {None: "free_failed", "boundary": "riding_failed"}.get(
                                     kind, "singular_failed"))
         if jac:
-            phi = r["stm"]
+            phi = r.stm
             assert phi is not None, "an STM is asked for with jac"
-            d = phi @ d + np.outer(r["dz_dt1"], dtb) - np.outer(phi @ fa, dta)
+            d = phi @ d + np.outer(r.dz_dt1, dtb) - np.outer(phi @ fa, dta)
             if with_p:
                 # Lemma RP (and Psi on a free arc): the parameters' own part of the flow.
-                d[:, self._param_offset:] += np.asarray(r["dz_dp"], dtype=float)
+                d[:, self._param_offset:] += np.asarray(r.dz_dp, dtype=float)
         return r, d
 
     def event_times(self, v: NDArray[np.float64]) -> list[float]:
@@ -2047,7 +2051,7 @@ class MultiArcShooting(SingleShooting):
             d: NDArray[np.float64],
             t_end: float,
             d_end: NDArray[np.float64],
-        ) -> "tuple[Propagation, NDArray[np.float64]]":
+        ) -> "tuple[PropagationSuccess, NDArray[np.float64]]":
             """From ``(t, z)`` to ``t_end``, through the stretch's nodes."""
             ta, dta = t, dt
             for j in range(1, self.nodes):
@@ -2060,11 +2064,11 @@ class MultiArcShooting(SingleShooting):
                 start = self.n_arcs_end + 2 * n * node_index[0]
                 node_index[0] += 1
                 if self._filling is not None:
-                    self._filling.append(r["z"].copy())
-                    z = r["z"]
+                    self._filling.append(r.z.copy())
+                    z = r.z
                 else:
                     z_next = v[start:start + 2 * n]
-                    rows.extend(r["z"] - z_next)
+                    rows.extend(r.z - z_next)
                     if jac:
                         g_mat = d.copy()
                         g_mat[np.arange(2 * n), start + np.arange(2 * n)] -= 1.0
@@ -2143,11 +2147,11 @@ class MultiArcShooting(SingleShooting):
                 segments.append(("boundary", c, t, t_e, z, None, r1))
                 starts.append((d_in, dt, zero))
                 d_in = d
-                r, d = self._segment(None, None, t_e, zero, r1["z"], d, t_ev, d_ev, jac, record,
+                r, d = self._segment(None, None, t_e, zero, r1.z, d, t_ev, d_ev, jac, record,
                                      flags)
-                segments.append((None, None, t_e, t_ev, r1["z"], dict(flags), r))
+                segments.append((None, None, t_e, t_ev, r1.z, dict(flags), r))
                 starts.append((d_in, zero, d_ev))
-            z = r["z"]
+            z = r.z
             t, dt = t_ev, d_ev
             if ev == "out":
                 after = self._arc_id(active - {c})
@@ -2286,7 +2290,7 @@ class MultiArcShooting(SingleShooting):
         aid = self._arc_id(active)
         seg = None if aid is None else "boundary"
         r, d = stretch(seg, aid, t, dt, z, d, tf, d_tf)
-        zf = r["z"]
+        zf = r.z
         base_rows = k.residual(z0, zf, nu, tf, p)[self._rows]
         fix = None
         if aid is not None and k.FREE_FINAL_TIME:
@@ -2309,16 +2313,16 @@ class MultiArcShooting(SingleShooting):
                 self._last_segments = (self.memo_key(v), segments)
             return res, None, segments
         jb = k.residual_jacobian(z0, zf, nu, tf, p)
-        jbase = jb["z0"][self._rows] @ d0 + jb["zf"][self._rows] @ d
+        jbase = jb.z0[self._rows] @ d0 + jb.zf[self._rows] @ d
         if k.N_MULTIPLIERS:
-            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb["nu"][self._rows]
+            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb.nu[self._rows]
         if k.FREE_FINAL_TIME:
-            jbase += np.outer(jb["tf"][self._rows], d_tf)
+            jbase += np.outer(jb.tf[self._rows], d_tf)
         if fix is not None:
             jbase[-1] += fix[0] * d_tf + fix[1] @ d
         if with_p:
             # The boundary kernel's own dR/dp; its z0 and zf parts are in D0 and D.
-            jbase[:, po:] += jb["p"][self._rows]
+            jbase[:, po:] += jb.p[self._rows]
             if fix is not None:
                 jbase[-1] += pcol(self._hamiltonian_p(aid, tf, zf, flags)
                                   - self._hamiltonian_p(None, tf, zf, flags))
@@ -2383,14 +2387,14 @@ class MultiArcShooting(SingleShooting):
                 t_out, d_out = w[0], unit(sl.start)
                 r, d = self._segment("singular", c, t, dt, z, d, t_out, d_out, jac, record)
                 segments.append(("singular", c, t, t_out, z, None, r))
-                z = r["z"]
+                z = r.z
                 flags[c] = sides[1]
                 t, dt = t_out, d_out
                 continue
             t_in, d_in = w[0], unit(sl.start)
             r, d = self._segment(None, None, t, dt, z, d, t_in, d_in, jac, record, flags)
             segments.append((None, None, t, t_in, z, dict(flags), r))
-            z = r["z"]
+            z = r.z
             if kind == "switch":
                 # z is continuous; the jump in F enters D through dz/dt_s on
                 # both sides, since t_s is an unknown.
@@ -2408,7 +2412,7 @@ class MultiArcShooting(SingleShooting):
                 t_out, d_out = w[1], unit(sl.start + 1)
                 r, d = self._segment("singular", c, t_in, d_in, z, d, t_out, d_out, jac, record)
                 segments.append(("singular", c, t_in, t_out, z, None, r))
-                z = r["z"]
+                z = r.z
                 flags[c] = sides[1]
                 t, dt = t_out, d_out
                 continue
@@ -2447,7 +2451,7 @@ class MultiArcShooting(SingleShooting):
             r, d = self._segment("boundary", c, t_in, d_in, zp, dp, t_out,
                                  d_out, jac, record)
             segments.append(("boundary", c, t_in, t_out, zp, None, r))
-            z = r["z"]
+            z = r.z
             t, dt = t_out, d_out
             if i_arc + 1 < len(arcs) and arcs[i_arc + 1][0][0] == "singular_joined":
                 continue                 # S = S' = 0 there make H continuous
@@ -2459,18 +2463,18 @@ class MultiArcShooting(SingleShooting):
         d_tf = unit(m + n + k.N_MULTIPLIERS) if k.FREE_FINAL_TIME else np.zeros(n_vec)
         r, d = self._segment(None, None, t, dt, z, d, tf, d_tf, jac, record, flags)
         segments.append((None, None, t, tf, z, dict(flags), r))
-        zf = r["z"]
+        zf = r.z
 
         res = np.concatenate([k.residual(z0, zf, nu, tf, p)[self._rows], rows])
         self.limit_rows = [(len(self._rows) + i, c_) for i, c_ in limit_rows]
         if not jac:
             return res, None, segments
         jb = k.residual_jacobian(z0, zf, nu, tf, p)
-        jbase = jb["z0"][self._rows] @ d0 + jb["zf"][self._rows] @ d
+        jbase = jb.z0[self._rows] @ d0 + jb.zf[self._rows] @ d
         if k.N_MULTIPLIERS:
-            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb["nu"][self._rows]
+            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb.nu[self._rows]
         if k.FREE_FINAL_TIME:
-            jbase += np.outer(jb["tf"][self._rows], d_tf)
+            jbase += np.outer(jb.tf[self._rows], d_tf)
         jac_full = np.vstack([jbase] + [g[None, :] for g in grads]) if grads else jbase
         return res, jac_full, segments
 
@@ -2643,7 +2647,7 @@ class MultiArcShooting(SingleShooting):
         if key in store:
             return store[key]
         out = compute()
-        for val in (out.values() if isinstance(out, dict) else
+        for val in (vars(out).values() if is_dataclass(out) else
                     [x for item in out for x in (item if isinstance(item, tuple) else (item,))]):
             if isinstance(val, np.ndarray):
                 val.setflags(write=False)
@@ -2656,9 +2660,7 @@ class MultiArcShooting(SingleShooting):
         """The extremal at ``v``, sampled on every arc (see :meth:`_trajectory`), as
         :meth:`trajectory` gives it. Recent results are reused for the same ``v``,
         parameters and settings."""
-        out = self.memoized("trajectory", self.memo_key(v, n_points),
-                            lambda: self._trajectory(v, n_points))
-        return ArcTrajectory(**out)
+        return self.memoized("trajectory", self.memo_key(v, n_points), lambda: self._trajectory(v, n_points))
 
     def _trajectory(self, v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
         """The extremal at ``v``, sampled on every arc.
@@ -2699,7 +2701,7 @@ class MultiArcShooting(SingleShooting):
                 free["constraint_events"] = False         # the arcs are given
                 sol = k.trajectory(ta, za, tb, p, t_eval=te, arc=self._free_arc(ta, za, flags),
                                    frozen=sorted(flags), **free)
-                ts, zs, us = sol["t"], sol["z"], sol["u"]
+                ts, zs, us = sol.t, sol.z, sol.u
                 for cc, flag in flags.items():
                     held[cc] = flag
                 # The law at a frozen control's S may disagree with the bound held.
@@ -2761,12 +2763,12 @@ class MultiArcShooting(SingleShooting):
         idx = np.flatnonzero(on)
         if not len(idx):
             return 0.0
-        lo, hi = k.control_bounds_batch(tr["t"][idx], tr["z"][idx], p)
-        u = tr["u"][idx]
+        lo, hi = k.control_bounds_batch(tr.t[idx], tr.z[idx], p)
+        u = tr.u[idx]
         return max(float(np.max(np.maximum(lo - u, u - hi), initial=0.0)), 0.0)
 
     def _singular_bound_violation(self, tr: ArcTrajectory) -> list[float]:
-        return [self._bound_violation(tr, tr["singular"] == c)
+        return [self._bound_violation(tr, tr.singular == c)
                 for kind, c, _ in self.arcs if kind.startswith("singular")]
 
     def _violations(
@@ -2778,14 +2780,14 @@ class MultiArcShooting(SingleShooting):
         k = self.kernels
         out = np.zeros(k.N_CONSTRAINTS)
         for c in range(k.N_CONSTRAINTS):
-            off = ~tr["active"][:, c]
+            off = ~tr.active[:, c]
             if off.any():
-                out[c] = max(float(tr["g"][off, c].max()), 0.0)
+                out[c] = max(float(tr.g[off, c].max()), 0.0)
         bound = []
         for kind, c, _ in self.arcs:
             if kind != "boundary":
                 continue
-            worst = self._bound_violation(tr, tr["active"][:, c])
+            worst = self._bound_violation(tr, tr.active[:, c])
             bound.append(worst)
             out[c] = max(out[c], worst)
         return out, bound
@@ -2814,9 +2816,9 @@ class MultiArcShooting(SingleShooting):
         arcs = self.unpack_arcs(v)
         free = np.zeros(k.N_CONSTRAINTS)
         for c in range(k.N_CONSTRAINTS):
-            off = ~tr["active"][:, c]
+            off = ~tr.active[:, c]
             if off.any():
-                free[c] = max(float(tr["g"][off, c].max()), 0.0)
+                free[c] = max(float(tr.g[off, c].max()), 0.0)
         _, bound = self._violations(tr)
         out: ArcDiagnostics = {"free_arc_violation": free,
                "boundary_bound_violation": bound,
@@ -2830,9 +2832,9 @@ class MultiArcShooting(SingleShooting):
                "held_sign_violation": {}}
         for kind, c, _ in self.arcs:
             if kind == "boundary":
-                on = tr["active"][:, c]
+                on = tr.active[:, c]
                 mu = []
-                for ti, zi, aid in zip(tr["t"][on], tr["z"][on], tr["arc"][on], strict=True):
+                for ti, zi, aid in zip(tr.t[on], tr.z[on], tr.arc[on], strict=True):
                     m_ = np.atleast_1d(k.boundary_multiplier(aid, ti, zi, p))
                     mu.append(float(m_[0] if aid < k.N_CONSTRAINTS
                                     else m_[list(k.arc_constraints(aid)).index(c)]))
@@ -2847,19 +2849,19 @@ class MultiArcShooting(SingleShooting):
                     if len(m_run):
                         rise = max(rise, float(np.max(m_run - np.minimum.accumulate(m_run))))
                 out["boundary_mu_rise"].append(rise)
-                out["boundary_u"].append((tr["u"][on].min(axis=0), tr["u"][on].max(axis=0)))
+                out["boundary_u"].append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
             elif kind.startswith("singular"):
-                on = tr["singular"] == c
+                on = tr.singular == c
                 lc = [k.singular_legendre(c, ti, zi, p)
-                      for ti, zi in zip(tr["t"][on], tr["z"][on], strict=True)]
+                      for ti, zi in zip(tr.t[on], tr.z[on], strict=True)]
                 out["singular_legendre"].append((min(lc), max(lc)))
-                out["singular_u"].append((tr["u"][on].min(axis=0), tr["u"][on].max(axis=0)))
+                out["singular_u"].append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
         for c in self.frozen:
-            on = np.flatnonzero(tr["held"][:, c] >= 0)
+            on = np.flatnonzero(tr.held[:, c] >= 0)
             worst = -np.inf
             for i in on:
-                s = k.switching(tr["t"][i], tr["z"][i], p)[c]
-                worst = max(worst, s if tr["held"][i, c] == 1 else -s)
+                s = k.switching(tr.t[i], tr.z[i], p)[c]
+                worst = max(worst, s if tr.held[i, c] == 1 else -s)
             out["held_sign_violation"][c] = float(worst)
         return out
 
@@ -2899,11 +2901,11 @@ class MultiArcShooting(SingleShooting):
         # The options given, else propagate's own defaults.
         r = k.propagate(solution.t0, z0, solution.tf, penalty_params, method=options.get("method", "DOP853"),
                         rtol=options.get("rtol", 1e-10), atol=options.get("atol", 1e-12))
-        times, index = r["constraint_times"], r["constraint_index"]
+        times, index = r.constraint_times, r.constraint_index
         n = k.N_STATES
 
         def state_at(t: float) -> NDArray[np.float64]:
-            return k.propagate(solution.t0, z0, t, penalty_params)["z"]
+            return k.propagate(solution.t0, z0, t, penalty_params).z
 
         # Per constraint, the violated intervals [entry, exit] of the penalty
         # solution, grouped into as many arcs as the structure has for it: a
@@ -2936,7 +2938,7 @@ class MultiArcShooting(SingleShooting):
                 values.append((tc, nu))
                 continue
             za = state_at(a)
-            back = k.propagate_boundary(c, b, state_at(b), a, params)["z"]
+            back = k.propagate_boundary(c, b, state_at(b), a, params).z
             _, n_x, _, _ = k.tangency_gradient(c, a, za, params)
             pi = np.linalg.lstsq(n_x.T, za[n:] - back[n:], rcond=None)[0]
             values.append((a, b, pi))

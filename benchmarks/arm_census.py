@@ -259,7 +259,7 @@ def params(name: str) -> list[float]:
         r0 = arm().solve([*base, *np.full(6, 1e4)], BOX, TS)
         if r0.shooting is None or r0.solution is None:
             raise RuntimeError(f"goal {i} with free torques: not solved ({r0.message})")
-        z = np.asarray(r0.shooting.trajectory(r0.solution.v, n_points=4001)["z"])
+        z = np.asarray(r0.shooting.trajectory(r0.solution.v, n_points=4001).z)
         tau = (CENSUS.torques_of or _torques())(z[:, :6], z[:, 6:12], z[:, 12:18])
         _FREE_TORQUES[i] = (np.abs(tau).max(0), 1.001 * np.maximum(np.abs(tau[0]), np.abs(tau[-1])))
     peak, ends = _FREE_TORQUES[i]

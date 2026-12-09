@@ -97,7 +97,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             continue
         assert r.shooting is not None
         assert r.solution is not None
-        q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, :6]
+        q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001).z)[:, :6]
         pct = pct_of(base)
         q_min, q_max, binding = limits(q, pct)
         if not binding.any():

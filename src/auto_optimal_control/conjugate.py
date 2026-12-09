@@ -35,6 +35,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root_scalar
 
+from auto_optimal_control.kernel_types import PropagationFailure
 from auto_optimal_control.shooting import IntegrationOptions
 
 if TYPE_CHECKING:
@@ -113,11 +114,10 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     dets, starts = [0.0], [(z, phi)]
     for a, b in pairwise(grid):
         r = k.propagate(a, z, b, shooting.params, stm=True, **opts)
-        if r["status"] != 0:
-            return ConjugateReport(False, f"propagation failed at t = {a} (status "
-                                          f"{r['status']})")
-        z = r["z"]
-        phi = np.asarray(r["stm"]) @ phi
+        if isinstance(r, PropagationFailure):
+            return ConjugateReport(False, f"propagation failed at t = {a} (status {int(r.reason)})")
+        z = r.z
+        phi = np.asarray(r.stm) @ phi
         dets.append(_normalized_det((phi @ y0)[:nx]))
         starts.append((z, phi))
     dets = np.array(dets)
@@ -128,13 +128,18 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
         if s <= grid[j - 1]:
             return dets[j - 1]
         r = k.propagate(grid[j - 1], za, s, shooting.params, stm=True, **opts)
-        return _normalized_det((np.asarray(r["stm"]) @ pa @ y0)[:nx])
+        if isinstance(r, PropagationFailure):
+            raise RuntimeError(f"propagation failed at t = {s} (status {int(r.reason)})")
+        return _normalized_det((np.asarray(r.stm) @ pa @ y0)[:nx])
 
     times = []
     for j in range(2, n + 1):      # (t_0, t_f]: the first point is 0 by construction
         if dets[j - 1] * dets[j] < 0:
-            root = root_scalar(lambda s, j=j: det_at(s, j), bracket=(grid[j - 1], grid[j]), method="brentq",
-                               xtol=1e-12)
+            try:
+                root = root_scalar(lambda s, j=j: det_at(s, j), bracket=(grid[j - 1], grid[j]), method="brentq",
+                                   xtol=1e-12)
+            except RuntimeError as exc:
+                return ConjugateReport(False, str(exc))
             times.append(float(root.root))
         elif dets[j] == 0:
             times.append(float(grid[j]))

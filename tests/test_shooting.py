@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 from scipy.linalg import expm
 
 from auto_optimal_control.build import build_kernels
+from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import OptimalControlProblem
 from auto_optimal_control.shooting import ShootingError, ShootingSolution, SingleShooting, continuation
@@ -81,8 +82,8 @@ def test_min_time_solve_matches_closed_form(
     assert abs(sol.tf - 2 * ts) < 1e-10
     np.testing.assert_allclose(sol.z0, np.concatenate([[a, 0.0], lam]), rtol=1e-10)
     tr = shoot.trajectory(sol.v, n_points=11)
-    np.testing.assert_allclose(tr["z"][-1, :2], 0.0, atol=1e-10)
-    np.testing.assert_allclose(tr["switch_times"], [ts], rtol=1e-10)
+    np.testing.assert_allclose(tr.z[-1, :2], 0.0, atol=1e-10)
+    np.testing.assert_allclose(tr.switch_times, [ts], rtol=1e-10)
 
 
 def test_newton_polishes_a_near_guess_past_the_tolerance(
@@ -164,8 +165,8 @@ def test_zermelo_solve(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSy
     shoot = SingleShooting(k, p)
     sol = shoot.solve(shoot.pack([-0.7, -0.7], [-0.7, -0.7], tf=1.0))
     assert sol.success
-    r = k.propagate(sol.t0, sol.z0, sol.tf, p, rtol=1e-13, atol=1e-14)
-    np.testing.assert_allclose(r["z"][:2], [1.0, 0.5], atol=1e-10)
+    r = expect_success(k.propagate(sol.t0, sol.z0, sol.tf, p, rtol=1e-13, atol=1e-14))
+    np.testing.assert_allclose(r.z[:2], [1.0, 0.5], atol=1e-10)
     assert abs(k.hamiltonian(0.0, sol.z0, p)) < 1e-10
 
 
@@ -180,11 +181,11 @@ def test_trajectory_integrates_with_the_shootings_options(
     sol = SingleShooting(k, p).solve(SingleShooting(k, p).pack([-0.7, -0.7], [-0.7, -0.7], tf=1.0))
     loose = SingleShooting(k, p, rtol=1e-4, atol=1e-4)
     x0, lam0, _, tf = loose.unpack(sol.v)
-    own = loose._propagate(np.concatenate([x0, lam0]), tf, stm=False)["z"]
-    np.testing.assert_allclose(loose.trajectory(sol.v, n_points=5)["z"][-1], own, rtol=0, atol=1e-13)
+    own = expect_success(loose._propagate(np.concatenate([x0, lam0]), tf, stm=False)).z
+    np.testing.assert_allclose(loose.trajectory(sol.v, n_points=5).z[-1], own, rtol=0, atol=1e-13)
     # The loose tolerances matter here, so the check above could fail; an explicit
     # argument still wins.
-    tight = loose.trajectory(sol.v, n_points=5, rtol=1e-12, atol=1e-12)["z"][-1]
+    tight = loose.trajectory(sol.v, n_points=5, rtol=1e-12, atol=1e-12).z[-1]
     assert np.abs(tight - own).max() > 1e-9
 
 
@@ -224,7 +225,7 @@ def test_free_initial_state(free_start: "Kernels") -> None:
     # Natural condition at the free start, and the target reached.
     assert abs(sol.lam0[0]) < 1e-10
     tr = shoot.trajectory(sol.v, n_points=3)
-    assert abs(tr["z"][-1, 0] - 1.0) < 1e-10
+    assert abs(tr.z[-1, 0] - 1.0) < 1e-10
     # Closed form: u = -lam, so (x, lam)' = A (x, lam) with lam(0) = 0.
     e = expm(np.array([[-1.0, -1.0], [-1.0, 1.0]]))
     assert abs(sol.x0[0] - 1.0 / e[0, 0]) < 1e-10

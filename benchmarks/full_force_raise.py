@@ -189,14 +189,14 @@ class Schedule:
 
     def __init__(self, tr: Trajectory | ArcTrajectory) -> None:
         from scipy.interpolate import CubicSpline
-        t = np.asarray(tr["t"]) * UNITS.time
-        z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
+        t = np.asarray(tr.t) * UNITS.time
+        z, u = np.asarray(tr.z), np.asarray(tr.u)
         throttle = u[:, 3] if u.shape[1] > 3 else np.ones(len(t))
         a = (T * UNITS.acceleration) * throttle / z[:, 6]
         acc = np.column_stack([u[:, :3] * a[:, None], 1 / z[:, 6]])
         # pieces between the throttle's switches, at their exact times (``switch_times``)
         # when the extremal gives them; each piece's spline extrapolates to its ends
-        exact = np.sort(np.asarray(tr.get("switch_times", []), float)) * UNITS.time
+        exact = np.sort(np.asarray(tr.switch_times if isinstance(tr, Trajectory) else [], float)) * UNITS.time
         if len(exact) == 0:
             on = throttle > 0.5
             exact = np.array([t[k] for k in range(1, len(t)) if on[k] != on[k - 1]])
@@ -356,8 +356,8 @@ def resolve(
 
 def _directions(tr: Trajectory | ArcTrajectory, ts: NDArray[np.float64]) -> NDArray[np.float64]:
     """The thrust's unit vector (RTN) and throttle at times ``ts`` (s) of a trajectory."""
-    t = np.asarray(tr["t"]) * UNITS.time
-    u = np.asarray(tr["u"])
+    t = np.asarray(tr.t) * UNITS.time
+    u = np.asarray(tr.u)
     d = np.array([np.interp(ts, t, u[:, j]) for j in range(3)]).T
     d /= np.linalg.norm(d, axis=1)[:, None]
     return d
@@ -582,7 +582,7 @@ def main() -> None:
         assert r.shooting is not None
         assert r.solution is not None
         tr = r.shooting.trajectory(r.solution.v, n_points=40000, **TIGHT)
-        z = np.asarray(tr["z"])
+        z = np.asarray(tr.z)
         if objective == "time":
             assert r.solution is not None
             tf_min = float(r.solution.tf)
@@ -592,8 +592,8 @@ def main() -> None:
                        revolutions=float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), mass_final=float(z[-1, 6]),
                        switches=len(sched.switches), aoc_end=summary(z[-1, :6], c["xf"]), replays={})
         logger.info(json.dumps({k: v for k, v in row.items() if k != "replays"}))
-        np.savez(out / f"{objective}_extremal.npz", t=np.asarray(tr["t"]), z=z, u=np.asarray(tr["u"]),
-                 switch_times=np.asarray(tr.get("switch_times", []), float))
+        np.savez(out / f"{objective}_extremal.npz", t=np.asarray(tr.t), z=z, u=np.asarray(tr.u),
+                 switch_times=np.asarray(tr.switch_times if isinstance(tr, Trajectory) else [], float))
         times = np.linspace(0.0, sched.tf, args.samples + 1)
         states: dict[str, NDArray[np.float64]] = {}
         for key, forces in force_sets(args.frame).items():
@@ -629,10 +629,10 @@ def step_two(
     # sampled at tighter tolerances than the shooting's: a bang-bang extremal's switch
     # times decide its arrival, a hundredth of a second a decimetre
     trf = rf.shooting.trajectory(rf.solution.v, n_points=40000, **TIGHT)
-    zf = np.asarray(trf["z"])
+    zf = np.asarray(trf.z)
     schedf = Schedule(trf)
-    np.savez(out / f"{objective}_resolved.npz", t=np.asarray(trf["t"]), z=zf, u=np.asarray(trf["u"]),
-             switch_times=np.asarray(trf.get("switch_times", []), float))
+    np.savez(out / f"{objective}_resolved.npz", t=np.asarray(trf.t), z=zf, u=np.asarray(trf.u),
+             switch_times=np.asarray(trf.switch_times if isinstance(trf, Trajectory) else [], float))
     flown = [Gravity(EARTH.mu), *resolve_forces()]
     plans: dict[str, Json] = {}
     for key, sc in (("resolved", schedf), ("j2", sched)):
@@ -642,8 +642,8 @@ def step_two(
     ts = np.linspace(0.0, min(sched.tf, schedf.tf), 4001)
     on = np.ones(len(ts), bool)
     if objective == "fuel":
-        u0, uf = np.asarray(tr["u"]), np.asarray(trf["u"])
-        t0_, tf_ = np.asarray(tr["t"]) * UNITS.time, np.asarray(trf["t"]) * UNITS.time
+        u0, uf = np.asarray(tr.u), np.asarray(trf.u)
+        t0_, tf_ = np.asarray(tr.t) * UNITS.time, np.asarray(trf.t) * UNITS.time
         on = (np.interp(ts, t0_, u0[:, 3]) > 0.5) & (np.interp(ts, tf_, uf[:, 3]) > 0.5)
     cos = np.sum(_directions(tr, ts) * _directions(trf, ts), axis=1)[on]
     res: dict[str, Json] = {
