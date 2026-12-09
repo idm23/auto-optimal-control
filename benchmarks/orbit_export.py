@@ -21,7 +21,7 @@ from analytical_astro_prop import EARTH, CanonicalUnits
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.diagnostics import DiagnosticsRecord, Json
-from auto_optimal_control.homotopy import HomotopyResult
+from auto_optimal_control.homotopy import HomotopyResult, HomotopySuccess
 
 #: A census case (``orbit_census.case``): its family, J2, objective, thrust ``T`` and
 #: exhaust speed ``c``, parameters, the start and target orbits ``(a, e, i)``, the final
@@ -138,7 +138,7 @@ def export_case(
         if "mass_min_time" in case:
             data["mass_min_time"] = case["mass_min_time"]
         data["switches"] = row.get("switches")
-    if result is not None and result.shooting is not None and result.solution is not None and row["exact"]:
+    if isinstance(result, HomotopySuccess) and row["exact"]:
         tr = result.shooting.trajectory(result.solution.v, n_points=2)
         revs = abs(float(tr.z[-1][5] - tr.z[0][5])) / (2 * np.pi)
         n = int(min(N_MAX, max(400, N_PER_REV * revs)))

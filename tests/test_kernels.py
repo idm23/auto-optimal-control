@@ -15,6 +15,7 @@ from numpy.typing import ArrayLike, NDArray
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.codegen import _ArcGraph
 from auto_optimal_control.examples import all_examples, double_integrator_min_energy
+from auto_optimal_control.homotopy import HomotopySuccess
 from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 
@@ -254,9 +255,7 @@ def test_a_start_on_a_graph(kernel_cache: "Path") -> None:
     x, _, _ = k.start_gradients(p)
     assert pytest.approx(np.array([[0, dx0, 0], [0, 0, 1]]), rel=1e-12) == x
     r = Homotopy(q, cache_dir=kernel_cache).solve(p, ([-10, -10], [10, 10]))
-    assert r.exact
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     z = np.asarray(r.shooting.trajectory(r.solution.v, n_points=5).z)
     assert z[0, :2] == pytest.approx([x0, -0.4], rel=1e-12)
     assert z[-1, :2] == pytest.approx([0, 0], abs=1e-10)

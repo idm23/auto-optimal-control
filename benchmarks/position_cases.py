@@ -37,6 +37,8 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.homotopy import HomotopySuccess
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm_census
 
@@ -92,11 +94,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         h = arm_census.homotopy_for(base)
         assert h is not None
         r = h.solve(p, arm_census.BOX, arm_census.TS)
-        if not r.exact:
+        if not isinstance(r, HomotopySuccess):
             logger.info(f"{base}: not solved, no position case ({r.message[:60]})")
             continue
-        assert r.shooting is not None
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001).z)[:, :6]
         pct = pct_of(base)
         q_min, q_max, binding = limits(q, pct)

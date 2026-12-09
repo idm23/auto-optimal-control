@@ -14,7 +14,17 @@ import sympy as sp
 
 from auto_optimal_control import examples
 from auto_optimal_control.examples import GODDARD_PARAMS
-from auto_optimal_control.homotopy import EPS, FIRST_EPS_FRACTION, OFF, RHO, Homotopy, exact, regularize
+from auto_optimal_control.homotopy import (
+    EPS,
+    FIRST_EPS_FRACTION,
+    OFF,
+    RHO,
+    Homotopy,
+    HomotopyFailure,
+    HomotopySuccess,
+    exact,
+    regularize,
+)
 from auto_optimal_control.pontryagin import bang_bang_controls
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
 
@@ -92,7 +102,7 @@ def test_free_final_time_needs_a_distribution(kernel_cache: "Path") -> None:
 def test_bryson_denham_finds_its_structure(kernel_cache: "Path", ell: float, kind: str) -> None:
     h = Homotopy(examples.bryson_denham(), cache_dir=kernel_cache)
     r = h.solve([ell, 0.0], ([-10, -10], [10, 10]))
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.arcs == ((kind, "x_max"),)
     assert abs(r.objective - bryson_denham_cost(ell)) < 1e-9
 
@@ -102,7 +112,7 @@ def test_velocity_limit_with_force_bound(kernel_cache: "Path") -> None:
     v, umax = 1.2, 8.0
     h = Homotopy(examples.velocity_limited_move(bounded=True), cache_dir=kernel_cache)
     r = h.solve([v, 0.0, umax], ([-20, -20], [20, 20]))
-    assert r.exact and r.arcs == (("boundary", "v_max"),)
+    assert isinstance(r, HomotopySuccess) and r.arcs == (("boundary", "v_max"),)
     cost, _, _ = examples.velocity_limited_move_bounded_exact(v, umax)
     assert abs(r.objective - cost) < 1e-9
 
@@ -112,8 +122,7 @@ def test_velocity_limit_with_force_bound(kernel_cache: "Path") -> None:
 def test_speed_limit_bang_bang_with_boundary_arc(kernel_cache: "Path", vmax: float, dist: float, umax: float) -> None:
     h = Homotopy(examples.speed_limited_min_time(), cache_dir=kernel_cache)
     r = h.solve([vmax, dist, umax], ([-3, -3], [0, 3]), (1.0, 20.0))
-    assert r.exact and r.arcs == (("boundary", "v_max"),), r.message
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and r.arcs == (("boundary", "v_max"),), r.message
     assert abs(r.solution.tf - (dist / vmax + vmax / umax)) < 1e-9
 
 
@@ -124,20 +133,19 @@ def test_a_solve_starts_from_a_neighbours_answer(kernel_cache: "Path") -> None:
     draws; a start with another structure, or none, leaves the solve as it was."""
     h = Homotopy(examples.speed_limited_min_time(), cache_dir=kernel_cache)
     near = h.solve([1.0, 3.0, 1.0], ([-3, -3], [0, 3]), (1.0, 20.0))
-    assert near.exact
+    assert isinstance(near, HomotopySuccess)
     vmax, dist, umax = 1.1, 3.4, 0.9
     r = h.solve([vmax, dist, umax], ([-3, -3], [0, 3]), (1.0, 20.0), start=near)
-    assert r.exact and r.message.startswith("exact from a neighbour"), r.message
+    assert isinstance(r, HomotopySuccess) and r.message.startswith("exact from a neighbour"), r.message
     assert r.arcs == near.arcs
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert abs(r.solution.tf - (dist / vmax + vmax / umax)) < 1e-9
     # A list is tried in order, past the ones that are no exact answer.
     inexact = dataclasses.replace(near, exact=False)
     listed = h.solve([vmax, dist, umax], ([-3, -3], [0, 3]), (1.0, 20.0), start=[None, inexact, near])
-    assert listed.exact and listed.message.startswith("exact from a neighbour"), listed.message
+    assert isinstance(listed, HomotopySuccess) and listed.message.startswith("exact from a neighbour"), listed.message
     plain = h.solve([vmax, dist, umax], ([-3, -3], [0, 3]), (1.0, 20.0), start=None)
-    assert plain.exact and not plain.message.startswith("exact from a neighbour")
-    assert plain.solution is not None
+    assert isinstance(plain, HomotopySuccess) and not plain.message.startswith("exact from a neighbour")
     assert abs(plain.solution.tf - r.solution.tf) < 1e-9
 
 
@@ -146,7 +154,7 @@ def test_singular_regulator(kernel_cache: "Path") -> None:
     a = 1.0
     h = Homotopy(examples.singular_regulator(), cache_dir=kernel_cache)
     r = h.solve([4.0, a], ([-3], [3]))
-    assert r.exact and r.arcs == (("singular", "u", "lower", "upper"),)
+    assert isinstance(r, HomotopySuccess) and r.arcs == (("singular", "u", "lower", "upper"),)
     assert abs(r.objective - 2 * a ** 3 / 3) < 1e-10
 
 
@@ -157,9 +165,9 @@ GODDARD_BOX = (([-6, -0.5, -0.1], [-1, 0, 0.1]), (0.15, 0.3))
 def test_goddard_finds_its_singular_arc(kernel_cache: "Path") -> None:
     h = Homotopy(examples.goddard(), cache_dir=kernel_cache)
     r = h.solve(examples.GODDARD_PARAMS, *GODDARD_BOX)
-    assert r.exact and r.arcs == (("singular", "u", "upper", "lower"),)
+    assert isinstance(r, HomotopySuccess) and r.arcs == (("singular", "u", "upper", "lower"),)
     assert abs(-r.objective - 1.012836918) < 1e-9
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert abs(r.solution.tf - 0.1988562621) < 1e-9
 
 
@@ -167,10 +175,10 @@ def test_goddard_finds_its_singular_arc(kernel_cache: "Path") -> None:
 def test_goddard_with_dynamic_pressure_limit(kernel_cache: "Path") -> None:
     h = Homotopy(examples.goddard(True), cache_dir=kernel_cache)
     r = h.solve(examples.GODDARD_Q_PARAMS, *GODDARD_BOX)
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.arcs == (("boundary", "q_max"), ("singular", "u", "upper", "lower", "joined"))
     assert abs(-r.objective - 1.012717683) < 1e-9
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.solution.max_violation < 1e-9
 
 
@@ -187,9 +195,8 @@ def test_order_three_limit_is_reported_inexact(kernel_cache: "Path") -> None:
         path_constraints=[PathConstraint(x - ell, "x_max")])
     h = Homotopy(problem, cache_dir=kernel_cache)
     r = h.solve([0.1], ([-50, -50, -50], [50, 50, 50]), max_steps=40)
-    assert not r.exact
-    assert r.solution is not None
-    assert r.solution.success          # the last penalty solution
+    assert isinstance(r, HomotopyFailure) and r.last is not None
+    assert r.last.solution.success     # the last penalty solution
     assert "no exact structure" in r.message
 
 
@@ -205,9 +212,9 @@ def test_jerk_limited_move_matches_the_s_curve(
     """The S-curve of motion control, found by tightening the limits."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
     r = h.solve([jerk, accel, vmax, dist], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     tf, _, _ = examples.jerk_limited_min_time(jerk, accel, vmax, dist)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.solution.tf == pytest.approx(tf, abs=1e-9)
     assert tuple(name for _, name in r.arcs) == arcs
     assert all(kind == "boundary" for kind, _ in r.arcs)
@@ -222,9 +229,9 @@ def test_r95_s_tangent_follows_a_bang_bang_route(kernel_cache: "Path") -> None:
     order of the difference's accuracy, so a smaller d is no sharper test)."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
     r = h.solve([1.0, 1.0, 2.0, 10.0], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     assert h.bang_bang and not h.weight_scales
-    assert r.solution is not None and r.shooting is not None
+    assert r.solution is not None and isinstance(r, HomotopySuccess)
     entries, _ = h._mas_entries(*h._arcs_of(r.shooting, r.solution.v))
     le, off = -3.0, np.zeros(h.nc)
     smoothed = h._smoothed(entries, 10.0 ** le, off)

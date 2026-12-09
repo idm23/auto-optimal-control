@@ -13,7 +13,7 @@ from numpy.typing import NDArray
 from auto_optimal_control import examples, homotopy
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.expressions import substitute
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.kernel_types import HeldPropagationSuccess, expect_success
 from auto_optimal_control.numeric import NumericSystem
 from auto_optimal_control.policy import SecondaryCost, analyze
@@ -414,8 +414,7 @@ def test_minimum_time_through_run_time_arcs(kernel_cache: "Path", taus: tuple[fl
         h = Homotopy(examples.two_link_arm_min_time(), cache_dir=kernel_cache, outline_above=0)
     assert h.kr.system.riding is not None
     r = h.solve([1, 1, 1, 1, 1.5, 1.0, 1.0, *taus], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and r.tries == 0
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and r.tries == 0
     assert r.solution.tf == pytest.approx(t_f, abs=2e-6)
 
 
@@ -448,10 +447,9 @@ def test_rule_r24_ends_at_the_stated_weight(kernel_cache: "Path", taus: tuple[fl
                  policy=SecondaryCost(), outline_above=0)
     h.weight_start = 10
     r = h.solve([1, 1, 1, 1, 1.5, 1.0, 1.0, *taus], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and r.diagnostics["rules"].get("R24") == 1
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess) and r.diagnostics["rules"].get("R24") == 1
     assert r.shooting.params[len(h.problem.params)] == 0.01
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.solution.tf == pytest.approx(t_f, abs=2e-6)
 
 
@@ -470,8 +468,7 @@ def test_axes_with_exactly_tied_moves_solve(kernel_cache: "Path") -> None:
     with pytest.warns(UserWarning, match="not unique"):
         h = Homotopy(examples.two_axes_min_time(), cache_dir=kernel_cache)
     r = h.solve([1.0, 1.0, 1.0], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and r.tries == 0
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and r.tries == 0
     assert r.solution.tf == pytest.approx(32 ** (1 / 3), abs=1e-3) and r.solution.tf > 32 ** (1 / 3)
 
 
@@ -690,7 +687,7 @@ def test_a_limit_broken_at_the_end_state_is_reported_at_once(kernel_cache: "Path
         path_constraints=[PathConstraint(x - ell, "x_max")])
     h = Homotopy(problem, cache_dir=kernel_cache)
     r = h.solve([0.5], ([-5], [5]))
-    assert not r.exact and "the final state violates x_max by 0.5" in r.message
+    assert not isinstance(r, HomotopySuccess) and "the final state violates x_max by 0.5" in r.message
     assert h.solve([1.5], ([-5], [5])).exact
 
 
@@ -703,9 +700,7 @@ def test_the_arm_solves_with_overlapping_limits(
     duration, qf = 1.0, np.array([1.0, -1.0, 0.8, 1.0, -0.8, 1.0])
     limits = [18.8, 66.5, 20.4, 2.0, 0.2, 0.01]
     r = h.solve([duration, *np.zeros(6), *qf, *limits], ([-50] * 18, [50] * 18))
-    assert r.exact and any(kind == "enter" for kind, _ in r.arcs)
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and any(kind == "enter" for kind, _ in r.arcs)
     tr = r.shooting.trajectory(r.solution.v, n_points=2001)
     assert np.max(tr.g) < 1e-7
     assert r.objective > 360 * qf @ qf / duration ** 5

@@ -14,14 +14,13 @@ from scipy.interpolate import interp1d
 
 from auto_optimal_control import examples
 from auto_optimal_control.expressions import substitute
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.shooting import MultiArcShooting
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from auto_optimal_control.homotopy import HomotopyResult
 
 P = list(examples.TWO_LINK_ARM_PARAMS)
 
@@ -92,11 +91,10 @@ def test_structure_entries_are_checked(arm: Homotopy) -> None:
 
 
 def _independent(
-    r: "HomotopyResult", duration: float,
+    r: "HomotopySuccess", duration: float,
 ) -> tuple[NDArray[np.float64], float, float, float]:
     """Simulate the arm's chains of integrators under the jerk, apart from the package."""
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     tr = r.shooting.trajectory(r.solution.v, n_points=20001)
     t, u = tr.t, tr.u
     keep = np.concatenate([[True], np.diff(t) > 0])
@@ -121,7 +119,7 @@ def test_arm_rides_both_joints_limits(
     arm: Homotopy, limits: tuple[float, float], events: tuple[str, str, str, str, str, str],
 ) -> None:
     r = arm.solve(P + list(limits), ([-200] * 6, [200] * 6))
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     assert tuple(f"{a} {b}" for a, b in r.arcs) == events
     xf, t1, t2, cost = _independent(r, P[4])
     np.testing.assert_allclose(xf, [P[5], P[6], 0, 0, 0, 0], atol=1e-5)
@@ -129,7 +127,7 @@ def test_arm_rides_both_joints_limits(
     assert t1 == pytest.approx(limits[0], abs=1e-6) and t2 == pytest.approx(limits[1], abs=1e-6)
     assert pytest.approx(r.objective, rel=1e-5) == cost
     assert isinstance(r.shooting, MultiArcShooting)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     d = r.shooting.diagnostics(r.solution.v)
     assert all(lo > -1e-6 * max(1, hi) for lo, hi in d.boundary_mu)
 
@@ -137,5 +135,5 @@ def test_arm_rides_both_joints_limits(
 def test_arm_without_active_limits_is_the_quintic(arm: Homotopy) -> None:
     """Loose limits: each joint follows the minimum-jerk quintic, int j^2 / 2 = 360 q_f^2 / T^5."""
     r = arm.solve([*P, 100.0, 100.0], ([-200] * 6, [200] * 6))
-    assert r.exact and r.arcs == ()
+    assert isinstance(r, HomotopySuccess) and r.arcs == ()
     assert r.objective == pytest.approx(360 * (P[5] ** 2 + P[6] ** 2) / P[4] ** 5, rel=1e-10)

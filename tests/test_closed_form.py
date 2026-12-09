@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 from auto_optimal_control import examples
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.closed_form import IntegratorChains
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost, analyze
 from auto_optimal_control.pontryagin import derive
@@ -124,9 +124,7 @@ def test_a_solve_is_the_same_with_closed_free_arcs(kernel_cache: "Path") -> None
                 r = h.solve([1.0, 0.3, 1.0, 2.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
         finally:
             MultiArcShooting.closed_free_default = before
-        assert r.shooting is not None
-        assert r.exact and (r.shooting._chains is not None) == on
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess) and (r.shooting._chains is not None) == on
         out.append((float(r.solution.tf), r.arcs))
     assert out[0][1] == out[1][1]
     assert abs(out[0][0] - out[1][0]) < 1e-10

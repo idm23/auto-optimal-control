@@ -22,7 +22,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.diagnostics import DiagnosticsRecord, Json
-from auto_optimal_control.homotopy import HomotopyResult
+from auto_optimal_control.homotopy import HomotopyResult, HomotopySuccess
 from auto_optimal_control.robot import (
     BOX_POWER,
     SIX_JOINT_BODY,
@@ -125,7 +125,7 @@ def export_case(
         data["orders"] = None if orders is None else {
             "1": orders["1"], "2": orders["2"], "3": orders["3"], "together": orders["together"],
             "same joint": orders["same joint"], "other joints": orders["other joints"]}
-    if result is not None and result.shooting is not None and result.solution is not None and row["exact"]:
+    if isinstance(result, HomotopySuccess) and row["exact"]:
         tr = result.shooting.trajectory(result.solution.v, n_points=N_SAMPLES)
         z = np.asarray(tr.z, dtype=float)
         q_mat, w, a = z[:, :6], z[:, 6:12], z[:, 12:18]

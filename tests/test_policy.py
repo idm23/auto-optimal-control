@@ -9,7 +9,7 @@ import pytest
 import sympy as sp
 
 from auto_optimal_control import examples
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import IllPosedProblemError, Lexicographic, SecondaryCost, analyze, resolve
 from auto_optimal_control.pontryagin import BoundaryArc
 from auto_optimal_control.problem import Box, OptimalControlProblem
@@ -140,8 +140,7 @@ T1 = (32 * 10.0) ** (1 / 3)        # axis 1 alone: (32 D1 / J)^(1/3)
 def test_two_axes_secondary_cost_approaches_the_minimum_time() -> None:
     h = Homotopy(examples.two_axes_min_time(), policy=SecondaryCost(1e-3))
     r = h.solve([1.0, 10.0, 2.0], ([-3] * 6, [3] * 6), (2.0, 20.0))
-    assert r.exact and "secondary cost" in r.policy
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and "secondary cost" in r.policy
     assert 0 < r.solution.tf - T1 < 1e-5
 
 
@@ -149,14 +148,13 @@ def test_two_axes_secondary_cost_approaches_the_minimum_time() -> None:
 def test_two_axes_lexicographic_is_bang_bang_then_quintic() -> None:
     h = Homotopy(examples.two_axes_min_time(), policy=Lexicographic(0.01))
     r = h.solve([1.0, 10.0, 2.0], ([-3] * 6, [3] * 6), (2.0, 20.0))
-    assert r.exact and len(r.stages) == 2
-    assert r.stages[0].solution is not None
+    assert isinstance(r, HomotopySuccess) and len(r.stages) == 2
+    assert isinstance(r.stages[0], HomotopySuccess)
     assert r.stages[0].solution.tf == pytest.approx(T1, rel=1e-10)
-    assert r.stages[1].solution is not None
+    assert isinstance(r.stages[1], HomotopySuccess)
     assert r.stages[1].solution.tf == pytest.approx(4.0, rel=1e-10)     # (32 * 2)^(1/3)
-    assert r.solution is not None
     assert r.solution.tf == pytest.approx(1.01 * T1, rel=1e-12)
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess)
     tr = r.shooting.trajectory(r.solution.v, n_points=2001)
     s = tr.t / tr.t[-1]
     # The slack axis, minimizing its jerk energy in the time given, is the quintic.
@@ -213,10 +211,9 @@ ARM = [1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0]     # m1, m2, l1, l2, q1f, q2f, j_max
 def test_two_link_arm_in_minimum_time(tau: tuple[float, float], arcs: Sequence[str], kernel_cache: "Path") -> None:
     h = Homotopy(examples.two_link_arm_min_time(), cache_dir=kernel_cache)
     r = h.solve(ARM + list(tau), ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and "secondary cost" in r.policy
+    assert isinstance(r, HomotopySuccess) and "secondary cost" in r.policy
     assert tuple(dict.fromkeys(name for _, name in r.arcs)) == arcs
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     tr = r.shooting.trajectory(r.solution.v, n_points=4001)
     m1, m2, l1, l2 = ARM[:4]
     q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
@@ -226,5 +223,5 @@ def test_two_link_arm_in_minimum_time(tau: tuple[float, float], arcs: Sequence[s
     # Jerk alone limits joint 1 to (32 q1f / j_max)^(1/3); torque limits only slow it.
     assert r.solution.tf > (32 * 1.5) ** (1 / 3)
     if not arcs:
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess)
         assert r.solution.tf == pytest.approx((32 * 1.5) ** (1 / 3), rel=1e-3)

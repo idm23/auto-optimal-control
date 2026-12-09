@@ -20,7 +20,7 @@ from numpy.typing import NDArray
 from auto_optimal_control.embedding import EndpointIndex, ExtremalSet, Polisher, PolishSuccess
 from auto_optimal_control.examples import jerk_limited_min_time
 from auto_optimal_control.generation import ExtremalGenerator, GeneratorOptions, RejectedError
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
 from auto_optimal_control.shooting import MultiArcShooting, arc_values
@@ -427,9 +427,7 @@ def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth: H
     start = np.array([0.0, 0.0, 1.0])
     end = np.array([3.0, 0.0, 0.0])
     r = smooth.solve(params(start, end), ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     values = [arc_values(a) for a in r.shooting.unpack_arcs(r.solution.v)]
     assert values[0][0] < 1e-6
     kx, p = smooth.exact_kernels, smooth.exact_params()

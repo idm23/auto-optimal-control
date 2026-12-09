@@ -55,6 +55,7 @@ from numpy.random import Generator
 from numpy.typing import NDArray
 
 from auto_optimal_control.diagnostics import Json, as_json
+from auto_optimal_control.homotopy import HomotopySuccess
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
 from auto_optimal_control.shooting import Sampler
 
@@ -549,9 +550,9 @@ def run_case(name: str, args: argparse.Namespace) -> dict[str, Json]:
     row["sec"] = round(time.perf_counter() - t1, 3)
     row["msg"] = r.message[:200]
     row["diagnostics"] = as_json(r.diagnostics)
-    if not r.exact:
+    if not isinstance(r, HomotopySuccess):
         return {**row, "outcome": "unsolved"}
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     row.update(outcome="solved", objective=float(r.objective), tf=float(r.solution.tf),
                rel=float((r.objective - case.reference) / max(abs(case.reference), 1e-12)),
                arcs=[str(a)[:80] for a in r.arcs])

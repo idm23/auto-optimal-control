@@ -166,13 +166,12 @@ def test_a_perturbation_averages_as_the_problems_own_j2() -> None:
 
 
 def test_the_warm_start_draws_the_averaged_answer_first() -> None:
-    from auto_optimal_control.homotopy import HomotopyResult
+    from auto_optimal_control.homotopy import HomotopyFailure, Regularized
     from auto_optimal_control.shooting import ShootingSolution
     lam0 = np.arange(1.0, 8.0)
     solution = ShootingSolution(v=lam0, x0=np.zeros(7), lam0=lam0, nu=np.zeros(0), t0=0.0, tf=42.0,
                                 residual_norm=0.0, success=True, nfev=0)
-    result = HomotopyResult(solution=solution, shooting=None, arcs=(), exact=False,
-                            objective=float("nan"), params=None)
+    result = HomotopyFailure(last=Regularized(solution, None))
     costates, final_time = averaged_warm_start(result, spread=0.1)
     rng = np.random.default_rng(0)
     assert costates(rng) == pytest.approx(np.arange(1.0, 8.0)) and final_time(rng) == 42.0

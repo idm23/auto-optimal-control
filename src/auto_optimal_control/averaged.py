@@ -362,10 +362,12 @@ def warm_start(
     longitude's) and its final time. The first draw is the averaged answer itself; later ones scale
     each component by ``1 + spread * N(0, 1)``. Returns ``(costates, final_time)`` for
     :meth:`~auto_optimal_control.homotopy.Homotopy.solve`."""
-    if result.solution is None:
+    from auto_optimal_control.homotopy import reached
+    solution = reached(result)
+    if solution is None:
         raise ValueError("the averaged result has no solution to start from")
-    lam0 = np.array(result.solution.lam0, dtype=float)
-    tf = float(result.solution.tf)
+    lam0 = np.array(solution.lam0, dtype=float)
+    tf = float(solution.tf)
     calls = {"costates": 0, "final_time": 0}
 
     def draw(key: str, value: float | NDArray[np.float64]) -> "Sampler":
@@ -396,7 +398,8 @@ def through_average(
     solve gives nothing, the exact one draws from the distributions as usual. Returns
     ``(exact result, averaged result)``."""
     first = averaged.solve(params, costates, final_time, **options)
-    if first.solution is not None:
+    from auto_optimal_control.homotopy import reached
+    if reached(first) is not None:
         costates, drawn_time = warm_start(first, spread)
         if final_time is not None:
             final_time = drawn_time

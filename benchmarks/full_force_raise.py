@@ -63,7 +63,7 @@ from auto_optimal_control import rules
 from auto_optimal_control.averaged import averaged_transfer, through_average
 from auto_optimal_control.build import Trajectory
 from auto_optimal_control.diagnostics import Json
-from auto_optimal_control.homotopy import Homotopy, HomotopyResult
+from auto_optimal_control.homotopy import Homotopy, HomotopyResult, HomotopySuccess, reached
 from auto_optimal_control.orbit_forces import ForcePerturbation, per_mass
 from auto_optimal_control.orbits import low_thrust_transfer
 from auto_optimal_control.shooting import ArcTrajectory, Tolerances
@@ -569,22 +569,22 @@ def main() -> None:
             t0 = time.time()
             r, ra = through_average(h, ha, c["params"], c["costates"], c["final_time"])
             sec = time.time() - t0
-            averaged = {"nodes": args.averaged, "exact": bool(ra.exact),
-                        "tf_days": None if ra.solution is None else float(ra.solution.tf) * UNITS.time / 86400}
+            sa = reached(ra)
+            averaged = {"nodes": args.averaged, "exact": isinstance(ra, HomotopySuccess),
+                        "tf_days": None if sa is None else float(sa.tf) * UNITS.time / 86400}
             logger.info(f"  averaged: {averaged}")
         else:
             t0 = time.time()
             r = h.solve(c["params"], c["costates"], c["final_time"])
             sec = time.time() - t0
         logger.info(f"{objective}: exact {r.exact} in {sec:.1f} s: {r.message}")
-        if not r.exact:
+        if not isinstance(r, HomotopySuccess):
             continue
-        assert r.shooting is not None
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         tr = r.shooting.trajectory(r.solution.v, n_points=40000, **TIGHT)
         z = np.asarray(tr.z)
         if objective == "time":
-            assert r.solution is not None
+            assert isinstance(r, HomotopySuccess), r.message
             tf_min = float(r.solution.tf)
         sched = Schedule(tr)
         row = RaiseRow(frame=args.frame, target=args.target, solve_sec=sec, averaged=averaged,
@@ -624,7 +624,7 @@ def step_two(
     from analytical_astro_prop import Gravity
     rf, sec = resolve(objective, r, c, q, args.frame, args.cache, args.target)
     logger.info(f"  re-solved under the full forces: exact {rf is not None} in {sec:.1f} s")
-    if rf is None or rf.shooting is None or rf.solution is None:
+    if not isinstance(rf, HomotopySuccess):
         return None
     # sampled at tighter tolerances than the shooting's: a bang-bang extremal's switch
     # times decide its arrival, a hundredth of a second a decimetre

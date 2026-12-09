@@ -11,7 +11,7 @@ from numpy.typing import ArrayLike, NDArray
 from auto_optimal_control import examples
 from auto_optimal_control.build import Kernels
 from auto_optimal_control.diagnostics import Diagnostics, load_snapshot, replay
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution
 
@@ -58,7 +58,7 @@ def axis(kernel_cache: "Path", tmp_path_factory: "TempPathFactory") -> "tuple[Ho
 
 def test_a_solve_reports_what_it_ran_into(axis: "tuple[Homotopy, HomotopyResult]") -> None:
     _, r = axis
-    assert r.exact
+    assert isinstance(r, HomotopySuccess)
     d = r.diagnostics
     assert set(d) == {"evaluations", "steps", "rejected", "rules", "oracles", "snapshots", "routes"}
     assert d["steps"].get("converged", 0) > 0

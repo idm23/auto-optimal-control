@@ -45,7 +45,7 @@ from analytical_astro_prop import EARTH, CanonicalUnits, keplerian_to_equinoctia
 
 from auto_optimal_control import rules
 from auto_optimal_control.diagnostics import COUNTERS, Diagnostics
-from auto_optimal_control.homotopy import Homotopy, HomotopyResult
+from auto_optimal_control.homotopy import Homotopy, HomotopyResult, HomotopySuccess
 from auto_optimal_control.orbits import low_thrust_transfer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
@@ -83,7 +83,7 @@ class Census:
 
     args: argparse.Namespace
     homotopies: dict[str, Homotopy] = field(default_factory=dict)
-    solved: dict[str, HomotopyResult] = field(default_factory=dict)
+    solved: dict[str, HomotopySuccess] = field(default_factory=dict)
 
 
 def edelbaum(a0: float, i0: float, af: float, i_f: float) -> float:
@@ -208,7 +208,7 @@ def run(census: Census, name: str) -> CensusRow:
         starts = [] if census.args.no_seed else [census.solved[n] for n in neighbours(name)
                                                  if n in census.solved]
         r = h.solve(c["params"], c["costates"], c["final_time"], start=starts)
-        if r.exact:
+        if isinstance(r, HomotopySuccess):
             census.solved[name] = r
         row = _row(census, name, c, r, time.time() - t0)
     except Exception as exc:          # a case that raises is a result too
@@ -221,14 +221,14 @@ def run(census: Census, name: str) -> CensusRow:
 
 def _row(census: Census, name: str, c: OrbitCase, r: HomotopyResult, sec: float) -> CensusRow:
     """The census row of case ``name`` (``c``) from its result ``r`` in ``sec`` seconds."""
-    solution = r.solution if r.exact else None
+    solution = r.solution if isinstance(r, HomotopySuccess) else None
     row = CensusRow(name=name, exact=solution is not None, sec=round(sec, 3),
                     tf=None if solution is None else float(solution.tf), msg=r.message[:80],
                     tf_estimate=c["tf_estimate"], diagnostics=r.diagnostics)
     cap = census.args.cap
     if row["exact"] and row["sec"] > cap:
         row.update({"exact": False, "tf": None, "msg": f"over the {cap:g} s cap (solved in {row['sec']} s)"})
-    if row["exact"] and solution is not None and r.shooting is not None:
+    if row["exact"] and solution is not None and isinstance(r, HomotopySuccess):
         tr = r.shooting.trajectory(solution.v, n_points=2000)
         z, u = np.asarray(tr.z), np.asarray(tr.u)
         row.update({"revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)),
@@ -289,7 +289,7 @@ def sweep(census: Census, name: str, row: CensusRow) -> CensusRow:
         logger.info(f"sweep of {name} failed: {exc!r}")
         return row
     old = census.solved.get(name)
-    if not r.exact or (old is not None and not r.objective < old.objective * (1 - 1e-9)):
+    if not isinstance(r, HomotopySuccess) or (old is not None and not r.objective < old.objective * (1 - 1e-9)):
         return row
     census.solved[name] = r
     new = _row(census, name, c, r, row["sec"] if row["exact"] else time.time() - t0)

@@ -436,29 +436,25 @@ class _BarrierState:
     prev: tuple[NDArray[np.float64], float] | None = None
 
 
-@dataclass
-class HomotopyResult:
-    """The result of :meth:`Homotopy.solve`.
+@dataclass(eq=False)
+class HomotopySuccess:
+    """:meth:`Homotopy.solve` found an exact extremal.
 
-    ``exact`` says whether ``solution`` solves the exact problem (with
-    ``shooting``, a :class:`SingleShooting` or :class:`MultiArcShooting` on
-    the exact kernels) or is the last regularized solution (``shooting`` on
-    the regularized kernels, at ``params``). ``arcs`` is the structure found,
-    as :class:`MultiArcShooting` entries (empty: free arcs only, bang-bang
-    switches included). ``objective`` is the exact cost ``phi + int L`` of
-    an exact solution. ``steps`` logs the continuation, ``tries`` the random
-    draws of the first solve, and ``message`` says how it ended. ``policy``
-    describes the policy applied to a degenerate problem (empty: solved as
-    stated); with :class:`~auto_optimal_control.policy.Lexicographic`,
-    ``stages`` holds the minimum-time result of each component.
+    ``solution`` solves the exact problem with ``shooting``, a :class:`SingleShooting`
+    or :class:`MultiArcShooting` on the exact kernels (at :attr:`params`). ``arcs`` is
+    the structure found, as :class:`MultiArcShooting` entries (empty: free arcs only,
+    bang-bang switches included), and ``objective`` the exact cost ``phi + int L``.
+    ``steps`` logs the continuation, ``tries`` the random draws of the first solve, and
+    ``message`` says how it ended. ``policy`` describes the policy applied to a
+    degenerate problem (empty: solved as stated); with
+    :class:`~auto_optimal_control.policy.Lexicographic`, ``stages`` holds the
+    minimum-time result of each component.
     """
 
-    solution: "ShootingSolution | None"
-    shooting: MultiArcShooting | SingleShooting | None
+    solution: "ShootingSolution"
+    shooting: MultiArcShooting | SingleShooting
     arcs: "tuple[NamedEntry, ...]"
-    exact: bool
     objective: float
-    params: NDArray[np.float64] | None
     steps: list[Step] = field(default_factory=list)
     tries: int = 0
     message: str = ""
@@ -468,8 +464,53 @@ class HomotopyResult:
     diagnostics: DiagnosticsRecord = field(default_factory=lambda: Diagnostics().as_dict())
 
     @property
-    def success(self) -> bool:
-        return self.exact
+    def exact(self) -> bool:
+        return True
+
+    @property
+    def params(self) -> NDArray[np.float64]:
+        """The parameters the exact problem was solved at."""
+        return self.shooting.params
+
+
+@dataclass(frozen=True, eq=False)
+class Regularized:
+    """The last regularized solution a failed solve reached: ``shooting`` on the
+    regularized kernels, or None for the best of the first random draws, none of which
+    solved."""
+
+    solution: "ShootingSolution"
+    shooting: MultiArcShooting | SingleShooting | None
+
+
+@dataclass(eq=False)
+class HomotopyFailure:
+    """:meth:`Homotopy.solve` found no exact extremal: the last regularized solution it
+    reached (None if none), and the log and fields of :class:`HomotopySuccess`."""
+
+    last: Regularized | None
+    steps: list[Step] = field(default_factory=list)
+    tries: int = 0
+    message: str = ""
+    policy: str = ""
+    stages: list["HomotopyResult"] = field(default_factory=list)
+    diagnostics: DiagnosticsRecord = field(default_factory=lambda: Diagnostics().as_dict())
+
+    @property
+    def exact(self) -> bool:
+        return False
+
+
+#: What :meth:`Homotopy.solve` returns.
+HomotopyResult: TypeAlias = HomotopySuccess | HomotopyFailure
+
+
+def reached(result: HomotopyResult) -> "ShootingSolution | None":
+    """The exact solution of a success, or the last regularized one a failure reached
+    (None if it reached none)."""
+    if isinstance(result, HomotopySuccess):
+        return result.solution
+    return None if result.last is None else result.last.solution
 
 
 # =============================================================================
@@ -4718,7 +4759,7 @@ class Homotopy:
         nothing else), this problem at offsets ``off0 = g_here - g_there`` is the
         neighbour's, so its answer solves the route's shooting there; it is polished by
         Newton. Offsets must not be negative (the neighbour's limits are looser)."""
-        if start is None or not start.exact or start.solution is None or start.shooting is None:
+        if not isinstance(start, HomotopySuccess):
             return None
         k = self.kr
         n_own = len(self.params)
@@ -5446,13 +5487,14 @@ class Homotopy:
         starts = ([] if start is None else [start] if isinstance(start, HomotopyResult)
                   else list(start))
         try:
-            r = None
+            best: HomotopySuccess | None = None
             for s in starts if self._stages is None else ():
                 got = self._from_neighbour(s, params, options.get("tol", 1e-10))
-                if got is not None and (r is None or got.objective < r.objective):
-                    r = got
-                if r is not None and not least:
+                if got is not None and (best is None or got.objective < best.objective):
+                    best = got
+                if best is not None and not least:
                     break
+            r: HomotopyResult | None = best
             if r is None and starts and self.neighbour_route and self._stages is None:
                 # Rule R102: one route from each neighbour in turn, its structure free to
                 # change on the way (the fixed-structure continuation above failed).
@@ -5469,8 +5511,7 @@ class Homotopy:
             if r is not None:
                 pass
             elif only:
-                r = HomotopyResult(None, None, (), False, np.nan, None, [], 0,
-                                   "no neighbour continued")
+                r = HomotopyFailure(last=None, steps=[], tries=0, message="no neighbour continued")
             elif self._stages is None:
                 r = self._solve(params, costates, final_time, **options)
                 left = None if self._solve_end is None else self._solve_end - time.perf_counter()
@@ -5589,7 +5630,7 @@ class Homotopy:
             return None
         self._say("reversal: solving the reversed problem (rule R4)")
         rr = self._solve(rev, costates, final_time, **options)
-        if not rr.exact or rr.shooting is None or rr.solution is None:
+        if not isinstance(rr, HomotopySuccess):
             self._say("reversal: the reversed problem was not solved either")
             return None
         c = self.certificates["time_reversible"]
@@ -5641,8 +5682,15 @@ class Homotopy:
             self._say("reversal: the mapped extremal was not accepted")
             return None
         cost, xs, xsol = hit
-        return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, rr.steps, rr.tries,
-                              f"exact through the reversed problem (rule R4); {rr.message}")
+        return HomotopySuccess(
+            solution=xsol,
+            shooting=xs,
+            arcs=self._entries(xs),
+            objective=cost,
+            steps=rr.steps,
+            tries=rr.tries,
+            message=f"exact through the reversed problem (rule R4); {rr.message}",
+        )
 
     def _lexicographic(
         self,
@@ -5668,12 +5716,10 @@ class Homotopy:
                 part = ([float(x) for x in lo], [float(x) for x in hi])
             r = h.solve(params, part, final_time, **options)
             stages.append(r)
-            if not r.exact or r.solution is None:
-                r0 = HomotopyResult(r.solution, r.shooting, (), False, np.nan, None,
-                                    r.steps, r.tries,
-                                    f"the minimum time of component {len(stages)} was not "
-                                    f"found: {r.message}", stages=stages)
-                return r0
+            if isinstance(r, HomotopyFailure):
+                return HomotopyFailure(last=r.last, steps=r.steps, tries=r.tries,
+                                       message=f"the minimum time of component {len(stages)} was not found: "
+                                               f"{r.message}", stages=stages)
             times.append(r.solution.tf)
         tf = (1.0 + policy.delta) * max(times)
         self._say(f"lexicographic: component minimum times {times}, t_f = {tf}")
@@ -5722,8 +5768,7 @@ class Homotopy:
             raise ValueError("the final time is free: give a final_time distribution")
         broken = self._limits_broken_at_the_ends()
         if broken:
-            return HomotopyResult(None, None, (), False, np.nan, None, [], 0,
-                                  f"infeasible: {'; '.join(broken)}")
+            return HomotopyFailure(last=None, steps=[], tries=0, message=f"infeasible: {'; '.join(broken)}")
         rng = np.random.default_rng(seed)
         kr = self.kr
         eps_start = [eps0, 10 * eps0, 0.1 * eps0] if self.bang_bang else [None]
@@ -5758,8 +5803,12 @@ class Homotopy:
                 eps0 = e0
                 break
         if sol is None or not sol.success or shoot is None:
-            return HomotopyResult(sol, None, (), False, np.nan, None, [], tries,
-                                  "no random draw solved the regularized problem")
+            return HomotopyFailure(
+                last=None if sol is None else Regularized(sol, None),
+                steps=[],
+                tries=tries,
+                message="no random draw solved the regularized problem",
+            )
         self._say(f"regularized solve after {tries} draws, eps = {eps0}")
 
         # Step 3: continuation in phases. The penalty of a newly violated limit
@@ -5845,9 +5894,15 @@ class Homotopy:
         if not self.bang_bang and not self.nc:
             # The regularized problem is the exact one.
             cost = self.objective(shoot, sol.v)
-            return HomotopyResult(sol, shoot, (), True, cost, shoot.params,
-                                  [Step(0.0, np.nan, np.zeros(0), sol.residual_norm)], tries,
-                                  "exact: no bang-bang controls or path constraints")
+            return HomotopySuccess(
+                solution=sol,
+                shooting=shoot,
+                arcs=(),
+                objective=cost,
+                steps=[Step(0.0, np.nan, np.zeros(0), sol.residual_norm)],
+                tries=tries,
+                message="exact: no bang-bang controls or path constraints",
+            )
         # The active-set route goes first unless the exact problem may have
         # singular arcs, which only the penalty route reads; each route gets
         # the other as its fallback.
@@ -5862,8 +5917,15 @@ class Homotopy:
             hit = self._barrier(first, eps0, s_max, steps, tol, n_jitter, rng)
             if hit is not None:
                 cost, xs, xsol = hit
-                return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
-                                      tries, f"exact after {len(steps)} steps (barrier)")
+                return HomotopySuccess(
+                    solution=xsol,
+                    shooting=xs,
+                    arcs=self._entries(xs),
+                    objective=cost,
+                    steps=steps,
+                    tries=tries,
+                    message=f"exact after {len(steps)} steps (barrier)",
+                )
             self._say("barrier route: no exact structure; trying the other routes")
 
         def active_route() -> HomotopyResult | None:
@@ -5877,8 +5939,15 @@ class Homotopy:
                 if hit is None:
                     return None
                 cost, xs, xsol = hit
-                return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
-                                      tries, f"exact after {len(steps)} steps (active set)")
+                return HomotopySuccess(
+                    solution=xsol,
+                    shooting=xs,
+                    arcs=self._entries(xs),
+                    objective=cost,
+                    steps=steps,
+                    tries=tries,
+                    message=f"exact after {len(steps)} steps (active set)",
+                )
             total, start = self.active_set_seconds, time.perf_counter()
             saved = {k_: getattr(self, k_) for m_ in members for k_ in m_}
             hit = None
@@ -5909,8 +5978,15 @@ class Homotopy:
             if hit is None:
                 return None
             cost, xs, xsol = hit
-            return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
-                                  tries, f"exact after {len(steps)} steps (active set)")
+            return HomotopySuccess(
+                solution=xsol,
+                shooting=xs,
+                arcs=self._entries(xs),
+                objective=cost,
+                steps=steps,
+                tries=tries,
+                message=f"exact after {len(steps)} steps (active set)",
+            )
 
         if active_first:
             out = active_route()
@@ -5919,8 +5995,12 @@ class Homotopy:
             if self.kr.system.riding is not None:
                 # A stiff penalty on limits this large takes minutes per step, and
                 # reads back the structures the active-set route has already tried.
-                return HomotopyResult(sol, shoot, (), False, np.nan, shoot.params, steps, tries,
-                                      "no exact structure: the active-set route stalled")
+                return HomotopyFailure(
+                    last=Regularized(sol, shoot),
+                    steps=steps,
+                    tries=tries,
+                    message="no exact structure: the active-set route stalled",
+                )
             self._say("active set: no exact structure; trying the penalty route")
         state.deadline = time.perf_counter() + self.penalty_seconds
         new = activate(shoot, sol.v)
@@ -5963,16 +6043,27 @@ class Homotopy:
                                                  state.sol)
         if accepted:
             cost, xs, xsol = min(accepted, key=lambda a: a[0])
-            return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
-                                  tries, f"exact after {len(steps)} steps")
+            return HomotopySuccess(
+                solution=xsol,
+                shooting=xs,
+                arcs=self._entries(xs),
+                objective=cost,
+                steps=steps,
+                tries=tries,
+                message=f"exact after {len(steps)} steps",
+            )
         if can_activate and not active_first:
             self._say("penalty route: no exact structure; trying the active-set route")
             out = active_route()
             if out is not None:
                 return out
         shoot, sol = best if best is not None else (shoot, state.sol)
-        return HomotopyResult(sol, shoot, (), False, np.nan, shoot.params, steps, tries,
-                              "no exact structure accepted before the continuation ended")
+        return HomotopyFailure(
+            last=Regularized(sol, shoot),
+            steps=steps,
+            tries=tries,
+            message="no exact structure accepted before the continuation ended",
+        )
 
     def _barrier(
         self,
@@ -6191,7 +6282,7 @@ class Homotopy:
 
     def _from_neighbour(
         self, start: HomotopyResult | None, params: ArrayLike, tol: float, min_step: float | None = None,
-    ) -> HomotopyResult | None:
+    ) -> HomotopySuccess | None:
         """The exact extremal at ``params`` continued from ``start``, an exact
         :class:`HomotopyResult` of this problem at other parameters, or None.
 
@@ -6204,7 +6295,7 @@ class Homotopy:
         from the costate draws."""
         if min_step is None:
             min_step = self.neighbour_min_step
-        if start is None or not start.exact or start.solution is None:
+        if not isinstance(start, HomotopySuccess):
             return None
         n_own = len(self.problem.params)
         p0 = np.asarray(start.params, dtype=float)[:n_own]
@@ -6329,9 +6420,15 @@ class Homotopy:
         finally:
             self.params = p1
         self._say(f"from the neighbour in {steps} steps")
-        return HomotopyResult(sol, sh, tuple(arcs), True, cost, sh.params,
-                              [Step(1.0, np.nan, np.zeros(0), sol.residual_norm)], 0,
-                              f"exact from a neighbour in {steps} steps")
+        return HomotopySuccess(
+            solution=sol,
+            shooting=sh,
+            arcs=tuple(arcs),
+            objective=cost,
+            steps=[Step(1.0, np.nan, np.zeros(0), sol.residual_norm)],
+            tries=0,
+            message=f"exact from a neighbour in {steps} steps",
+        )
 
     def _regularized_cost(self, shoot: SingleShooting, v: NDArray[np.float64]) -> float:
         x0, lam0, _, tf = shoot.unpack(v)

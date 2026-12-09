@@ -55,7 +55,7 @@ from numpy.typing import NDArray
 
 from auto_optimal_control import examples, rules, shooting
 from auto_optimal_control.diagnostics import COUNTERS, Diagnostics
-from auto_optimal_control.homotopy import Homotopy, HomotopyResult
+from auto_optimal_control.homotopy import Homotopy, HomotopyResult, HomotopySuccess
 from auto_optimal_control.robot import GRAVITY, SIX_JOINT_LINKS, joint_torques
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
@@ -257,7 +257,7 @@ def params(name: str) -> list[float]:
     base = [float(x) for x in (*np.zeros(6), *goals[i], *J)]
     if i not in _FREE_TORQUES:
         r0 = arm().solve([*base, *np.full(6, 1e4)], BOX, TS)
-        if r0.shooting is None or r0.solution is None:
+        if not isinstance(r0, HomotopySuccess):
             raise RuntimeError(f"goal {i} with free torques: not solved ({r0.message})")
         z = np.asarray(r0.shooting.trajectory(r0.solution.v, n_points=4001).z)
         tau = (CENSUS.torques_of or _torques())(z[:, :6], z[:, 6:12], z[:, 12:18])
@@ -276,7 +276,7 @@ def run(name: str) -> ArmRow:
         h.snapshot_tag = name
         t0 = time.time()
         r = h.solve(p, BOX, TS)
-        solution = r.solution if r.exact else None
+        solution = r.solution if isinstance(r, HomotopySuccess) else None
         row = ArmRow(name=name, exact=solution is not None, sec=round(time.time() - t0, 3),
                      tf=None if solution is None else float(solution.tf), msg=r.message[:80],
                      diagnostics=r.diagnostics)
@@ -284,7 +284,7 @@ def run(name: str) -> ArmRow:
         if cap is not None and row["exact"] and row["sec"] > cap:
             # Over the cap is a failure, even if it solved in the end.
             row.update({"exact": False, "tf": None, "msg": f"over the {cap:g} s cap (solved in {row['sec']} s)"})
-        if row["exact"] and solution is not None and r.shooting is not None and (
+        if row["exact"] and solution is not None and isinstance(r, HomotopySuccess) and (
                 name in RATE_CASES or name in POSITION_CASES or name in OBSTACLE_CASES):
             # Which orders the answer holds, and whether at once (the case's group is
             # only its intent).

@@ -15,7 +15,7 @@ import pytest
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control import examples
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.pontryagin import OUTLINE_ABOVE_OPS
@@ -24,7 +24,6 @@ from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, Tole
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from auto_optimal_control.homotopy import HomotopyResult
 
 
 @pytest.mark.parametrize("d", [2.0, 8.0])
@@ -35,11 +34,11 @@ def test_a_rate_limit_ridden_at_run_time_matches_its_symbolic_arc(kernel_cache: 
     assert hs[0].kr.system.riding is None and hs[1].kr.system.riding is not None
     symbolic, run_time = (h.solve([1.0, 1.0, 1.0, d], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
                           for h in hs)
-    assert symbolic.exact and run_time.exact
+    assert isinstance(symbolic, HomotopySuccess) and isinstance(run_time, HomotopySuccess)
     assert symbolic.arcs == run_time.arcs
     assert (("boundary", "v_max") in run_time.arcs) == (d > 4)
-    assert run_time.solution is not None
-    assert symbolic.solution is not None
+    assert isinstance(run_time, HomotopySuccess)
+    assert isinstance(symbolic, HomotopySuccess)
     assert abs(symbolic.solution.tf - run_time.solution.tf) < 1e-10
     assert np.max(np.abs(symbolic.solution.lam0 - run_time.solution.lam0)) < 1e-8
 
@@ -57,8 +56,8 @@ def test_lemma_h2_rows_at_order2_junctions_give_the_same_extremal(kernel_cache: 
                 h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache,
                              policy=SecondaryCost(), outline_above=above)
                 r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-                assert r.exact, r.message
-                assert r.solution is not None
+                assert isinstance(r, HomotopySuccess), r.message
+                assert isinstance(r, HomotopySuccess)
                 outcomes[rows, above == 0] = r.solution, r.arcs
         finally:
             MultiArcShooting.order2_rows_default = False
@@ -80,9 +79,9 @@ def test_lemma_ws_the_exact_tangent_is_the_paths(kernel_cache: "Path") -> None:
     another's, which at ``d = 1e-3`` is as large as the error itself.)"""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     assert h.weight_scales and ("boundary", "v_max") in r.arcs
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     assert len(sh.params) == len(h.params) + 1 + 2 * h.nc
@@ -105,8 +104,8 @@ def test_the_route_derivative_is_exact(kernel_cache: "Path") -> None:
     and R2's width step), agrees with a central difference of the residual."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
+    assert isinstance(r, HomotopySuccess)
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     res, jac, segs = sh._evaluate(v, jac=True)
@@ -129,8 +128,8 @@ def test_the_margins_rates_are_exact(kernel_cache: "Path") -> None:
     since a sampled maximum moves with its samples, which move with the events."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
+    assert isinstance(r, HomotopySuccess)
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     arcs = h._arcs_of(sh, v)[0]
@@ -158,8 +157,8 @@ def test_lemma_of_the_offsets_move_only_the_limits_values(kernel_cache: "Path") 
     residual agrees to its truncation."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost())
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
+    assert isinstance(r, HomotopySuccess)
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     res, _, segs = sh._evaluate(v, jac=True)
@@ -189,17 +188,15 @@ def arm(kernel_cache: "Path") -> Homotopy:
 
 def solve(
     h: Homotopy, base: Sequence[float], rates: Sequence[float], angles: Sequence[float],
-) -> "tuple[HomotopyResult, NDArray[np.float64]]":
+) -> "tuple[HomotopySuccess, NDArray[np.float64]]":
     r = h.solve([*base, *rates, *angles], ([-3] * 6, [3] * 6), (1.0, 20.0), seed=0)
-    assert r.exact, r.message
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     return r, r.shooting.trajectory(r.solution.v, 4000).z
 
 
 def test_loose_joint_limits_change_nothing(arm: Homotopy) -> None:
     r, _ = solve(arm, ARM, LOOSE_RATES, LOOSE_ANGLES)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     assert abs(r.solution.tf - 4.164857446) < 1e-8
     assert all(c.startswith("tau") for _, c in r.arcs)
 
@@ -210,7 +207,7 @@ def test_an_arm_rides_its_rate_limit(arm: Homotopy) -> None:
     r, z = solve(arm, ARM, [100.0, w_max], LOOSE_ANGLES)
     assert [a for a in r.arcs if a[1].startswith("w")] == [("enter", "w2_max"), ("exit", "w2_max")] * 2
     assert abs(np.abs(z[:, 3]).max() - w_max) < 1e-8
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     assert r.solution.tf > 4.164857446
 
 
@@ -219,7 +216,7 @@ def test_an_overlap_needing_too_much_jerk_is_shortened(arm: Homotopy) -> None:
     # that needs jerk 1.51 against a bound of 1: the overlap must give way.
     w_max = 0.9 * 0.6979
     r, z = solve(arm, ARM, [w_max, 100.0], LOOSE_ANGLES)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     assert abs(r.solution.tf - 4.192579166) < 1e-6
     assert abs(np.abs(z[:, 2]).max() - w_max) < 1e-8
 
@@ -234,8 +231,8 @@ def test_an_arm_touches_its_angle_limit(arm: Homotopy) -> None:
     r2, z2 = solve(arm, base, LOOSE_RATES, [-100.0, -100.0, 100.0, q_max])
     assert [a for a in r2.arcs if a[1].startswith("q")] == [("touch", "q2_max")]
     assert abs(z2[:, 1].max() - q_max) < 1e-8
-    assert r.solution is not None
-    assert r2.solution is not None
+    assert isinstance(r, HomotopySuccess)
+    assert isinstance(r2, HomotopySuccess)
     assert r2.solution.tf > r.solution.tf
 
 
@@ -308,10 +305,10 @@ def test_riding_arcs_have_exact_parameter_sensitivities(kernel_cache: "Path", ru
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(),
                  outline_above=0 if run_time else OUTLINE_ABOVE_OPS)
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess), r.message
+    assert isinstance(r, HomotopySuccess)
     assert (r.shooting.kernels.system.riding is not None) == run_time
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     assert_riding_sensitivities(r.shooting, np.asarray(r.solution.v, dtype=float))
 
 
@@ -320,7 +317,7 @@ def test_an_arm_s_riding_arcs_have_exact_parameter_sensitivities(arm: Homotopy) 
     enter the riding law through the limits' rates and the Lagrangian (the tape's
     parameter derivatives), and the torque and jerk bounds through the held rows."""
     r, _ = solve(arm, ARM, [100.0, 0.7 * 0.5131], LOOSE_ANGLES)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     assert_riding_sensitivities(r.shooting, np.asarray(r.solution.v, dtype=float), arcs=3)
 
 
@@ -364,8 +361,8 @@ def test_the_multi_arc_parameter_jacobian_is_exact(kernel_cache: "Path", run_tim
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(),
                  outline_above=0 if run_time else OUTLINE_ABOVE_OPS)
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
+    assert isinstance(r, HomotopySuccess)
     assert_parameter_jacobian(r.shooting, np.asarray(r.solution.v, dtype=float))
 
 
@@ -373,13 +370,13 @@ def test_an_arm_s_multi_arc_parameter_jacobian_is_exact(arm: Homotopy) -> None:
     """On the two-link arm: riding its elbow's rate limit twice, and touching its angle
     limit (the masses, lengths and bounds through every kind of row)."""
     r, _ = solve(arm, ARM, [100.0, 0.7 * 0.5131], LOOSE_ANGLES)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess)
     assert_parameter_jacobian(r.shooting, np.asarray(r.solution.v, dtype=float))
     base = [*ARM[:5], 0.0, *ARM[6:]]
     _, z = solve(arm, base, LOOSE_RATES, LOOSE_ANGLES)
     r2, _ = solve(arm, base, LOOSE_RATES, [-100.0, -100.0, 100.0, 0.5 * z[:, 1].max()])
     assert any(a[0] == "touch" for a in r2.arcs)
-    assert r2.solution is not None
+    assert isinstance(r2, HomotopySuccess)
     assert_parameter_jacobian(r2.shooting, np.asarray(r2.solution.v, dtype=float))
 
 
@@ -422,8 +419,8 @@ def test_run_time_riding_has_no_time_part_on_an_autonomous_problem(kernel_cache:
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(),
                  outline_above=0)
     r = h.solve([1.0, 1.0, 1.0, 8.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
+    assert isinstance(r, HomotopySuccess)
     sh, v = r.shooting, np.asarray(r.solution.v, dtype=float)
     assert isinstance(sh, MultiArcShooting)
     assert sh.kernels.system.riding is not None

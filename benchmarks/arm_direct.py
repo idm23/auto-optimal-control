@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+from auto_optimal_control.homotopy import HomotopySuccess
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm_census
 
@@ -52,8 +54,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         scales = np.repeat(tau, 2) if not rates else np.r_[np.repeat(tau, 2), np.repeat(p[24:30], 2)]
         # A first guess for the time: the motion with jerk limits alone, stretched.
         free = arm_census.arm().solve([*p[:18], *np.full(6, 1e4)], arm_census.BOX, arm_census.TS)
-        assert free.shooting is not None
-        assert free.solution is not None
+        assert isinstance(free, HomotopySuccess), free.message
         tr = free.shooting.trajectory(free.solution.v, n_points=400)
         best = None
         for stretch in (1.2, 1.5):

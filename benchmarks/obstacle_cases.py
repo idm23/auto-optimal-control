@@ -40,6 +40,8 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.homotopy import HomotopySuccess
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm_census
 
@@ -129,11 +131,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     for base in args.bases:
         p = arm_census.params(base)
         r = arm_census.arm().solve(p, arm_census.BOX, arm_census.TS)
-        if not r.exact:
+        if not isinstance(r, HomotopySuccess):
             logger.info(f"{base}: not solved, no obstacle case ({r.message[:60]})")
             continue
-        assert r.shooting is not None
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001).z)[:, :6]
         for kind in ("ograze", "oblock", "owall"):
             found = choose(kind, q)
@@ -142,7 +143,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 logger.info(f"{name}: no placement clears the end poses")
                 continue
             obs, g = found
-            assert r.solution is not None
+            assert isinstance(r, HomotopySuccess), r.message
             cases[name] = {"base": base, "obstacle": obstacle_kind(kind),
                            "tf_base": float(r.solution.tf), "g_base": float(g.max()),
                            "params": [*p, *map(float, obs)]}

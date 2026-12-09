@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from auto_optimal_control.homotopy import HomotopySuccess
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 
 from zoo import ZOO, costate_sampler
@@ -84,6 +86,6 @@ def test_zoo_problem_reaches_the_catalogue_objective(name: str, kernel_cache: Pa
         assert tf_guess is not None, "a free final time has the catalogue's guess"
         final = (tf_guess / 3, tf_guess * 3)
     r = h.solve([], costate_sampler("box", len(problem.states), 10.0), final, seed=0)
-    assert r.exact, r.message
+    assert isinstance(r, HomotopySuccess), r.message
     rel = abs(r.objective - case.reference) / abs(case.reference)
     assert rel < TOLERANCE, f"{name}: {r.objective!r} vs {case.reference!r}"
