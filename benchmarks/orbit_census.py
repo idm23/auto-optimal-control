@@ -32,20 +32,26 @@ it is a failure. ``--export`` writes each case for the census page
 
 import argparse
 import json
+import logging
 import sys
 import time
 import warnings
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from analytical_astro_prop import EARTH, CanonicalUnits, keplerian_to_equinoctial
 
 from auto_optimal_control import rules
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.diagnostics import COUNTERS, Diagnostics
+from auto_optimal_control.homotopy import Homotopy, HomotopyResult
 from auto_optimal_control.orbits import low_thrust_transfer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
-from orbit_export import export_case, write_manifest  # noqa: E402
+from orbit_export import CensusRow, OrbitCase, export_case, write_manifest
+
+logger = logging.getLogger(__name__)
 
 # The censuses' one configuration (the arm census's too): rules.CENSUS_RULES.
 RULES = rules.CENSUS_RULES
@@ -67,14 +73,20 @@ FUEL_FACTORS = (1.2, 1.5, 2.0)
 MIN_TIME = {(0, False): 3.5836497325604464, (2, False): 7.776290810352053,
             (4, False): 38.302137443747554, (0, True): 3.5877499037007574,
             (2, True): 7.789408936905352, (4, True): 38.379028737254295}
-H = {}
-# Exact answers of this run, by case: each case starts from its neighbours' answers
-# (``Homotopy.solve(start=)``, :func:`neighbours`) when they were solved before it.
-SOLVED = {}
-ARGS = None
 
 
-def edelbaum(a0, i0, af, i_f):
+@dataclass
+class Census:
+    """One run: its arguments, its solver per objective (built on first use) and its
+    exact answers by case. Each case starts from its neighbours' answers
+    (``Homotopy.solve(start=)``, :func:`neighbours`) when they were solved before it."""
+
+    args: argparse.Namespace
+    homotopies: dict[str, Homotopy] = field(default_factory=dict)
+    solved: dict[str, HomotopyResult] = field(default_factory=dict)
+
+
+def edelbaum(a0: float, i0: float, af: float, i_f: float) -> float:
     """Edelbaum's dv between circular orbits of radii ``a0``, ``af`` and inclinations
     ``i0``, ``i_f`` (degrees)."""
     v0, vf = a0 ** -0.5, af ** -0.5
@@ -82,13 +94,13 @@ def edelbaum(a0, i0, af, i_f):
                          - 2 * v0 * vf * np.cos(np.pi / 2 * np.radians(abs(i_f - i0)))))
 
 
-def case_names():
+def case_names() -> list[str]:
     sizes = {**{fam: len(ladder) for fam, (_, ladder) in FAMILIES.items()},
              "fuel": len(FUEL_RUNGS) * len(FUEL_FACTORS)}
     return [f"{j}{fam}{i}" for fam, n in sizes.items() for j in ("", "j") for i in range(n)]
 
 
-def case(name):
+def case(name: str) -> OrbitCase:
     """The census case ``name``: its family, J2, thrust, parameters and search boxes."""
     known = set(FAMILIES) | {"fuel"}
     j2 = name.startswith("j") and name[1:].rstrip("0123456789") in known
@@ -100,22 +112,23 @@ def case(name):
         return _fuel_case(int(base[len(fam):]), j2)
     (start, target), ladder = FAMILIES[fam]
     i = int(base[len(fam):])
-    T = ladder[i]
+    tangent = ladder[i]
     (a0, e0, i0), (af, ef, i_f) = start, target
     x0 = keplerian_to_equinoctial(a0, e0, np.radians(i0), 0, 0, 0)
     xf = keplerian_to_equinoctial(af, ef, np.radians(i_f), 0, 0, 0)[:5]
     # From an eccentric orbit, Edelbaum from its perigee: a rough guess, inside the box.
     dv = edelbaum(a0 * (1 - e0), i0, af, i_f)
-    est = dv / T
-    return {"family": fam, "j2": j2, "objective": "time", "T": T, "c": C,
-            "setting": f"T = {T:g} g" + (", J2" if j2 else ""),
-            "from": list(start), "to": list(target),
-            "params": [T, C, EARTH.J[2] if j2 else 0.0, *x0, *xf], "xf": xf.tolist(),
-            "tf_estimate": est, "costates": ([-1 / T] * 7, [1 / T] * 7),
-            "final_time": (0.3 * est, 4 * est)}
+    est = dv / tangent
+    return OrbitCase({
+        "family": fam, "j2": j2, "objective": "time", "T": tangent, "c": C,
+        "setting": f"T = {tangent:g} g" + (", J2" if j2 else ""),
+        "from": [float(x) for x in start], "to": [float(x) for x in target],
+        "params": [tangent, C, EARTH.J[2] if j2 else 0.0, *map(float, x0), *map(float, xf)],
+        "xf": [float(x) for x in xf], "tf_estimate": est,
+        "costates": ([-1 / tangent] * 7, [1 / tangent] * 7), "final_time": (0.3 * est, 4 * est)})
 
 
-def neighbours(name):
+def neighbours(name: str) -> list[str]:
     """The cases ``name`` starts from, nearest first: for a J2 case its two-body twin,
     then the case before it on its ladder (the thrust above; for minimum fuel the
     shorter ``t_f`` at the same thrust, then the same ``t_f`` factor at the thrust
@@ -138,7 +151,7 @@ def neighbours(name):
     return out
 
 
-def _fuel_case(i, j2):
+def _fuel_case(i: int, j2: bool) -> OrbitCase:
     """``fuel<i>``: the raise at rung ``FUEL_RUNGS[i // 3]`` with the throttle free in [0, 1]
     and ``t_f`` fixed at ``FUEL_FACTORS[i % 3]`` times that rung's minimum time. The
     costates are in a box of half-width ``1 / c``: a minimum-fuel costate is how the
@@ -149,22 +162,24 @@ def _fuel_case(i, j2):
     base = case(("j" if j2 else "") + f"raise{rung}")
     t_min = MIN_TIME[(rung, j2)]
     tf = factor * t_min
-    T = base["T"]
-    return {**base, "family": "fuel", "objective": "fuel",
-            "setting": f"T = {T:g} g, {factor:g}× the minimum time" + (", J2" if j2 else ""),
-            "params": [*base["params"], tf], "tf_min": t_min, "tf_factor": factor,
-            "mass_min_time": 1 - T * t_min / C, "tf_estimate": tf,
-            "costates": ([-1 / C] * 7, [1 / C] * 7), "final_time": None}
+    duration = base["T"]
+    out = base.copy()
+    out.update({"family": "fuel", "objective": "fuel",
+                "setting": f"T = {duration:g} g, {factor:g}× the minimum time" + (", J2" if j2 else ""),
+                "params": [*base["params"], tf], "tf_min": t_min, "tf_factor": factor,
+                "mass_min_time": 1 - duration * t_min / C, "tf_estimate": tf,
+                "costates": ([-1 / C] * 7, [1 / C] * 7), "final_time": None})
+    return out
 
 
-def _homotopy(objective):
+def _homotopy(census: Census, objective: str) -> Homotopy:
     """The census's solver for ``objective``, built on first use (outside a case's time):
     minimum fuel's exact kernels carry the throttle's singular arcs, minutes to
     generate, so they are built here too."""
-    if objective not in H:
-        args = ARGS
+    if objective not in census.homotopies:
+        args = census.args
         h = Homotopy(low_thrust_transfer(objective=objective, zonal_degree=2),
-                     cache_dir=args.cache)
+                     cache_dir=None if args.cache is None else Path(args.cache))
         for r in RULES:
             rules.set_rule(h, r, True)
         for item in args.rule or []:
@@ -175,68 +190,68 @@ def _homotopy(objective):
         h.parallel_routes = args.parallel_routes
         h.verbose = args.verbose
         if h.bang_bang:
-            h.exact_kernels
-        H[objective] = h
-        print(f"{objective}: rules on:",
-              ", ".join(n for n, on in rules.enabled(h).items() if on), flush=True)
-    return H[objective]
+            _ = h.exact_kernels                # build the exact kernels now
+        census.homotopies[objective] = h
+        logger.info('%s %s', f"{objective}: rules on:", ", ".join(n for n, on in rules.enabled(h).items() if on))
+    return census.homotopies[objective]
 
 
-def setup(args):
-    global ARGS
-    ARGS = args
-    warnings.simplefilter("ignore")
-
-
-def run(name):
-    c, r = None, None
+def run(census: Census, name: str) -> CensusRow:
+    """Solve case ``name``: its census row (a case that raises is a failed row)."""
+    c: OrbitCase | None = None
+    r: HomotopyResult | None = None
     try:
         c = case(name)
-        h = _homotopy(c["objective"])
+        h = _homotopy(census, c["objective"])
         h.snapshot_tag = name
         t0 = time.time()
-        starts = [] if ARGS.no_seed else [SOLVED[n] for n in neighbours(name) if n in SOLVED]
+        starts = [] if census.args.no_seed else [census.solved[n] for n in neighbours(name)
+                                                 if n in census.solved]
         r = h.solve(c["params"], c["costates"], c["final_time"], start=starts)
         if r.exact:
-            SOLVED[name] = r
-        row = _row(name, c, r, time.time() - t0)
+            census.solved[name] = r
+        row = _row(census, name, c, r, time.time() - t0)
     except Exception as exc:          # a case that raises is a result too
-        row = {"name": name, "exact": False, "sec": 0.0, "tf": None, "msg": repr(exc)[:80],
-               "diagnostics": {}}
-    _export(name, c, row, r)
+        row = CensusRow(name=name, exact=False, sec=0.0, tf=None, msg=repr(exc)[:80],
+                        diagnostics=Diagnostics().as_dict())
+    if c is not None:
+        _export(census, name, c, row, r)
     return row
 
 
-def _row(name, c, r, sec):
+def _row(census: Census, name: str, c: OrbitCase, r: HomotopyResult, sec: float) -> CensusRow:
     """The census row of case ``name`` (``c``) from its result ``r`` in ``sec`` seconds."""
-    row = {"name": name, "exact": bool(r.exact), "sec": round(sec, 3),
-           "tf": float(r.solution.tf) if r.exact else None, "msg": r.message[:80],
-           "tf_estimate": c["tf_estimate"], "diagnostics": r.diagnostics}
-    if row["exact"] and row["sec"] > ARGS.cap:
-        row.update(exact=False, tf=None, msg=f"over the {ARGS.cap:g} s cap (solved in {row['sec']} s)")
-    if row["exact"]:
-        tr = r.shooting.trajectory(r.solution.v, n_points=2000)
+    solution = r.solution if r.exact else None
+    row = CensusRow(name=name, exact=solution is not None, sec=round(sec, 3),
+                    tf=None if solution is None else float(solution.tf), msg=r.message[:80],
+                    tf_estimate=c["tf_estimate"], diagnostics=r.diagnostics)
+    cap = census.args.cap
+    if row["exact"] and row["sec"] > cap:
+        row.update({"exact": False, "tf": None, "msg": f"over the {cap:g} s cap (solved in {row['sec']} s)"})
+    if row["exact"] and solution is not None and r.shooting is not None:
+        tr = r.shooting.trajectory(solution.v, n_points=2000)
         z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
-        row.update(revolutions=float((z[-1, 5] - z[0, 5]) / (2 * np.pi)),
-                   mass_final=float(z[-1, 6]),
-                   end_error=float(np.abs(z[-1, :5] - np.asarray(c["xf"])).max()),
-                   days=float(r.solution.tf) * UNITS.time / 86400, objective=float(r.objective))
+        row.update({"revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)),
+                    "mass_final": float(z[-1, 6]),
+                    "end_error": float(np.abs(z[-1, :5] - np.asarray(c["xf"])).max()),
+                    "days": float(solution.tf) * UNITS.time / 86400, "objective": float(r.objective)})
         if c["objective"] == "fuel":
             on = u[:, 3] > 0.5
-            row.update(switches=int(np.count_nonzero(on[1:] != on[:-1])),
-                       mass_min_time=c["mass_min_time"])
+            row["switches"] = int(np.count_nonzero(on[1:] != on[:-1]))
+            if "mass_min_time" in c:
+                row["mass_min_time"] = c["mass_min_time"]
     return row
 
 
-def _export(name, c, row, r):
-    if ARGS.export and c is not None:
+def _export(census: Census, name: str, c: OrbitCase, row: CensusRow, r: HomotopyResult | None) -> None:
+    if census.args.export:
         try:
-            export_case(ARGS.export, name, c, row, r if row["exact"] else None)
+            export_case(census.args.export, name, c, row, r if row["exact"] else None)
         except Exception as exc:      # the census result stands without the page's copy
-            print(f"export of {name} failed: {exc!r}", flush=True)
+            logger.info(f"export of {name} failed: {exc!r}")
 
 
-def all_neighbours(name):
+def all_neighbours(name: str) -> list[str]:
     """Every solved case next to ``name``, either way: its twin (J2 or two-body) and the
     cases beside it on its ladder (for minimum fuel: the next ``t_f`` at the same thrust,
     and the same ``t_f`` factor at the next thrust)."""
@@ -257,13 +272,13 @@ def all_neighbours(name):
     return out
 
 
-def sweep(name, row):
+def sweep(census: Census, name: str, row: CensusRow) -> CensusRow:
     """Case ``name`` again from every solved neighbour (:func:`all_neighbours`), keeping
     the extremal of least objective: the census row, changed if one is less than the
     answer it has (its time stays the first solve's; ``sweep_sec`` is the sweep's)."""
     c = case(name)
-    h = _homotopy(c["objective"])
-    starts = [SOLVED[n] for n in all_neighbours(name) if n in SOLVED]
+    h = _homotopy(census, c["objective"])
+    starts = [census.solved[n] for n in all_neighbours(name) if n in census.solved]
     if not starts:
         return row
     t0 = time.time()
@@ -271,42 +286,42 @@ def sweep(name, row):
         r = h.solve(c["params"], c["costates"], c["final_time"], start=starts,
                     start_least=True, start_only=True)
     except Exception as exc:
-        print(f"sweep of {name} failed: {exc!r}", flush=True)
+        logger.info(f"sweep of {name} failed: {exc!r}")
         return row
-    old = SOLVED.get(name)
+    old = census.solved.get(name)
     if not r.exact or (old is not None and not r.objective < old.objective * (1 - 1e-9)):
         return row
-    SOLVED[name] = r
-    new = _row(name, c, r, row["sec"] if row["exact"] else time.time() - t0)
-    new.update(sweep_sec=round(time.time() - t0, 3),
-               objective_before=None if old is None else float(old.objective),
-               msg=("from the sweep: " + r.message)[:80])
-    _export(name, c, new, r)
+    census.solved[name] = r
+    new = _row(census, name, c, r, row["sec"] if row["exact"] else time.time() - t0)
+    new.update({"sweep_sec": round(time.time() - t0, 3),
+                "objective_before": None if old is None else float(old.objective),
+                "msg": ("from the sweep: " + r.message)[:80]})
+    _export(census, name, c, new, r)
     return new
 
 
-def summary(rows):
+def summary(rows: Sequence[CensusRow]) -> None:
     ok = [r for r in rows if r["exact"]]
     secs = sorted(r["sec"] for r in ok)
-    print(f"solved {len(ok)} of {len(rows)}; under 60 s: {sum(s < 60 for s in secs)}; "
-          f"mean {sum(secs) / len(secs) if secs else float('nan'):.3f} s")
+    logger.info(f"solved {len(ok)} of {len(rows)}; under 60 s: {sum(s < 60 for s in secs)}; "
+                f"mean {sum(secs) / len(secs) if secs else float('nan'):.3f} s")
     for fam in (*FAMILIES, "fuel"):
         for j in ("", "j"):
             part = [r for r in rows if r["name"].rstrip("0123456789") == j + fam]
             if part:
                 ok_ = [r for r in part if r["exact"]]
-                most = max((r.get("revolutions", 0) for r in ok_), default=0)
-                print(f"  {j + fam}: solved {len(ok_)} of {len(part)}; up to {most:.1f} revolutions")
-    for part in ("evaluations", "steps", "rejected", "rules", "oracles"):
-        total = {}
+                most = max((r.get("revolutions", 0.0) for r in ok_), default=0.0)
+                logger.info(f"  {j + fam}: solved {len(ok_)} of {len(part)}; up to {most:.1f} revolutions")
+    for part in COUNTERS:
+        total: dict[str, int] = {}
         for r in rows:
-            for k, n in r["diagnostics"].get(part, {}).items():
+            for k, n in r["diagnostics"][part].items():
                 total[k] = total.get(k, 0) + n
-        print(f"  {part}: " + ", ".join(f"{k} {n}" for k, n in
-                                        sorted(total.items(), key=lambda kv: -kv[1])))
+        logger.info(f"  {part}: " + ", ".join(f"{k} {n}" for k, n in
+                                              sorted(total.items(), key=lambda kv: -kv[1])))
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
@@ -327,14 +342,15 @@ def main(argv=None):
                     help="passes over the cases: after the first, each case is continued from "
                          "all its solved neighbours and keeps the least extremal")
     args = ap.parse_args(argv)
-    setup(args)
+    warnings.simplefilter("ignore")
+    census = Census(args)
     names = args.cases or case_names()
-    rows = []
-    with open(args.out, "w") as fo:
+    rows: list[CensusRow] = []
+    with Path(args.out).open("w") as fo:
         for n in names:
-            row = run(n)
+            row = run(census, n)
             rows.append(row)
-            print(json.dumps({k: v for k, v in row.items() if k != "diagnostics"}), flush=True)
+            logger.info(json.dumps({k: v for k, v in row.items() if k != "diagnostics"}))
             fo.write(json.dumps(row) + "\n")
             fo.flush()
     for k in range(1, args.sweeps):
@@ -343,21 +359,21 @@ def main(argv=None):
         # twin's better one, a rung from the rung below.
         changed = 0
         for i, n in enumerate(names):
-            new = sweep(n, rows[i])
+            new = sweep(census, n, rows[i])
             if new is not rows[i]:
                 changed += 1
                 rows[i] = new
-                print(json.dumps({key: v for key, v in new.items() if key != "diagnostics"}),
-                      flush=True)
-        print(f"sweep {k}: {changed} cases changed", flush=True)
+                logger.info(json.dumps({key: v for key, v in new.items() if key != "diagnostics"}))
+        logger.info(f"sweep {k}: {changed} cases changed")
         if args.sweeps > 1:
-            with open(args.out, "w") as fo:
+            with Path(args.out).open("w") as fo:
                 for row in rows:
                     fo.write(json.dumps(row) + "\n")
     summary(rows)
     if args.export:
-        print(f"exported {write_manifest(args.export)} cases to {args.export}")
+        logger.info(f"exported {write_manifest(args.export)} cases to {args.export}")
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     main()

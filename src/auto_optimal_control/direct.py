@@ -24,15 +24,25 @@ step, they approximate the density of the limit's measure, ``eta`` in
 """
 
 import time as _time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 import numpy as np
 import sympy as sp
+from numpy.typing import ArrayLike, NDArray
 
+from auto_optimal_control.expressions import substitute
 from auto_optimal_control.problem import Box, UnitVector
 
+if TYPE_CHECKING:
+    from casadi import MX
 
-def _casadi():
+    from auto_optimal_control.problem import OptimalControlProblem
+
+
+def _casadi() -> ModuleType:
     try:
         import casadi
     except ImportError as exc:      # pragma: no cover - depends on the environment
@@ -41,7 +51,7 @@ def _casadi():
     return casadi
 
 
-def _to_casadi(args, exprs):
+def _to_casadi(args: Sequence[sp.Symbol], exprs: Sequence[sp.Expr]) -> Callable[..., list["MX"]]:
     """A Python function mapping CasADi symbols ``args`` to ``exprs`` (SymPy) as CasADi."""
     ca = _casadi()
     names = {"sin": ca.sin, "cos": ca.cos, "tan": ca.tan, "exp": ca.exp, "log": ca.log,
@@ -64,21 +74,21 @@ class DirectSolution:
     ``path_multipliers[k, c]`` is the multiplier of path limit ``c`` at node ``k``.
     """
 
-    t: np.ndarray
-    x: np.ndarray
-    u: np.ndarray
+    t: NDArray[np.float64]
+    x: NDArray[np.float64]
+    u: NDArray[np.float64]
     tf: float
     cost: float
     success: bool
     status: str
     iterations: int
     seconds: float
-    path_values: np.ndarray
-    path_multipliers: np.ndarray
-    names: list = field(default_factory=list)
-    control_bounds: tuple = None
+    path_values: NDArray[np.float64]
+    path_multipliers: NDArray[np.float64]
+    names: list[str] = field(default_factory=list)
+    control_bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
 
-    def arcs(self, tol=1e-6):
+    def arcs(self, tol: float = 1e-6) -> dict[str, list[tuple[float, float]]]:
         """``{name: [(t_start, t_end), ...]}``: runs of nodes where each limit is active
         (``g >= -tol``, relative to the largest ``|g|``)."""
         out = {}
@@ -88,15 +98,18 @@ class DirectSolution:
             out[name] = _runs(self.t, on)
         return out
 
-    def held(self, tol=1e-6):
+    def held(self, tol: float = 1e-6) -> dict[int, list[tuple[float, float, int]]]:
         """``{control index: [(t_start, t_end, sign), ...]}``: runs of intervals where each
         control sits at a bound."""
+        if self.control_bounds is None:
+            raise ValueError("a solution without its control bounds has no held runs")
         lo, hi = self.control_bounds
         out = {}
         tm = self.t
         for i in range(self.u.shape[1]):
             u = self.u[:, i]
-            span = max(1.0, float(np.nanmax(np.abs(np.r_[lo[i], hi[i]])[np.isfinite(np.r_[lo[i], hi[i]])], initial=1.0)))
+            span = max(1.0, float(np.nanmax(np.abs(np.r_[lo[i], hi[i]])[np.isfinite(np.r_[lo[i], hi[i]])],
+                                            initial=1.0)))
             up = u >= hi[i] - tol * span
             down = u <= lo[i] + tol * span
             runs = [(a, b, 1) for a, b in _runs(tm, np.r_[up, False], intervals=True)]
@@ -106,7 +119,7 @@ class DirectSolution:
         return out
 
 
-def _runs(t, mask, intervals=False):
+def _runs(t: NDArray[np.float64], mask: NDArray[np.bool_], intervals: bool = False) -> list[tuple[float, float]]:
     idx = np.flatnonzero(mask)
     if not len(idx):
         return []
@@ -117,8 +130,20 @@ def _runs(t, mask, intervals=False):
     return out
 
 
-def solve(problem, params, *, intervals=100, substeps=2, tf_guess=1.0, tf_bounds=(1e-3, 1e3),
-          guess=None, regularize=0.0, scale_limits=None, options=None, verbose=False):
+def solve(
+    problem: "OptimalControlProblem",
+    params: ArrayLike,
+    *,
+    intervals: int = 100,
+    substeps: int = 2,
+    tf_guess: float = 1.0,
+    tf_bounds: tuple[float, float] = (1e-3, 1e3),
+    guess: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]] | None = None,
+    regularize: float = 0.0,
+    scale_limits: ArrayLike | None = None,
+    options: Mapping[str, float | int | str] | None = None,
+    verbose: bool = False,
+) -> DirectSolution:
     """Solve ``problem`` at ``params`` by direct multiple shooting with IPOPT.
 
     ``guess``: optional ``(t, x, u)`` arrays to start from (any time grid; they are
@@ -130,49 +155,50 @@ def solve(problem, params, *, intervals=100, substeps=2, tf_guess=1.0, tf_bounds
     help IPOPT when limits differ by orders of magnitude.
     """
     ca = _casadi()
-    P = problem
-    p_num = [float(v) for v in params]
-    subs = dict(zip(P.params, p_num))
-    n, m = len(P.states), len(P.controls)
-    if any(isinstance(cs, UnitVector) for cs in P.control_sets):
+    p = problem
+    p_num = [float(v) for v in np.asarray(params, dtype=float).reshape(-1)]
+    subs = dict(zip(p.params, p_num, strict=True))
+    n, m = len(p.states), len(p.controls)
+    if any(isinstance(cs, UnitVector) for cs in p.control_sets):
         raise NotImplementedError("UnitVector control sets are not supported here yet")
 
     lo, hi = np.full(m, -np.inf), np.full(m, np.inf)
-    for cs in P.control_sets:
+    for cs in p.control_sets:
         if isinstance(cs, Box):
-            i = P.controls.index(cs.control)
-            lo[i] = float(cs.lower.subs(subs)) if cs.lower.is_finite is not False else -np.inf
-            hi[i] = float(cs.upper.subs(subs)) if cs.upper.is_finite is not False else np.inf
+            i = p.controls.index(cs.control)
+            lo[i] = float(substitute(cs.lower, subs)) if cs.lower.is_finite is not False else -np.inf
+            hi[i] = float(substitute(cs.upper, subs)) if cs.upper.is_finite is not False else np.inf
     half = np.where(np.isfinite(hi - lo), (hi - lo) / 2, 1.0)
 
-    t_sym = P.time
+    t_sym = p.time
     x = ca.SX.sym("x", n)
     u = ca.SX.sym("u", m)
     ts = ca.SX.sym("t")
-    sym = [t_sym, *P.states, *P.controls]
-    run = sp.sympify(P.running_cost).subs(subs)
-    exprs = [sp.sympify(e).subs(subs) for e in P.dynamics] + [run]
+    sym = [t_sym, *p.states, *p.controls]
+    run = substitute(sp.sympify(p.running_cost), subs)
+    exprs = [substitute(sp.sympify(e), subs) for e in p.dynamics] + [run]
     f_py = _to_casadi(sym, exprs)
     out = f_py(ts, *[x[i] for i in range(n)], *[u[i] for i in range(m)])
-    L = out[n] + (0.5 * regularize * ca.sumsqr(u / ca.DM(half)) if regularize else 0)
-    F = ca.Function("f", [ts, x, u], [ca.vertcat(*out[:n]), L])
+    ell = out[n] + (0.5 * regularize * ca.sumsqr(u / ca.DM(half)) if regularize else 0)
+    f = ca.Function("f", [ts, x, u], [ca.vertcat(*out[:n]), ell])
 
-    gx = [sp.sympify(c.expr).subs(subs) for c in P.path_constraints]
-    names = [c.name for c in P.path_constraints]
+    gx = [sp.sympify(c.expr).subs(subs) for c in p.path_constraints]
+    names = [c.name for c in p.path_constraints]
     scales = np.ones(len(gx)) if scale_limits is None else np.asarray(scale_limits, float)
+    g = None
     if gx:
-        g_py = _to_casadi([t_sym, *P.states], gx)
-        G = ca.Function("g", [ts, x], [ca.vertcat(*g_py(ts, *[x[i] for i in range(n)])) / ca.DM(scales)])
+        g_py = _to_casadi([t_sym, *p.states], gx)
+        g = ca.Function("g", [ts, x], [ca.vertcat(*g_py(ts, *[x[i] for i in range(n)])) / ca.DM(scales)])
 
-    t0 = float(sp.sympify(P.initial_time).subs(subs))
-    x0 = [P.initial_state.get(s) for s in P.states]     # None: free
-    psi = [sp.sympify(c).subs(subs) for c in P.terminal_constraints]
-    phi = sp.sympify(P.terminal_cost).subs(subs)
+    t0 = float(substitute(sp.sympify(p.initial_time), subs))
+    x0 = [p.initial_state.get(s) for s in p.states]     # None: free
+    psi = [substitute(sp.sympify(c), subs) for c in p.terminal_constraints]
+    phi = substitute(sp.sympify(p.terminal_cost), subs)
     tfs = ca.SX.sym("tf")
-    end_py = _to_casadi([t_sym, *P.states], psi + [phi])
+    end_py = _to_casadi([t_sym, *p.states], [*psi, phi])
     xf_s = ca.SX.sym("xf", n)
     end = end_py(tfs, *[xf_s[i] for i in range(n)])
-    E = ca.Function("end", [tfs, xf_s], [ca.vertcat(*end[:len(psi)]) if psi else ca.SX(0, 1), end[len(psi)]])
+    e_mat = ca.Function("end", [tfs, xf_s], [ca.vertcat(*end[:len(psi)]) if psi else ca.SX(0, 1), end[len(psi)]])
 
     # One shooting interval: RK4 substeps, with the running cost as a quadrature.
     h = ca.SX.sym("h")
@@ -180,73 +206,88 @@ def solve(problem, params, *, intervals=100, substeps=2, tf_guess=1.0, tf_bounds
     xk, q, tk = xa, 0, ta
     dt = h / substeps
     for _ in range(substeps):
-        k1, l1 = F(tk, xk, ua)
-        k2, l2 = F(tk + dt / 2, xk + dt / 2 * k1, ua)
-        k3, l3 = F(tk + dt / 2, xk + dt / 2 * k2, ua)
-        k4, l4 = F(tk + dt, xk + dt * k3, ua)
+        k1, l1 = f(tk, xk, ua)
+        k2, l2 = f(tk + dt / 2, xk + dt / 2 * k1, ua)
+        k3, l3 = f(tk + dt / 2, xk + dt / 2 * k2, ua)
+        k4, l4 = f(tk + dt, xk + dt * k3, ua)
         xk = xk + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
         q = q + dt / 6 * (l1 + 2 * l2 + 2 * l3 + l4)
         tk = tk + dt
     step = ca.Function("step", [ta, xa, ua, h], [xk, q])
 
-    N = intervals
-    free_tf = P.final_time is None
-    tf_var = ca.MX.sym("tf") if free_tf else None
-    tf_e = tf_var if free_tf else float(sp.sympify(P.final_time).subs(subs))
-    X = [ca.MX.sym(f"X{k}", n) for k in range(N + 1)]
-    U = [ca.MX.sym(f"U{k}", m) for k in range(N)]
-    hh = (tf_e - t0) / N
+    n_vec = intervals
+    free_tf = p.final_time is None
+    tf_var, tf_fixed = None, 0.0
+    if p.final_time is None:
+        tf_var = ca.MX.sym("tf")
+    else:
+        tf_fixed = float(substitute(sp.sympify(p.final_time), subs))
+    tf_e = tf_var if tf_var is not None else tf_fixed
+    x_mat = [ca.MX.sym(f"X{k}", n) for k in range(n_vec + 1)]
+    u_mat = [ca.MX.sym(f"U{k}", m) for k in range(n_vec)]
+    hh = (tf_e - t0) / n_vec
     cons, clo, chi = [], [], []
-    J = 0
-    for k in range(N):
-        xn, qk = step(t0 + k * hh, X[k], U[k], hh)
-        cons.append(X[k + 1] - xn); clo += [0.0] * n; chi += [0.0] * n
-        J = J + qk
-    if gx:
-        for k in range(N + 1):
-            cons.append(G(t0 + k * hh, X[k])); clo += [-np.inf] * len(gx); chi += [0.0] * len(gx)
-    psi_e, phi_e = E(tf_e, X[N])
+    cost = 0
+    for k in range(n_vec):
+        xn, qk = step(t0 + k * hh, x_mat[k], u_mat[k], hh)
+        cons.append(x_mat[k + 1] - xn)
+        clo += [0.0] * n
+        chi += [0.0] * n
+        cost = cost + qk
+    if g is not None:
+        for k in range(n_vec + 1):
+            cons.append(g(t0 + k * hh, x_mat[k]))
+            clo += [-np.inf] * len(gx)
+            chi += [0.0] * len(gx)
+    psi_e, phi_e = e_mat(tf_e, x_mat[n_vec])
     if psi:
-        cons.append(psi_e); clo += [0.0] * len(psi); chi += [0.0] * len(psi)
-    J = J + phi_e
+        cons.append(psi_e)
+        clo += [0.0] * len(psi)
+        chi += [0.0] * len(psi)
+    cost = cost + phi_e
 
-    w = ([tf_var] if free_tf else []) + [v for pair in zip(X, U) for v in pair] + [X[N]]
+    w = (([tf_var] if tf_var is not None else []) + [v for pair in zip(x_mat, u_mat, strict=True) for v in pair]
+         + [x_mat[n_vec]])
     wlo, whi, w0 = [], [], []
     if guess is not None:
         tg, xg, ug = (np.asarray(a, float) for a in guess)
         span = tg[-1] - tg[0]
         tf_guess = float(span + t0) if free_tf else tf_guess
-    tf0 = tf_guess if free_tf else float(tf_e)
-    tn = t0 + (tf0 - t0) * np.arange(N + 1) / N
-    if guess is not None:
         sg = (tg - tg[0]) / (tg[-1] - tg[0])
-        sn = np.arange(N + 1) / N
+        sn = np.arange(n_vec + 1) / n_vec
         xs = np.array([np.interp(sn, sg, xg[:, i]) for i in range(n)]).T
-        sm = (np.arange(N) + 0.5) / N
+        sm = (np.arange(n_vec) + 0.5) / n_vec
         us = np.array([np.interp(sm, sg[:len(ug)] if len(ug) == len(sg) else np.linspace(0, 1, len(ug)), ug[:, i])
                        for i in range(m)]).T
     else:
-        xa0 = np.array([0.0 if v is None else float(sp.sympify(v).subs(subs)) for v in x0])
+        xa0 = np.array([0.0 if v is None else float(substitute(sp.sympify(v), subs)) for v in x0])
         xb0 = xa0.copy()
         for c in psi:       # x_i - value = 0 gives the final value
-            syms = [s for s in P.states if c.has(s)]
+            syms = [s for s in p.states if c.has(s)]
             if len(syms) == 1 and sp.diff(c, syms[0]) == 1:
-                xb0[P.states.index(syms[0])] = float(syms[0] - c)
-        s = np.linspace(0, 1, N + 1)[:, None]
+                xb0[p.states.index(syms[0])] = float(syms[0] - c)
+        s = np.linspace(0, 1, n_vec + 1)[:, None]
         xs = xa0 + s * (xb0 - xa0)
-        us = np.zeros((N, m))
+        us = np.zeros((n_vec, m))
+    tf0 = tf_guess if free_tf else tf_fixed
     if free_tf:
-        wlo.append(tf_bounds[0]); whi.append(tf_bounds[1]); w0.append(tf0)
-    for k in range(N + 1):
+        wlo.append(tf_bounds[0])
+        whi.append(tf_bounds[1])
+        w0.append(tf0)
+    for k in range(n_vec + 1):
         if k == 0:
-            xl = [(-np.inf if v is None else float(sp.sympify(v).subs(subs))) for v in x0]
-            xh = [(np.inf if v is None else float(sp.sympify(v).subs(subs))) for v in x0]
+            xl = [(-np.inf if v is None else float(substitute(sp.sympify(v), subs))) for v in x0]
+            xh = [(np.inf if v is None else float(substitute(sp.sympify(v), subs))) for v in x0]
         else:
             xl, xh = [-np.inf] * n, [np.inf] * n
-        wlo += xl; whi += xh; w0 += list(xs[k])
-        if k < N:
-            wlo += list(lo); whi += list(hi); w0 += list(np.clip(us[k], lo, hi))
-    nlp = {"x": ca.vertcat(*w), "f": J, "g": ca.vertcat(*cons)}
+        wlo += xl
+        whi += xh
+        w0 += list(xs[k])
+        if k < n_vec:
+            wlo += list(lo)
+            whi += list(hi)
+            w0 += list(np.clip(us[k], lo, hi))
+    nlp = {"x": ca.vertcat(*w), "f": cost, "g": ca.vertcat(*cons)}
     opts = {"ipopt.print_level": 5 if verbose else 0, "print_time": False,
             "ipopt.max_iter": 3000, "ipopt.tol": 1e-9, "ipopt.acceptable_tol": 1e-7,
             "ipopt.mu_strategy": "adaptive"}
@@ -258,18 +299,17 @@ def solve(problem, params, *, intervals=100, substeps=2, tf_guess=1.0, tf_bounds
     stats = solver.stats()
     wv = np.asarray(res["x"]).reshape(-1)
     off = 1 if free_tf else 0
-    tf = float(wv[0]) if free_tf else float(tf_e)
-    block = wv[off:off + N * (n + m)].reshape(N, n + m)
-    xs = np.vstack([block[:, :n], wv[off + N * (n + m):][None, :n]])
+    tf = float(wv[0]) if free_tf else tf_fixed
+    block = wv[off:off + n_vec * (n + m)].reshape(n_vec, n + m)
+    xs = np.vstack([block[:, :n], wv[off + n_vec * (n + m):][None, :n]])
     us = block[:, n:]
     lam = np.asarray(res["lam_g"]).reshape(-1)
-    k0 = N * n
+    k0 = n_vec * n
     ng = len(gx)
-    Gf = G if gx else None
-    tnodes = t0 + (tf - t0) * np.arange(N + 1) / N
-    path_values = (np.array([np.asarray(Gf(tnodes[k], xs[k])).reshape(-1) * scales for k in range(N + 1)])
-                   if gx else np.zeros((N + 1, 0)))
-    path_mult = (lam[k0:k0 + (N + 1) * ng].reshape(N + 1, ng) / scales if gx else np.zeros((N + 1, 0)))
+    tnodes = t0 + (tf - t0) * np.arange(n_vec + 1) / n_vec
+    path_values = (np.array([np.asarray(g(tnodes[k], xs[k])).reshape(-1) * scales for k in range(n_vec + 1)])
+                   if g is not None else np.zeros((n_vec + 1, 0)))
+    path_mult = (lam[k0:k0 + (n_vec + 1) * ng].reshape(n_vec + 1, ng) / scales if gx else np.zeros((n_vec + 1, 0)))
     return DirectSolution(t=tnodes, x=xs, u=us, tf=tf, cost=float(res["f"]),
                           success=bool(stats.get("success")), status=str(stats.get("return_status")),
                           iterations=int(stats.get("iter_count", -1)), seconds=seconds,

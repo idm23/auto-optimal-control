@@ -4,15 +4,17 @@ Each function returns an :class:`~auto_optimal_control.problem.OptimalControlPro
 Constants are runtime parameters, so a derived system serves every value.
 """
 
+from typing import overload
+
 import numpy as np
 import sympy as sp
+from numpy.typing import NDArray
 
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint, UnitVector
-from auto_optimal_control.robot import (SIX_JOINT_LINKS, jerk_controlled_arm, jerk_limited_arm,
-                                        joint_limits)
+from auto_optimal_control.robot import SIX_JOINT_LINKS, jerk_controlled_arm, jerk_limited_arm, joint_limits
 
 
-def zermelo():
+def zermelo() -> OptimalControlProblem:
     """Zermelo's navigation problem with a linearly sheared current.
 
     A boat with speed ``V`` steers the heading ``(ux, uy)`` through a current
@@ -22,16 +24,16 @@ def zermelo():
     params: ``V, k, x_T, y_T``.
     """
     t, x, y, ux, uy = sp.symbols("t x y u_x u_y", real=True)
-    V, k = sp.symbols("V k", positive=True)
-    xT, yT = sp.symbols("x_T y_T", real=True)
+    v, k = sp.symbols("V k", positive=True)
+    x_t, y_t = sp.symbols("x_T y_T", real=True)
     return OptimalControlProblem(
-        name="zermelo", time=t, states=[x, y], controls=[ux, uy], params=[V, k, xT, yT],
-        dynamics=[V * ux + k * y, V * uy], running_cost=1,
-        initial_state=[0, 0], final_state={x: xT, y: yT},
+        name="zermelo", time=t, states=[x, y], controls=[ux, uy], params=[v, k, x_t, y_t],
+        dynamics=[v * ux + k * y, v * uy], running_cost=1,
+        initial_state=[0, 0], final_state={x: x_t, y: y_t},
         control_sets=[UnitVector([ux, uy])])
 
 
-def double_integrator_min_time():
+def double_integrator_min_time() -> OptimalControlProblem:
     """Minimum-time double integrator ``x'' = u``, ``|u| <= u_max``, to the origin.
 
     Bang-bang with at most one switch. From rest at ``x = a > 0``,
@@ -50,7 +52,7 @@ def double_integrator_min_time():
         control_sets=[Box(u, -umax, umax)])
 
 
-def double_integrator_min_energy(bounded=False):
+def double_integrator_min_energy(bounded: bool = False) -> OptimalControlProblem:
     """Minimum-energy double integrator: ``min int u^2/2``, ``x'' = u``, fixed ``t_f = T``.
 
     From ``(a, b)`` to the origin. Unbounded, ``u*`` is linear in time. With
@@ -60,9 +62,9 @@ def double_integrator_min_energy(bounded=False):
     params: ``T, a, b`` (plus ``u_max`` if bounded).
     """
     t, x, v, u = sp.symbols("t x v u", real=True)
-    T = sp.Symbol("T", positive=True)
+    duration = sp.Symbol("T", positive=True)
     a, b = sp.symbols("a b", real=True)
-    params, sets = [T, a, b], []
+    params, sets = [duration, a, b], []
     if bounded:
         umax = sp.Symbol("u_max", positive=True)
         params.append(umax)
@@ -70,10 +72,10 @@ def double_integrator_min_energy(bounded=False):
     return OptimalControlProblem(
         name="double_integrator_min_energy", time=t, states=[x, v], controls=[u],
         params=params, dynamics=[v, u], running_cost=u ** 2 / 2,
-        initial_state=[a, b], final_state={x: 0, v: 0}, final_time=T, control_sets=sets)
+        initial_state=[a, b], final_state={x: 0, v: 0}, final_time=duration, control_sets=sets)
 
 
-def soft_terminal_lq():
+def soft_terminal_lq() -> OptimalControlProblem:
     """``min w x(T)^2 / 2 + int u^2/2``, ``x' = u``, ``x(0) = a``, free final state.
 
     Exercises transversality with a terminal cost:
@@ -82,15 +84,15 @@ def soft_terminal_lq():
     params: ``T, w, a``.
     """
     t, x, u = sp.symbols("t x u", real=True)
-    T, w = sp.symbols("T w", positive=True)
+    thrust, w = sp.symbols("T w", positive=True)
     a = sp.Symbol("a", real=True)
     return OptimalControlProblem(
-        name="soft_terminal_lq", time=t, states=[x], controls=[u], params=[T, w, a],
+        name="soft_terminal_lq", time=t, states=[x], controls=[u], params=[thrust, w, a],
         dynamics=[u], running_cost=u ** 2 / 2, terminal_cost=w * x ** 2 / 2,
-        initial_state=[a], final_time=T)
+        initial_state=[a], final_time=thrust)
 
 
-def planar_low_thrust_fuel():
+def planar_low_thrust_fuel() -> OptimalControlProblem:
     """Fuel-optimal planar low-thrust transfer between circular orbits (Cartesian).
 
     States ``r = (r_x, r_y)``, ``v = (v_x, v_y)`` and mass ``m``; controls the
@@ -109,15 +111,15 @@ def planar_low_thrust_fuel():
     rx, ry, vx, vy, ax, ay = sp.symbols("r_x r_y v_x v_y a_x a_y", real=True)
     m = sp.Symbol("m", positive=True)
     delta = sp.Symbol("delta", real=True)
-    mu, Tmax, c, m0, r0, rf, tf = sp.symbols("mu T_max c m_0 r_0 r_f t_f", positive=True)
+    mu, tmax, c, m0, r0, rf, tf = sp.symbols("mu T_max c m_0 r_0 r_f t_f", positive=True)
     r3 = (rx ** 2 + ry ** 2) ** sp.Rational(3, 2)
-    thrust = Tmax * delta / m
+    thrust = tmax * delta / m
     return OptimalControlProblem(
         name="planar_low_thrust_fuel", time=t, states=[rx, ry, vx, vy, m],
-        controls=[ax, ay, delta], params=[mu, Tmax, c, m0, r0, rf, tf],
+        controls=[ax, ay, delta], params=[mu, tmax, c, m0, r0, rf, tf],
         dynamics=[vx, vy, -mu * rx / r3 + thrust * ax, -mu * ry / r3 + thrust * ay,
-                  -Tmax * delta / c],
-        running_cost=Tmax * delta / c,
+                  -tmax * delta / c],
+        running_cost=tmax * delta / c,
         initial_state=[r0, 0, 0, sp.sqrt(mu / r0), m0],
         terminal_constraints=[rx ** 2 + ry ** 2 - rf ** 2,
                               rx * vx + ry * vy,
@@ -126,7 +128,7 @@ def planar_low_thrust_fuel():
         control_sets=[UnitVector([ax, ay]), Box(delta, 0, 1)])
 
 
-def bryson_denham():
+def bryson_denham() -> OptimalControlProblem:
     """The Bryson-Denham problem: ``min int u^2/2``, ``x'' = u``, with ``x <= l``.
 
     From ``x = 0, v = 1`` back to ``x = 0, v = -1`` at ``t = 1``. The limit
@@ -146,7 +148,7 @@ def bryson_denham():
         path_constraints=[PathConstraint(x - ell, "x_max", penalty=rho)])
 
 
-def velocity_limited_move(bounded=False):
+def velocity_limited_move(bounded: bool = False) -> OptimalControlProblem:
     """Minimum-energy rest-to-rest move ``x: 0 -> 1`` in ``t = 1`` with ``v <= V``.
 
     ``x'' = u``, ``min int u^2/2``. Unconstrained, ``v`` peaks at 1.5, so for
@@ -162,8 +164,8 @@ def velocity_limited_move(bounded=False):
     params: ``V, rho`` (plus ``u_max`` if bounded).
     """
     t, x, v, u = sp.symbols("t x v u", real=True)
-    V, rho = sp.symbols("V rho", positive=True)
-    params, sets = [V, rho], []
+    v_mat, rho = sp.symbols("V rho", positive=True)
+    params, sets = [v_mat, rho], []
     if bounded:
         umax = sp.Symbol("u_max", positive=True)
         params.append(umax)
@@ -172,10 +174,10 @@ def velocity_limited_move(bounded=False):
         name="velocity_limited_move" + ("_bounded" if bounded else ""), time=t, states=[x, v],
         controls=[u], params=params, dynamics=[v, u], running_cost=u ** 2 / 2,
         initial_state=[0, 0], final_state={x: 1, v: 0}, final_time=1, control_sets=sets,
-        path_constraints=[PathConstraint(v - V, "v_max", penalty=rho)])
+        path_constraints=[PathConstraint(v - v_mat, "v_max", penalty=rho)])
 
 
-def velocity_limited_move_bounded_exact(V, umax):
+def velocity_limited_move_bounded_exact(vmax: float, umax: float) -> tuple[float, float, float]:
     """The closed form of :func:`velocity_limited_move` with ``|u| <= u_max``.
 
     The move is symmetric. Up to the limit, ``u = min(u_max, c (t1 - t))``:
@@ -191,26 +193,26 @@ def velocity_limited_move_bounded_exact(V, umax):
     even full force cannot cover the distance under the limit) and while
     ``s > 0`` (``u_max < 2 V / t1`` of the unbounded move).
     """
-    from scipy.optimize import brentq
+    from scipy.optimize import root_scalar
 
-    def parts(tau):
-        s = V / umax - tau / 2
+    def parts(tau: float) -> tuple[float, float]:
+        s = vmax / umax - tau / 2
         return s, umax * (s ** 2 / 2 + s * tau + tau ** 2 / 3)
 
-    def gap(tau):
+    def gap(tau: float) -> float:
         s, x1 = parts(tau)
-        return 2 * x1 + V * (1 - 2 * (s + tau)) - 1
+        return 2 * x1 + vmax * (1 - 2 * (s + tau)) - 1
 
-    if not V * (1 - V / umax) > 1:
+    if not vmax * (1 - vmax / umax) > 1:
         raise ValueError("infeasible: the distance cannot be covered under both limits")
-    tau = brentq(gap, 1e-12, 2 * V / umax)
+    tau = float(root_scalar(gap, bracket=(1e-12, 2 * vmax / umax), method="brentq").root)
     s, _ = parts(tau)
     if not s > 0:
         raise ValueError("u_max is not active: use the unbounded closed form")
     return umax ** 2 * (s + tau / 3), s + tau, s
 
 
-def speed_limited_min_time(smoothed=False):
+def speed_limited_min_time(smoothed: bool = False) -> OptimalControlProblem:
     """Minimum-time rest-to-rest run over a distance ``D`` with ``|u| <= u_max`` and ``v <= V``.
 
     ``x'' = u``: a train between two stations, with a speed limit. The
@@ -227,8 +229,8 @@ def speed_limited_min_time(smoothed=False):
     params: ``V, D, u_max`` (plus ``eps, rho`` if smoothed).
     """
     t, x, v, u = sp.symbols("t x v u", real=True)
-    V, D, umax = sp.symbols("V D u_max", positive=True)
-    params, cost, penalty = [V, D, umax], sp.S.One, None
+    vmax, dist, umax = sp.symbols("V D u_max", positive=True)
+    params, cost, penalty = [vmax, dist, umax], sp.S.One, None
     if smoothed:
         eps, rho = sp.symbols("eps rho", positive=True)
         params += [eps, rho]
@@ -236,11 +238,11 @@ def speed_limited_min_time(smoothed=False):
     return OptimalControlProblem(
         name="speed_limited_min_time" + ("_smoothed" if smoothed else ""), time=t,
         states=[x, v], controls=[u], params=params, dynamics=[v, u], running_cost=cost,
-        initial_state=[0, 0], final_state={x: D, v: 0}, control_sets=[Box(u, -umax, umax)],
-        path_constraints=[PathConstraint(v - V, "v_max", penalty=penalty)])
+        initial_state=[0, 0], final_state={x: dist, v: 0}, control_sets=[Box(u, -umax, umax)],
+        path_constraints=[PathConstraint(v - vmax, "v_max", penalty=penalty)])
 
 
-def jerk_limited_move():
+def jerk_limited_move() -> OptimalControlProblem:
     """Minimum-time rest-to-rest move over ``D`` with jerk, acceleration and speed limits.
 
     One axis of a machine: ``x''' = j`` with ``|j| <= J``, ``|a| <= A`` and
@@ -256,16 +258,16 @@ def jerk_limited_move():
     params: ``J, A, V, D``.
     """
     t, x, v, a, j = sp.symbols("t x v a j", real=True)
-    J, A, V, D = sp.symbols("J A V D", positive=True)
+    jerk, accel, vmax, dist = sp.symbols("J A V D", positive=True)
     return OptimalControlProblem(
-        name="jerk_limited_move", time=t, states=[x, v, a], controls=[j], params=[J, A, V, D],
+        name="jerk_limited_move", time=t, states=[x, v, a], controls=[j], params=[jerk, accel, vmax, dist],
         dynamics=[v, a, j], running_cost=1, initial_state=[0, 0, 0],
-        final_state={x: D, v: 0, a: 0}, control_sets=[Box(j, -J, J)],
-        path_constraints=[PathConstraint(v - V, "v_max"), PathConstraint(a - A, "a_max"),
-                          PathConstraint(-a - A, "a_min")])
+        final_state={x: dist, v: 0, a: 0}, control_sets=[Box(j, -jerk, jerk)],
+        path_constraints=[PathConstraint(v - vmax, "v_max"), PathConstraint(a - accel, "a_max"),
+                          PathConstraint(-a - accel, "a_min")])
 
 
-def drift_limited_axis():
+def drift_limited_axis() -> OptimalControlProblem:
     """A jerk-controlled axis whose "torque" has a velocity term: the holdability edge.
 
     ``x''' = j`` with ``|j| <= J``, from rest at 0 to rest at ``D``, with
@@ -278,16 +280,16 @@ def drift_limited_axis():
     params: ``J, T, B, D``.
     """
     t, x, v, a, j = sp.symbols("t x v a j", real=True)
-    J, T, B, D = sp.symbols("J T B D", positive=True)
-    tau = a + B * v ** 2
+    jerk, thrust, b, d = sp.symbols("J T B D", positive=True)
+    tau = a + b * v ** 2
     return OptimalControlProblem(
-        name="drift_limited_axis", time=t, states=[x, v, a], controls=[j], params=[J, T, B, D],
+        name="drift_limited_axis", time=t, states=[x, v, a], controls=[j], params=[jerk, thrust, b, d],
         dynamics=[v, a, j], running_cost=1, initial_state=[0, 0, 0],
-        final_state={x: D, v: 0, a: 0}, control_sets=[Box(j, -J, J)],
-        path_constraints=[PathConstraint(tau - T, "tau_max"), PathConstraint(-tau - T, "tau_min")])
+        final_state={x: d, v: 0, a: 0}, control_sets=[Box(j, -jerk, jerk)],
+        path_constraints=[PathConstraint(tau - thrust, "tau_max"), PathConstraint(-tau - thrust, "tau_min")])
 
 
-def jerk_limited_min_time(J, A, V, D):
+def jerk_limited_min_time(jerk: float, accel: float, vmax: float, dist: float) -> tuple[float, float, float]:
     """The minimum time of :func:`jerk_limited_move`, in closed form.
 
     Returns ``(t_f, v_peak, a_peak)``. The acceleration phase is symmetric
@@ -297,23 +299,23 @@ def jerk_limited_min_time(J, A, V, D):
     ``v_peak = V``, with a cruise of ``(D - V T_a) / V``, when there is room
     for one; otherwise it is the peak at which the two phases meet.
     """
-    def phase(vp):
-        if vp >= A * A / J:
-            return A / J + vp / A, A
-        return 2.0 * (vp / J) ** 0.5, (vp * J) ** 0.5
+    def phase(vp: float) -> tuple[float, float]:
+        if vp >= accel * accel / jerk:
+            return accel / jerk + vp / accel, accel
+        return 2.0 * (vp / jerk) ** 0.5, (vp * jerk) ** 0.5
 
-    Ta, ap = phase(V)
-    if V * Ta <= D:
-        return 2.0 * Ta + (D - V * Ta) / V, V, ap
+    ta, ap = phase(vmax)
+    if vmax * ta <= dist:
+        return 2.0 * ta + (dist - vmax * ta) / vmax, vmax, ap
     # No cruise: the peak speed solves vp T_a(vp) = D.
-    vp = A / 2.0 * (-A / J + (A * A / (J * J) + 4.0 * D / A) ** 0.5)
-    if vp < A * A / J:
-        vp = J * (D / (2.0 * J)) ** (2.0 / 3.0)
-    Ta, ap = phase(vp)
-    return 2.0 * Ta, vp, ap
+    vp = accel / 2.0 * (-accel / jerk + (accel * accel / (jerk * jerk) + 4.0 * dist / accel) ** 0.5)
+    if vp < accel * accel / jerk:
+        vp = jerk * (dist / (2.0 * jerk)) ** (2.0 / 3.0)
+    ta, ap = phase(vp)
+    return 2.0 * ta, vp, ap
 
 
-def singular_regulator(smoothed=False):
+def singular_regulator(smoothed: bool = False) -> OptimalControlProblem:
     """``min int x^2``, ``x' = u``, ``|u| <= 1``, from ``x(0) = a`` to ``x(T) = a``.
 
     The simplest singular arc. ``S = lambda``, ``S' = -2 x`` and
@@ -330,8 +332,8 @@ def singular_regulator(smoothed=False):
     params: ``T, a`` (plus ``eps`` if smoothed).
     """
     t, x, u = sp.symbols("t x u", real=True)
-    T, a = sp.symbols("T a", positive=True)
-    params, cost = [T, a], x ** 2
+    thrust, a = sp.symbols("T a", positive=True)
+    params, cost = [thrust, a], x ** 2
     if smoothed:
         eps = sp.Symbol("eps", positive=True)
         params.append(eps)
@@ -339,10 +341,48 @@ def singular_regulator(smoothed=False):
     return OptimalControlProblem(
         name="singular_regulator" + ("_smoothed" if smoothed else ""), time=t, states=[x],
         controls=[u], params=params, dynamics=[u], running_cost=cost, initial_state=[a],
-        final_state={x: a}, final_time=T, control_sets=[Box(u, -1, 1)])
+        final_state={x: a}, final_time=thrust, control_sets=[Box(u, -1, 1)])
 
 
-def two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2):
+@overload
+def two_link_arm_torques(
+    m1: float,
+    m2: float,
+    l1: float,
+    l2: float,
+    q2: NDArray[np.float64],
+    w1: NDArray[np.float64],
+    w2: NDArray[np.float64],
+    a1: NDArray[np.float64],
+    a2: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+
+
+@overload
+def two_link_arm_torques(
+    m1: float | sp.Symbol,
+    m2: float | sp.Symbol,
+    l1: float | sp.Symbol,
+    l2: float | sp.Symbol,
+    q2: sp.Symbol,
+    w1: sp.Symbol,
+    w2: sp.Symbol,
+    a1: sp.Symbol,
+    a2: sp.Symbol,
+) -> tuple[sp.Expr, sp.Expr]: ...
+
+
+def two_link_arm_torques(
+    m1: float | sp.Symbol,
+    m2: float | sp.Symbol,
+    l1: float | sp.Symbol,
+    l2: float | sp.Symbol,
+    q2: NDArray[np.float64] | sp.Symbol,
+    w1: NDArray[np.float64] | sp.Symbol,
+    w2: NDArray[np.float64] | sp.Symbol,
+    a1: NDArray[np.float64] | sp.Symbol,
+    a2: NDArray[np.float64] | sp.Symbol,
+) -> tuple[NDArray[np.float64] | sp.Expr, NDArray[np.float64] | sp.Expr]:
     """The joint torques of a planar two-link arm of uniform rods (no gravity).
 
     ``tau = M(q) a + c(q, w)``: link ``i`` has mass ``m_i`` and length ``l_i``,
@@ -352,14 +392,14 @@ def two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2):
     cos, sin = (sp.cos, sp.sin) if isinstance(q2, sp.Basic) else (np.cos, np.sin)
     i1, i2 = m1 * l1 ** 2 / 3, m2 * l2 ** 2 / 3          # about each pivot
     h = m2 * l1 * l2 / 2
-    M11 = i1 + i2 + m2 * l1 ** 2 + 2 * h * cos(q2)
-    M12 = i2 + h * cos(q2)
-    tau1 = M11 * a1 + M12 * a2 - h * sin(q2) * (2 * w1 * w2 + w2 ** 2)
-    tau2 = M12 * a1 + i2 * a2 + h * sin(q2) * w1 ** 2
+    m11 = i1 + i2 + m2 * l1 ** 2 + 2 * h * cos(q2)
+    m12 = i2 + h * cos(q2)
+    tau1 = m11 * a1 + m12 * a2 - h * sin(q2) * (2 * w1 * w2 + w2 ** 2)
+    tau2 = m12 * a1 + i2 * a2 + h * sin(q2) * w1 ** 2
     return tau1, tau2
 
 
-def two_link_arm():
+def two_link_arm() -> OptimalControlProblem:
     """A planar two-link arm, jerk-controlled, minimum jerk, with torque limits.
 
     States: the joint angles ``q``, rates ``w`` and accelerations ``a``; the
@@ -377,16 +417,16 @@ def two_link_arm():
     """
     t = sp.Symbol("t", real=True)
     q1, q2, w1, w2, a1, a2, j1, j2 = sp.symbols("q1 q2 w1 w2 a1 a2 j1 j2", real=True)
-    m1, m2, l1, l2, T, tau1_max, tau2_max = sp.symbols("m1 m2 l1 l2 T tau1_max tau2_max",
-                                                       positive=True)
+    m1, m2, l1, l2, thrust, tau1_max, tau2_max = sp.symbols("m1 m2 l1 l2 T tau1_max tau2_max",
+                                                            positive=True)
     q1f, q2f = sp.symbols("q1f q2f", real=True)
     tau1, tau2 = two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     return OptimalControlProblem(
         name="two_link_arm", time=t, states=[q1, q2, w1, w2, a1, a2], controls=[j1, j2],
-        params=[m1, m2, l1, l2, T, q1f, q2f, tau1_max, tau2_max],
+        params=[m1, m2, l1, l2, thrust, q1f, q2f, tau1_max, tau2_max],
         dynamics=[w1, w2, a1, a2, j1, j2], running_cost=(j1 ** 2 + j2 ** 2) / 2,
         initial_state=[0] * 6, final_state={q1: q1f, q2: q2f, w1: 0, w2: 0, a1: 0, a2: 0},
-        final_time=T,
+        final_time=thrust,
         path_constraints=[PathConstraint(tau1 - tau1_max, "tau1_max"),
                           PathConstraint(-tau1 - tau1_max, "tau1_min"),
                           PathConstraint(tau2 - tau2_max, "tau2_max"),
@@ -396,7 +436,7 @@ def two_link_arm():
 TWO_LINK_ARM_PARAMS = (1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 1.0)   # m1, m2, l1, l2, T, q1f, q2f
 
 
-def two_link_arm_min_time(rate_limits=False, position_limits=False):
+def two_link_arm_min_time(rate_limits: bool = False, position_limits: bool = False) -> OptimalControlProblem:
     """The arm of :func:`two_link_arm` in minimum time, with bounded jerks.
 
     ``min t_f`` subject to ``|j_i| <= j_max`` and the torque limits
@@ -434,7 +474,7 @@ def two_link_arm_min_time(rate_limits=False, position_limits=False):
                           PathConstraint(-tau2 - tau2_max, "tau2_min"), *more])
 
 
-def two_axes_min_time():
+def two_axes_min_time() -> OptimalControlProblem:
     """Two jerk-limited axes in minimum time, rest to rest over ``D1`` and ``D2`` (Lecture 18).
 
     Uncoupled, so degenerate: only the slower axis sets ``t_f``. Alone, axis
@@ -444,15 +484,15 @@ def two_axes_min_time():
     """
     t = sp.Symbol("t", real=True)
     x1, v1, a1, x2, v2, a2, j1, j2 = sp.symbols("x1 v1 a1 x2 v2 a2 j1 j2", real=True)
-    J, D1, D2 = sp.symbols("J D1 D2", positive=True)
+    jerk, d1, d2 = sp.symbols("J D1 D2", positive=True)
     return OptimalControlProblem(
         name="two_axes_min_time", time=t, states=[x1, v1, a1, x2, v2, a2], controls=[j1, j2],
-        params=[J, D1, D2], dynamics=[v1, a1, j1, v2, a2, j2], running_cost=1,
-        initial_state=[0] * 6, final_state={x1: D1, v1: 0, a1: 0, x2: D2, v2: 0, a2: 0},
-        control_sets=[Box(j1, -J, J), Box(j2, -J, J)])
+        params=[jerk, d1, d2], dynamics=[v1, a1, j1, v2, a2, j2], running_cost=1,
+        initial_state=[0] * 6, final_state={x1: d1, v1: 0, a1: 0, x2: d2, v2: 0, a2: 0},
+        control_sets=[Box(j1, -jerk, jerk), Box(j2, -jerk, jerk)])
 
 
-def six_joint_arm():
+def six_joint_arm() -> OptimalControlProblem:
     """A six-joint arm under gravity, jerk-controlled, minimum jerk, with torque limits.
 
     See :func:`~auto_optimal_control.robot.jerk_controlled_arm`. Not in
@@ -464,8 +504,9 @@ def six_joint_arm():
     return jerk_controlled_arm(SIX_JOINT_LINKS, name="six_joint_arm")
 
 
-def six_joint_arm_min_time(moving_ends=False, rate_limits=False, position_limits=False,
-                           obstacle=None):
+def six_joint_arm_min_time(
+    moving_ends: bool = False, rate_limits: bool = False, position_limits: bool = False, obstacle: str | None = None,
+) -> OptimalControlProblem:
     """:func:`six_joint_arm` in minimum time with bounded jerks, torque limits as before.
 
     See :func:`~auto_optimal_control.robot.jerk_limited_arm`; ``moving_ends``
@@ -489,7 +530,7 @@ def six_joint_arm_min_time(moving_ends=False, rate_limits=False, position_limits
                             obstacle=obstacle)
 
 
-def goddard(dynamic_pressure=False):
+def goddard(dynamic_pressure: bool = False) -> OptimalControlProblem:
     """Goddard's rocket: the highest climb on a given propellant, through drag.
 
     Vertical flight in normalized units (Seywald & Cliff 1992; Graichen &
@@ -518,15 +559,15 @@ def goddard(dynamic_pressure=False):
     """
     t, v, u = sp.symbols("t v u", real=True)
     h, m = sp.symbols("h m", positive=True)       # radius and mass
-    D0, beta, c, umax, mf = sp.symbols("D_0 beta c u_max m_f", positive=True)
-    params, limits = [D0, beta, c, umax, mf], []
+    d0, beta, c, umax, mf = sp.symbols("D_0 beta c u_max m_f", positive=True)
+    params, limits = [d0, beta, c, umax, mf], []
     if dynamic_pressure:
         rho0, qmax = sp.symbols("rho_0 q_max", positive=True)
         rho = sp.Symbol("rho", nonnegative=True)
         params += [rho0, qmax, rho]
         q = rho0 * v ** 2 * sp.exp(-beta * (h - 1)) / 2
         limits.append(PathConstraint(q - qmax, "q_max", penalty=rho))
-    drag = D0 * v ** 2 * sp.exp(-beta * (h - 1))
+    drag = d0 * v ** 2 * sp.exp(-beta * (h - 1))
     return OptimalControlProblem(
         name="goddard" + ("_q" if dynamic_pressure else ""), time=t, states=[h, v, m],
         controls=[u], params=params, dynamics=[v, (u - drag) / m - 1 / h ** 2, -u / c],
@@ -535,10 +576,10 @@ def goddard(dynamic_pressure=False):
 
 
 GODDARD_PARAMS = (310.0, 500.0, 0.5, 3.5, 0.6)
-GODDARD_Q_PARAMS = GODDARD_PARAMS + (12400.0, 10.0, 0.0)
+GODDARD_Q_PARAMS = (*GODDARD_PARAMS, 12400.0, 10.0, 0.0)
 
 
-def all_examples():
+def all_examples() -> dict[str, OptimalControlProblem]:
     """Every example, by name (the bounded and smoothed variants included)."""
     return {
         "zermelo": zermelo(),

@@ -1,5 +1,7 @@
 """Validation of OptimalControlProblem and its control sets."""
 
+from collections.abc import Mapping, Sequence
+
 import pytest
 import sympy as sp
 
@@ -9,14 +11,20 @@ t, x, v, u, w = sp.symbols("t x v u w", real=True)
 k = sp.Symbol("k")
 
 
-def make(**overrides):
-    kw = dict(time=t, states=[x, v], controls=[u], dynamics=[v, u], running_cost=1,
-              initial_state=[0, 0], final_state={x: 1, v: 0})
+#: A field of :class:`OptimalControlProblem`, as the tests override it.
+Override = (
+    str | Sequence[int | tuple[sp.Symbol, int, int] | sp.Expr | Box | None] | Mapping[sp.Symbol, int] | sp.Symbol | None
+)
+
+
+def make(**overrides: Override) -> OptimalControlProblem:
+    kw = {"time": t, "states": [x, v], "controls": [u], "dynamics": [v, u], "running_cost": 1,
+          "initial_state": [0, 0], "final_state": {x: 1, v: 0}}
     kw.update(overrides)
     return OptimalControlProblem(**kw)
 
 
-def test_basic_attributes():
+def test_basic_attributes() -> None:
     p = make(params=[k], dynamics=[v, k * u], control_sets=[Box(u, -1, 1)])
     assert p.states == (x, v) and p.controls == (u,) and p.params == (k,)
     assert p.free_final_time
@@ -25,7 +33,7 @@ def test_basic_attributes():
     assert "free final time" in repr(p)
 
 
-def test_initial_state_forms():
+def test_initial_state_forms() -> None:
     assert make(initial_state={v: 2}).initial_state == {v: 2}
     assert make(initial_state=[None, 3]).initial_state == {v: 3}
     assert make(initial_state=None).initial_state == {}
@@ -36,24 +44,26 @@ def test_initial_state_forms():
 
 
 @pytest.mark.parametrize("overrides,match", [
-    (dict(dynamics=[v]), "1 dynamics for 2 states"),
-    (dict(dynamics=[v, u + w]), "undeclared symbols"),
-    (dict(running_cost=w), "undeclared symbols"),
-    (dict(terminal_cost=u), "undeclared symbols"),
-    (dict(initial_state=[x, 0]), "undeclared symbols"),
-    (dict(states=[x, x]), "duplicates"),
-    (dict(controls=[x], dynamics=[v, x]), "both states and controls"),
-    (dict(control_sets=[Box(w, 0, 1)]), "not a control"),
-    (dict(control_sets=[Box(u, 0, 1), Box(u, -1, 1)]), "more than one control set"),
-    (dict(final_state={x: 1, v: 0}, terminal_constraints=[x + v, x - v]), "more terminal constraints"),
-    (dict(states=[]), "at least one state"),
+    ({"dynamics": [v]}, "1 dynamics for 2 states"),
+    ({"dynamics": [v, u + w]}, "undeclared symbols"),
+    ({"running_cost": w}, "undeclared symbols"),
+    ({"terminal_cost": u}, "undeclared symbols"),
+    ({"initial_state": [x, 0]}, "undeclared symbols"),
+    ({"states": [x, x]}, "duplicates"),
+    ({"controls": [x], "dynamics": [v, x]}, "both states and controls"),
+    ({"control_sets": [Box(w, 0, 1)]}, "not a control"),
+    ({"control_sets": [Box(u, 0, 1), Box(u, -1, 1)]}, "more than one control set"),
+    ({"final_state": {x: 1, v: 0}, "terminal_constraints": [x + v, x - v]}, "more terminal constraints"),
+    ({"states": []}, "at least one state"),
 ])
-def test_invalid_problems(overrides, match):
+def test_invalid_problems(
+    overrides: Mapping[str, Sequence[int | sp.Expr | Box] | Mapping[sp.Symbol, int] | sp.Symbol], match: str,
+) -> None:
     with pytest.raises(ValueError, match=match):
         make(**overrides)
 
 
-def test_type_errors():
+def test_type_errors() -> None:
     with pytest.raises(TypeError):
         make(time="t")
     with pytest.raises(TypeError):
@@ -64,6 +74,6 @@ def test_type_errors():
         UnitVector([u])
 
 
-def test_box_defaults_are_infinite():
+def test_box_defaults_are_infinite() -> None:
     b = Box(u)
     assert b.lower == -sp.oo and b.upper == sp.oo and b.controls == (u,)

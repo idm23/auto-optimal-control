@@ -21,12 +21,45 @@ checks). A wrong proposal costs time, never a wrong answer.
   gradient descent on the costates, from any starting proposal.
 """
 
+import logging
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, TypedDict, Unpack
+
 import numpy as np
 import torch
+from numpy.typing import ArrayLike, NDArray
 from torch import nn
 
+if TYPE_CHECKING:
+    from torch import Tensor
+    from torch.nn.modules.container import Sequential
 
-def _mlp(n_in, n_out, width, depth):
+    from auto_optimal_control.embedding import EndpointIndex, ExtremalSet
+
+logger = logging.getLogger(__name__)
+
+
+#: A rescaling of the invariant coordinates, as :func:`train_quasimetric` returns it.
+Scale = Callable[[ArrayLike], NDArray[np.float64]]
+
+
+class NetworkOptions(TypedDict, total=False):
+    """The width and depth of a model's networks (:class:`ExtremalJEPA`, :class:`Quasimetric`)."""
+
+    dim: int
+    width: int
+    depth: int
+
+
+class FlowOptions(TypedDict, total=False):
+    """The shape of a :class:`ConditionalFlow` beyond its dimensions and seed."""
+
+    n_layers: int
+    width: int
+    depth: int
+
+
+def _mlp(n_in: int, n_out: int, width: int, depth: int) -> "Sequential":
     layers, n = [], n_in
     for _ in range(depth):
         layers += [nn.Linear(n, width), nn.SiLU()]
@@ -38,30 +71,32 @@ def _mlp(n_in, n_out, width, depth):
 class Standardize:
     """Affine maps to zero mean and unit variance per column, and back."""
 
-    def __init__(self, A):
-        A = np.asarray(A, dtype=float)
-        self.mean = A.mean(axis=0)
-        self.std = np.maximum(A.std(axis=0), 1e-12)
+    def __init__(self, a: NDArray[np.float64]) -> None:
+        a = np.asarray(a, dtype=float)
+        self.mean = a.mean(axis=0)
+        self.std = np.maximum(a.std(axis=0), 1e-12)
 
-    def __call__(self, A):
-        return (np.asarray(A, dtype=float) - self.mean) / self.std
+    def __call__(self, a: NDArray[np.float64]) -> NDArray[np.float64]:
+        return (np.asarray(a, dtype=float) - self.mean) / self.std
 
-    def inverse(self, Z):
-        return np.asarray(Z, dtype=float) * self.std + self.mean
+    def inverse(self, z: NDArray[np.float32]) -> NDArray[np.float64]:
+        return np.asarray(z, dtype=float) * self.std + self.mean
 
 
-def training_data(extremals, index):
+def training_data(
+    extremals: "ExtremalSet", index: "EndpointIndex",
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """``(C, Y)``: conditions (endpoint features of ``index``) and targets ``(lam0, log t_f)``.
 
     ``lam0`` is divided by its norm: on ``H = 0`` its scale follows from its
     direction (:meth:`~auto_optimal_control.generation.ExtremalGenerator.on_level_set`)."""
-    C = index.features(extremals.x0, extremals.xf)
+    c = index.features(extremals.x0, extremals.xf)
     lam = extremals.lam0 / np.linalg.norm(extremals.lam0, axis=1, keepdims=True)
-    Y = np.hstack([lam, np.log(extremals.tf - extremals.t0)[:, None]])
-    return C, Y
+    y = np.hstack([lam, np.log(extremals.tf - extremals.t0)[:, None]])
+    return c, y
 
 
-def costates_of(y):
+def costates_of(y: ArrayLike) -> tuple[NDArray[np.float64], float]:
     """``(lam0 direction, t_f - t0)`` from a target row."""
     y = np.asarray(y, dtype=float)
     return y[:-1], float(np.exp(y[-1]))
@@ -72,14 +107,18 @@ def costates_of(y):
 # =============================================================================
 
 class _Coupling(nn.Module):
-    def __init__(self, dim, n_cond, mask, width, depth):
+    mask: "Tensor"            # a buffer: moves with the module, not trained
+
+    def __init__(self, dim: int, n_cond: int, mask: "Tensor", width: int, depth: int) -> None:
         super().__init__()
         self.register_buffer("mask", mask)
         self.net = _mlp(dim + n_cond, 2 * dim, width, depth)
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        last = self.net[-1]
+        assert isinstance(last, nn.Linear), "the network ends in a linear layer"
+        nn.init.zeros_(last.weight)
+        nn.init.zeros_(last.bias)
 
-    def forward(self, y, c):
+    def forward(self, y: "Tensor", c: "Tensor") -> "tuple[Tensor, Tensor]":
         """``y -> z`` and ``log |dz/dy|``."""
         keep = y * self.mask
         s, t = self.net(torch.cat([keep, c], dim=1)).chunk(2, dim=1)
@@ -88,7 +127,7 @@ class _Coupling(nn.Module):
         z = keep + (1 - self.mask) * (y * torch.exp(s) + t)
         return z, s.sum(dim=1)
 
-    def inverse(self, z, c):
+    def inverse(self, z: "Tensor", c: "Tensor") -> "Tensor":
         keep = z * self.mask
         s, t = self.net(torch.cat([keep, c], dim=1)).chunk(2, dim=1)
         s = torch.tanh(s) * (1 - self.mask)
@@ -102,7 +141,9 @@ class ConditionalFlow(nn.Module):
     Between couplings the coordinates are permuted (fixed random permutations),
     so every coordinate is transformed given every other."""
 
-    def __init__(self, dim, n_cond, *, n_layers=8, width=128, depth=2, seed=0):
+    def __init__(
+        self, dim: int, n_cond: int, *, n_layers: int = 8, width: int = 128, depth: int = 2, seed: int = 0,
+    ) -> None:
         super().__init__()
         g = torch.Generator().manual_seed(seed)
         self.dim = dim
@@ -115,46 +156,57 @@ class ConditionalFlow(nn.Module):
             self.perms.append(torch.randperm(dim, generator=g))
         self.cond_net = _mlp(n_cond, n_cond, width, 1)
 
-    def log_prob(self, y, c):
+    def log_prob(self, y: "Tensor", c: "Tensor") -> "Tensor":
         h = self.cond_net(c)
         logdet = torch.zeros(len(y))
         z = y
-        for layer, perm in zip(self.layers, self.perms):
+        for layer, perm in zip(self.layers, self.perms, strict=True):
             z, ld = layer(z[:, perm], h)
             logdet = logdet + ld
         base = -0.5 * (z ** 2).sum(dim=1) - 0.5 * self.dim * np.log(2 * np.pi)
         return base + logdet
 
     @torch.no_grad()
-    def sample(self, c, n, seed=None):
+    def sample(self, c: NDArray[np.float64], n: int, seed: int | None = None) -> NDArray[np.float32]:
         """``n`` samples of ``y`` for one condition row ``c``."""
         g = None if seed is None else torch.Generator().manual_seed(seed)
-        c = torch.as_tensor(np.asarray(c, dtype=np.float32)).reshape(1, -1).repeat(n, 1)
-        h = self.cond_net(c)
+        cond = torch.as_tensor(np.asarray(c, dtype=np.float32)).reshape(1, -1).repeat(n, 1)
+        h = self.cond_net(cond)
         z = torch.randn(n, self.dim, generator=g)
-        for layer, perm in zip(reversed(self.layers), reversed(self.perms)):
+        for layer, perm in zip(reversed(self.layers), reversed(self.perms), strict=True):
+            assert isinstance(layer, _Coupling)
             y = layer.inverse(z, h)
             inv = torch.argsort(perm)
             z = y[:, inv]
         return z.numpy()
 
 
-def train_flow(C, Y, *, epochs=300, batch=256, lr=2e-3, seed=0, verbose=False, **kwargs):
+def train_flow(
+    c: NDArray[np.float64],
+    y: NDArray[np.float64],
+    *,
+    epochs: int = 300,
+    batch: int = 256,
+    lr: float = 2e-3,
+    seed: int = 0,
+    verbose: bool = False,
+    **kwargs: Unpack[FlowOptions],
+) -> tuple[ConditionalFlow, Standardize, Standardize]:
     """A :class:`ConditionalFlow` fitted by maximum likelihood; returns ``(flow, sc, sy)``,
     with the standardizations of the conditions and targets."""
     torch.manual_seed(seed)
-    sc, sy = Standardize(C), Standardize(Y)
-    Ct = torch.as_tensor(sc(C), dtype=torch.float32)
-    Yt = torch.as_tensor(sy(Y), dtype=torch.float32)
-    flow = ConditionalFlow(Y.shape[1], C.shape[1], seed=seed, **kwargs)
+    sc, sy = Standardize(c), Standardize(y)
+    ct = torch.as_tensor(sc(c), dtype=torch.float32)
+    yt = torch.as_tensor(sy(y), dtype=torch.float32)
+    flow = ConditionalFlow(y.shape[1], c.shape[1], seed=seed, **kwargs)
     opt = torch.optim.Adam(flow.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     for epoch in range(epochs):
-        perm = torch.randperm(len(Yt))
+        perm = torch.randperm(len(yt))
         total = 0.0
-        for i in range(0, len(Yt), batch):
+        for i in range(0, len(yt), batch):
             idx = perm[i:i + batch]
-            loss = -flow.log_prob(Yt[idx], Ct[idx]).mean()
+            loss = -flow.log_prob(yt[idx], ct[idx]).mean()
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(flow.parameters(), 10.0)
@@ -162,12 +214,14 @@ def train_flow(C, Y, *, epochs=300, batch=256, lr=2e-3, seed=0, verbose=False, *
             total += float(loss.detach()) * len(idx)
         sched.step()
         if verbose and (epoch % 50 == 0 or epoch == epochs - 1):
-            print(f"flow epoch {epoch}: nll {total / len(Yt):.3f}")
+            logger.info(f"flow epoch {epoch}: nll {total / len(yt):.3f}")
     flow.eval()
     return flow, sc, sy
 
 
-def flow_proposals(flow, sc, sy, cond, n, seed=None):
+def flow_proposals(
+    flow: ConditionalFlow, sc: Standardize, sy: Standardize, cond: NDArray[np.float64], n: int, seed: int | None = None,
+) -> NDArray[np.float64]:
     """``n`` proposals ``y`` (unstandardized) for one condition row, most likely first."""
     ys = flow.sample(sc(cond[None])[0], n, seed=seed)
     with torch.no_grad():
@@ -191,7 +245,7 @@ class ExtremalJEPA(nn.Module):
     variance-covariance term (as in VICReg) keeps the embeddings from collapsing.
     """
 
-    def __init__(self, n_start, n_y, n_end, *, dim=64, width=256, depth=3):
+    def __init__(self, n_start: int, n_y: int, n_end: int, *, dim: int = 64, width: int = 256, depth: int = 3) -> None:
         super().__init__()
         self.context = _mlp(n_start + n_y, dim, width, depth)
         self.target = _mlp(n_end, dim, width, depth)
@@ -201,16 +255,16 @@ class ExtremalJEPA(nn.Module):
             p.requires_grad_(False)
         self.predictor = _mlp(dim, dim, width, 2)
 
-    def predict(self, s, y):
+    def predict(self, s: "Tensor", y: "Tensor") -> "Tensor":
         return self.predictor(self.context(torch.cat([s, y], dim=1)))
 
     @torch.no_grad()
-    def update_ema(self, decay):
-        for pe, pt in zip(self.ema.parameters(), self.target.parameters()):
+    def update_ema(self, decay: float) -> None:
+        for pe, pt in zip(self.ema.parameters(), self.target.parameters(), strict=True):
             pe.mul_(decay).add_(pt, alpha=1 - decay)
 
 
-def _variance_covariance(z):
+def _variance_covariance(z: "Tensor") -> "Tensor":
     z = z - z.mean(dim=0)
     std = torch.sqrt(z.var(dim=0) + 1e-4)
     var = torch.relu(1 - std).mean()
@@ -219,27 +273,39 @@ def _variance_covariance(z):
     return var + (off ** 2).sum() / z.shape[1]
 
 
-def train_jepa(S, Y, E, *, epochs=300, batch=256, lr=1e-3, decay=0.996, reg=1.0, seed=0,
-               verbose=False, **kwargs):
+def train_jepa(
+    s: NDArray[np.float64],
+    y: NDArray[np.float64],
+    e: NDArray[np.float64],
+    *,
+    epochs: int = 300,
+    batch: int = 256,
+    lr: float = 1e-3,
+    decay: float = 0.996,
+    reg: float = 1.0,
+    seed: int = 0,
+    verbose: bool = False,
+    **kwargs: Unpack[NetworkOptions],
+) -> tuple[ExtremalJEPA, Standardize, Standardize, Standardize]:
     """An :class:`ExtremalJEPA` on starts ``S``, costates ``Y`` and ends ``E``;
     returns ``(model, ss, sy, se)`` with the standardizations."""
     torch.manual_seed(seed)
-    ss, sy, se = Standardize(S), Standardize(Y), Standardize(E)
-    St, Yt, Et = (torch.as_tensor(f(A), dtype=torch.float32) for f, A in ((ss, S), (sy, Y), (se, E)))
-    model = ExtremalJEPA(S.shape[1], Y.shape[1], E.shape[1], **kwargs)
+    ss, sy, se = Standardize(s), Standardize(y), Standardize(e)
+    st, yt, et = (torch.as_tensor(f(A), dtype=torch.float32) for f, A in ((ss, s), (sy, y), (se, e)))
+    model = ExtremalJEPA(s.shape[1], y.shape[1], e.shape[1], **kwargs)
     params = list(model.context.parameters()) + list(model.target.parameters()) \
         + list(model.predictor.parameters())
     opt = torch.optim.Adam(params, lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     for epoch in range(epochs):
-        perm = torch.randperm(len(Yt))
+        perm = torch.randperm(len(yt))
         total = 0.0
-        for i in range(0, len(Yt), batch):
+        for i in range(0, len(yt), batch):
             idx = perm[i:i + batch]
-            pred = model.predict(St[idx], Yt[idx])
+            pred = model.predict(st[idx], yt[idx])
             with torch.no_grad():
-                goal = model.ema(Et[idx])
-            online = model.target(Et[idx])
+                goal = model.ema(et[idx])
+            online = model.target(et[idx])
             # The prediction matches the slow target; the online target encoder learns
             # through the regularizer and its pull to the prediction, and feeds the EMA.
             loss = ((pred - goal) ** 2).mean() + ((online - pred.detach()) ** 2).mean() \
@@ -252,12 +318,23 @@ def train_jepa(S, Y, E, *, epochs=300, batch=256, lr=1e-3, decay=0.996, reg=1.0,
             total += float(loss.detach()) * len(idx)
         sched.step()
         if verbose and (epoch % 50 == 0 or epoch == epochs - 1):
-            print(f"jepa epoch {epoch}: loss {total / len(Yt):.4f}")
+            logger.info(f"jepa epoch {epoch}: loss {total / len(yt):.4f}")
     model.eval()
     return model, ss, sy, se
 
 
-def jepa_refine(model, ss, sy, se, s, e, y_init, *, steps=200, lr=0.05):
+def jepa_refine(
+    model: ExtremalJEPA,
+    ss: Standardize,
+    sy: Standardize,
+    se: Standardize,
+    s: NDArray[np.float64],
+    e: NDArray[np.float64],
+    y_init: NDArray[np.float64],
+    *,
+    steps: int = 200,
+    lr: float = 0.05,
+) -> tuple[NDArray[np.float64], NDArray[np.float32]]:
     """Costates ``y`` from ``y_init`` (rows) moved to make the predicted embedding
     match the goal's; returns them unstandardized, best (lowest mismatch) first."""
     st = torch.as_tensor(ss(np.atleast_2d(s)), dtype=torch.float32)
@@ -265,15 +342,15 @@ def jepa_refine(model, ss, sy, se, s, e, y_init, *, steps=200, lr=0.05):
         goal = model.ema(torch.as_tensor(se(np.atleast_2d(e)), dtype=torch.float32))
     y = torch.as_tensor(sy(np.atleast_2d(y_init)), dtype=torch.float32).clone().requires_grad_(True)
     opt = torch.optim.Adam([y], lr=lr)
-    S = st.repeat(len(y), 1)
-    G = goal.repeat(len(y), 1)
+    s_mat = st.repeat(len(y), 1)
+    g = goal.repeat(len(y), 1)
     for _ in range(steps):
-        loss = ((model.predict(S, y) - G) ** 2).sum(dim=1)
+        loss = ((model.predict(s_mat, y) - g) ** 2).sum(dim=1)
         opt.zero_grad()
         loss.sum().backward()
         opt.step()
     with torch.no_grad():
-        final = ((model.predict(S, y) - G) ** 2).sum(dim=1).numpy()
+        final = ((model.predict(s_mat, y) - g) ** 2).sum(dim=1).numpy()
     order = np.argsort(final)
     return sy.inverse(y.detach().numpy()[order]), final[order]
 
@@ -297,21 +374,21 @@ class Quasimetric(nn.Module):
     ``g`` linearly, so only ``p(y) - p(x)`` matters.
     """
 
-    def __init__(self, n_s, n_p, *, dim=32, width=128, depth=3):
+    def __init__(self, n_s: int, n_p: int, *, dim: int = 32, width: int = 128, depth: int = 3) -> None:
         super().__init__()
         self.f = _mlp(n_s, dim, width, depth)
         self.g = _mlp(n_s, dim, width, depth)
         self.fp = nn.Linear(n_p, dim, bias=False) if n_p else None
         self.gp = nn.Linear(n_p, dim, bias=False) if n_p else None
 
-    def embed(self, s, p):
+    def embed(self, s: "Tensor", p: "Tensor") -> "tuple[Tensor, Tensor]":
         """``(f, g)`` of states; differences of them are what ``d`` and the flow read."""
         f, g = self.f(s), self.g(s)
-        if self.fp is not None:
+        if self.fp is not None and self.gp is not None:
             f, g = f + self.fp(p), g + self.gp(p)
         return f, g
 
-    def forward(self, s0, p0, s1, p1):
+    def forward(self, s0: "Tensor", p0: "Tensor", s1: "Tensor", p1: "Tensor") -> "Tensor":
         f0, g0 = self.embed(s0, p0)
         f1, g1 = self.embed(s1, p1)
         sym = torch.sqrt(((f1 - f0) ** 2).sum(dim=1) + 1e-12)
@@ -319,16 +396,30 @@ class Quasimetric(nn.Module):
         return sym + asym
 
 
-def split_state(X, invariant):
+def split_state(
+    xs: NDArray[np.float64], invariant: Sequence[int],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """``(s, p)``: a state's features apart from, and along, the invariant coordinates."""
-    X = np.atleast_2d(np.asarray(X, dtype=float))
-    keep = np.ones(X.shape[1], dtype=bool)
+    xs = np.atleast_2d(np.asarray(xs, dtype=float))
+    keep = np.ones(xs.shape[1], dtype=bool)
     keep[list(invariant)] = False
-    return X[:, keep], X[:, list(invariant)]
+    return xs[:, keep], xs[:, list(invariant)]
 
 
-def train_quasimetric(X0, X1, T, *, invariant=(), epochs=300, batch=512, lr=1e-3, over=10.0,
-                      seed=0, verbose=False, **kwargs):
+def train_quasimetric(
+    x0: NDArray[np.float64],
+    x1: NDArray[np.float64],
+    duration: NDArray[np.float64],
+    *,
+    invariant: Sequence[int] = (),
+    epochs: int = 300,
+    batch: int = 512,
+    lr: float = 1e-3,
+    over: float = 10.0,
+    seed: int = 0,
+    verbose: bool = False,
+    **kwargs: Unpack[NetworkOptions],
+) -> tuple["Quasimetric", Standardize, Scale]:
     """A :class:`Quasimetric` fitted to times ``T`` between states ``X0`` and ``X1``.
 
     Each pair comes from a generated extremal, a feasible motion, so its time
@@ -336,23 +427,26 @@ def train_quasimetric(X0, X1, T, *, invariant=(), epochs=300, batch=512, lr=1e-3
     as ``d < T``. Pairs taken along one extremal are tight when it is a
     fastest path. Returns ``(model, ss, sp)`` with the standardizations."""
     torch.manual_seed(seed)
-    S0, P0 = split_state(X0, invariant)
-    S1, P1 = split_state(X1, invariant)
-    ss = Standardize(np.vstack([S0, S1]))
-    sp_scale = np.maximum(np.vstack([P0, P1]).std(axis=0), 1e-12) if len(invariant) else np.ones(0)
-    sp = lambda P: np.asarray(P, dtype=float) / sp_scale if len(invariant) else np.zeros((len(P), 0))
-    tens = lambda A: torch.as_tensor(A, dtype=torch.float32)
-    S0t, S1t, P0t, P1t = tens(ss(S0)), tens(ss(S1)), tens(sp(P0)), tens(sp(P1))
-    Tt = tens(T)
-    model = Quasimetric(S0.shape[1], P0.shape[1], **kwargs)
+    s0, p0 = split_state(x0, invariant)
+    s1, p1 = split_state(x1, invariant)
+    ss = Standardize(np.vstack([s0, s1]))
+    sp_scale = np.maximum(np.vstack([p0, p1]).std(axis=0), 1e-12) if len(invariant) else np.ones(0)
+    def sp(p: ArrayLike) -> NDArray[np.float64]:
+        pa = np.asarray(p, dtype=float)
+        return pa / sp_scale if len(invariant) else np.zeros((len(pa), 0))
+    def tens(a: ArrayLike) -> "Tensor":
+        return torch.as_tensor(a, dtype=torch.float32)
+    s0t, s1t, p0t, p1t = tens(ss(s0)), tens(ss(s1)), tens(sp(p0)), tens(sp(p1))
+    tt = tens(duration)
+    model = Quasimetric(s0.shape[1], p0.shape[1], **kwargs)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     for epoch in range(epochs):
-        perm = torch.randperm(len(Tt))
+        perm = torch.randperm(len(tt))
         total = 0.0
-        for i in range(0, len(Tt), batch):
+        for i in range(0, len(tt), batch):
             idx = perm[i:i + batch]
-            err = model(S0t[idx], P0t[idx], S1t[idx], P1t[idx]) - Tt[idx]
+            err = model(s0t[idx], p0t[idx], s1t[idx], p1t[idx]) - tt[idx]
             loss = (err ** 2 + over * torch.relu(err) ** 2).mean()
             opt.zero_grad()
             loss.backward()
@@ -360,35 +454,55 @@ def train_quasimetric(X0, X1, T, *, invariant=(), epochs=300, batch=512, lr=1e-3
             total += float(loss.detach()) * len(idx)
         sched.step()
         if verbose and (epoch % 50 == 0 or epoch == epochs - 1):
-            print(f"quasimetric epoch {epoch}: loss {total / len(Tt):.5f}")
+            logger.info(f"quasimetric epoch {epoch}: loss {total / len(tt):.5f}")
     model.eval()
     return model, ss, sp
 
 
 @torch.no_grad()
-def distance(model, ss, sp, X0, X1, invariant=()):
+def distance(
+    model: "Quasimetric", ss: Standardize, sp: Scale, x0: NDArray[np.float64], x1: NDArray[np.float64],
+    invariant: Sequence[int] = (),
+) -> NDArray[np.float32]:
     """``d(x0, x1)`` for rows of states (broadcast if one side is a single state)."""
-    S0, P0 = split_state(X0, invariant)
-    S1, P1 = split_state(X1, invariant)
-    n = max(len(S0), len(S1))
-    rep = lambda A: np.repeat(A, n, axis=0) if len(A) == 1 else A
-    tens = lambda A: torch.as_tensor(A, dtype=torch.float32)
-    return model(tens(ss(rep(S0))), tens(sp(rep(P0))), tens(ss(rep(S1))), tens(sp(rep(P1)))).numpy()
+    s0, p0 = split_state(x0, invariant)
+    s1, p1 = split_state(x1, invariant)
+    n = max(len(s0), len(s1))
+    def rep(a: NDArray[np.float64]) -> NDArray[np.float64]:
+        return np.repeat(a, n, axis=0) if len(a) == 1 else a
+    def tens(a: ArrayLike) -> "Tensor":
+        return torch.as_tensor(a, dtype=torch.float32)
+    return model(tens(ss(rep(s0))), tens(sp(rep(p0))), tens(ss(rep(s1))), tens(sp(rep(p1)))).numpy()
 
 
 @torch.no_grad()
-def embedding_features(model, ss, sp, X0, X1, invariant=()):
+def embedding_features(
+    model: "Quasimetric", ss: Standardize, sp: Scale, x0: NDArray[np.float64], x1: NDArray[np.float64],
+    invariant: Sequence[int] = (),
+) -> NDArray[np.float64]:
     """Conditions for a flow: the start's own features, and the embedding's
     differences from start to goal (which add up along a chain of motions)."""
-    S0, P0 = split_state(X0, invariant)
-    S1, P1 = split_state(X1, invariant)
-    tens = lambda A: torch.as_tensor(A, dtype=torch.float32)
-    f0, g0 = model.embed(tens(ss(S0)), tens(sp(P0)))
-    f1, g1 = model.embed(tens(ss(S1)), tens(sp(P1)))
-    return np.hstack([ss(S0), (f1 - f0).numpy(), (g1 - g0).numpy()])
+    s0, p0 = split_state(x0, invariant)
+    s1, p1 = split_state(x1, invariant)
+    def tens(a: ArrayLike) -> "Tensor":
+        return torch.as_tensor(a, dtype=torch.float32)
+    f0, g0 = model.embed(tens(ss(s0)), tens(sp(p0)))
+    f1, g1 = model.embed(tens(ss(s1)), tens(sp(p1)))
+    return np.hstack([ss(s0), (f1 - f0).numpy(), (g1 - g0).numpy()])
 
 
-def waypoint_order(model, ss, sp, starts, ends, times, x0, xf, invariant=(), near=None):
+def waypoint_order(
+    model: "Quasimetric",
+    ss: Standardize,
+    sp: Scale,
+    starts: NDArray[np.float64],
+    ends: NDArray[np.float64],
+    times: NDArray[np.float64],
+    x0: NDArray[np.float64],
+    xf: NDArray[np.float64],
+    invariant: Sequence[int] = (),
+    near: ArrayLike | None = None,
+) -> tuple[NDArray[np.intp], NDArray[np.float64], float]:
     """Stored motions ranked as first legs of the fastest path from ``x0`` to ``xf``.
 
     A motion from near ``x0`` to ``b`` taking ``t`` is a good first leg when

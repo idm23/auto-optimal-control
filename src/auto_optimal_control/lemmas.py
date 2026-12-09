@@ -22,16 +22,27 @@ expressions, so a lemma's statement and its code use the same objects.
 how many of its conclusions fail there.
 """
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 import numpy as np
 import sympy as sp
+from numpy.typing import ArrayLike, NDArray
 
+if TYPE_CHECKING:
+    from auto_optimal_control.build import Kernels
+    from auto_optimal_control.pontryagin import PontryaginSystem
+    from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
+
+#: ``(G(p), R(p), f0(t, x, p), n_states, n_controls)``: the symbolic parts, lambdified.
+Parts = tuple[Callable[..., ArrayLike], Callable[..., ArrayLike], Callable[..., ArrayLike], int, int]
 
 # The symbolic parts of LimitObjects, per Pontryagin system: lambdified once, since the
 # route builds a LimitObjects for every check (a route step can make several).
-_SYMBOLIC = {}
+_SYMBOLIC: dict[int, "tuple[PontryaginSystem, Parts | ValueError]"] = {}
 
 
-def _symbolic_parts(sysm):
+def _symbolic_parts(sysm: "PontryaginSystem") -> Parts:
     """``(G(p), R(p), f0(t, x, p), n_states, n_controls)`` of ``sysm``'s problem: the
     control matrix, the cost's Hessian in the controls and the drift. Raises ValueError
     when ``G`` or ``R`` is not constant (certificates C1, C2)."""
@@ -44,16 +55,16 @@ def _symbolic_parts(sysm):
     prob = sysm.problem
     x, u = list(prob.states), list(prob.controls)
     f = sp.Matrix(prob.dynamics)
-    G = f.jacobian(u)
-    R = sp.hessian(sp.sympify(prob.running_cost), u)
-    if any(e.free_symbols & set(x) for e in G):
+    g_mat = f.jacobian(u)
+    hess = sp.hessian(sp.sympify(prob.running_cost), u)
+    if any(e.free_symbols & set(x) for e in g_mat):
         out = ValueError("the control matrix is not constant (certificate C1)")
-    elif any(e.free_symbols & set(x) | e.free_symbols & set(u) for e in R):
+    elif any(e.free_symbols & set(x) | e.free_symbols & set(u) for e in hess):
         out = ValueError("the cost's Hessian in the controls is not constant (C2)")
     else:
         args = list(sysm.params)
-        out = (sp.lambdify(args, G, "numpy"), sp.lambdify(args, R, "numpy"),
-               sp.lambdify([prob.time, x, args], f.subs({v: 0 for v in u}), "numpy"),
+        out = (sp.lambdify(args, g_mat, "numpy"), sp.lambdify(args, hess, "numpy"),
+               sp.lambdify([prob.time, x, args], f.subs(dict.fromkeys(u, 0)), "numpy"),
                len(x), len(u))
     _SYMBOLIC[key] = (sysm, out)
     if isinstance(out, ValueError):
@@ -66,42 +77,42 @@ class LimitObjects:
 
     ``kernels`` are the ones the shooting uses, ``params`` their parameter vector."""
 
-    def __init__(self, kernels, params):
+    def __init__(self, kernels: "Kernels", params: ArrayLike) -> None:
         self.k, self.p = kernels, np.asarray(params, dtype=float)
-        G_fn, R_fn, self._f0, nx, nu = _symbolic_parts(kernels.system)
-        self.G = np.array(G_fn(*self.p), dtype=float).reshape(nx, nu)
-        self.R = np.array(R_fn(*self.p), dtype=float).reshape(nu, nu)
+        g_fn, r_fn, self._f0, nx, nu = _symbolic_parts(kernels.system)
+        self.G = np.array(g_fn(*self.p), dtype=float).reshape(nx, nu)
+        self.R = np.array(r_fn(*self.p), dtype=float).reshape(nu, nu)
         self.n = nx
 
-    def grad(self, c, t, z):
-        _, Nx, _, _ = self.k.tangency_gradient(c, t, z, self.p)
-        return np.asarray(Nx[0], dtype=float)[:self.n]
+    def grad(self, c: int, t: float, z: NDArray[np.float64]) -> NDArray[np.float64]:
+        _, n_x, _, _ = self.k.tangency_gradient(c, t, z, self.p)
+        return np.asarray(n_x[0], dtype=float)[:self.n]
 
-    def rate_parts(self, c, t, z):
+    def rate_parts(self, c: int, t: float, z: NDArray[np.float64]) -> tuple[NDArray[np.float64], float]:
         """``(a, d)`` with ``dg_c/dt = a^T u + d``."""
         gx = self.grad(c, t, z)
         f0 = np.asarray(self._f0(t, list(z[:self.n]), list(self.p)), dtype=float).reshape(-1)
         return self.G.T @ gx, float(gx @ f0)
 
-    def curvature(self, c, t, z, u):
+    def curvature(self, c: int, t: float, z: NDArray[np.float64], u: ArrayLike) -> float:
         """``d2g_c/dt2`` at ``(t, z)`` with control ``u``, for a limit of order 2: ``g'``
         is free of the controls there, so ``g'' = grad(g') . (f0 + G u)``."""
-        _, Nx, _, _ = self.k.tangency_gradient(c, t, z, self.p)
-        grad1 = np.asarray(Nx[1], dtype=float)[:self.n]
+        _, n_x, _, _ = self.k.tangency_gradient(c, t, z, self.p)
+        grad1 = np.asarray(n_x[1], dtype=float)[:self.n]
         f0 = np.asarray(self._f0(t, list(z[:self.n]), list(self.p)), dtype=float).reshape(-1)
         return float(grad1 @ (f0 + self.G @ np.asarray(u, dtype=float)))
 
-    def margin(self, c, t, z):
+    def margin(self, c: int, t: float, z: NDArray[np.float64]) -> float:
         a, d = self.rate_parts(c, t, z)
         lo, hi = (np.asarray(b, dtype=float) for b in self.k.control_bounds(t, z, self.p))
         mid, rad = 0.5 * (lo + hi), 0.5 * (hi - lo)
         return float(np.abs(a) @ rad - abs(a @ mid + d))
 
-    def alpha(self, c, t, z):
+    def alpha(self, c: int, t: float, z: NDArray[np.float64]) -> float:
         a, _ = self.rate_parts(c, t, z)
         return float(1.0 / (a @ np.linalg.solve(self.R, a)))
 
-    def free_rate(self, c, t, z):
+    def free_rate(self, c: int, t: float, z: NDArray[np.float64]) -> tuple[float, bool]:
         """``dg_c/dt`` under the free control law at ``z``, and whether that control is
         strictly inside its bounds."""
         a, d = self.rate_parts(c, t, z)
@@ -111,8 +122,10 @@ class LimitObjects:
         return float(a @ u + d), interior
 
 
-def check(shoot, v, n_points=401):
-    """Lemma oracles on a solution of ``shoot`` (a ``MultiArcShooting``): per lemma, how
+def check(
+    shoot: "MultiArcShooting | SingleShooting", v: NDArray[np.float64], n_points: int = 401,
+) -> dict[str, int]:
+    """Lemma oracles on a solution of ``shoot`` (none on a ``SingleShooting``): per lemma, how
     many of its conclusions fail. Only single-limit order-1 arcs are checked.
 
     - ``"H"``: mu >= 0 and does not rise on an arc;
@@ -120,7 +133,7 @@ def check(shoot, v, n_points=401):
     - ``"J"``: the free law's rate vanishes at each entry (before) and exit (after);
     - ``"E"``: mu = alpha * free rate on an arc where the free law is interior.
     """
-    from .shooting import MultiArcShooting
+    from auto_optimal_control.shooting import MultiArcShooting
 
     out = {"H": 0, "I": 0, "J": 0, "E": 0}
     if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
@@ -132,13 +145,13 @@ def check(shoot, v, n_points=401):
     k, p = shoot.kernels, shoot.params
     d = shoot.diagnostics(v)
     order1 = [q == 1 for kind, _, q in shoot.arcs if kind == "boundary"]
-    for o, (lo, hi), rise in zip(order1, d["boundary_mu"], d["boundary_mu_rise"]):
+    for o, (lo, hi), rise in zip(order1, d["boundary_mu"], d["boundary_mu_rise"], strict=True):
         if o and (lo < -1e-7 * max(1.0, abs(hi)) or rise > 1e-6 * max(1.0, abs(hi))):
             out["H"] += 1
     _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
     span = max(segs[-1][3] - shoot.t0, 1e-12)
     for j, (kind, aid, ta, tb, za, _flags, r) in enumerate(segs):
-        if kind != "boundary" or aid >= k.N_CONSTRAINTS or k.CONSTRAINT_ORDERS[aid] != 1:
+        if kind != "boundary" or aid is None or aid >= k.N_CONSTRAINTS or k.CONSTRAINT_ORDERS[aid] != 1:
             continue
         c = aid
         scale = max(1.0, np.abs(obj.rate_parts(c, ta, za)[0]).sum())
@@ -158,7 +171,7 @@ def check(shoot, v, n_points=401):
         t_prev, bad_i, bad_e = ta, False, False
         for t in times[1:-1]:
             try:
-                z = np.asarray(k.propagate_boundary(c, t_prev, z, t, p, **shoot.options)["z"],
+                z = np.asarray(k.propagate_boundary(c, t_prev, z, t, p, **shoot.integrator)["z"],
                                dtype=float)[:2 * obj.n]
             except RuntimeError:
                 break

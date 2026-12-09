@@ -8,12 +8,14 @@ then treats it (a :class:`hybrid_variational_compiler.Graph`). :func:`jerk_contr
 turns a link table into an optimal control problem.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 import sympy as sp
+from numpy.typing import NDArray
 
-from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
+from auto_optimal_control.problem import Box, Certified, OptimalControlProblem, PathConstraint
 
 
 @dataclass(frozen=True)
@@ -28,22 +30,28 @@ class Link:
     centre of mass, along the axes of this frame) describe the link.
     """
 
-    a: object
-    d: object
-    alpha: object
-    mass: object
-    com: tuple
-    inertia: tuple
+    a: sp.Expr | int
+    d: sp.Expr | int
+    alpha: sp.Expr | int
+    mass: sp.Expr | int
+    com: tuple[sp.Expr | int, sp.Expr | int, sp.Expr | int]
+    inertia: tuple[sp.Expr | int, sp.Expr | int, sp.Expr | int]
 
 
-def _twist(alpha):
+def _twist(alpha: int | sp.Expr) -> tuple[int, int]:
     quarter = sp.nsimplify(alpha / (sp.pi / 2))
     if not quarter.is_Integer:
         raise ValueError(f"alpha must be a multiple of pi / 2, got {alpha}")
     return {0: (1, 0), 1: (0, 1), 2: (-1, 0), 3: (0, -1)}[int(quarter) % 4]
 
 
-def joint_torques(links, q, w, a, gravity=0):
+def joint_torques(
+    links: Sequence[Link],
+    q: Sequence[sp.Symbol],
+    w: Sequence[sp.Symbol],
+    a: Sequence[sp.Symbol],
+    gravity: int | sp.Expr = 0,
+) -> list[sp.Expr]:
     """The torques ``tau = M(q) a + c(q, w) + G(q)`` of a serial arm, as SymPy expressions.
 
     ``q``, ``w`` and ``a`` are the joint angles, rates and accelerations and
@@ -53,7 +61,7 @@ def joint_torques(links, q, w, a, gravity=0):
     rate, accel_w = sp.zeros(3, 1), sp.zeros(3, 1)
     accel = sp.Matrix([0, 0, gravity])       # gravity, as an upward acceleration of the base
     rotations, offsets, coms, forces, moments = [], [], [], [], []
-    for link, qi, wi, ai in zip(links, q, w, a):
+    for link, qi, wi, ai in zip(links, q, w, a, strict=True):
         ca, sa = _twist(link.alpha)
         c, s = sp.cos(qi), sp.sin(qi)
         rotation = sp.Matrix([[c, -s * ca, s * sa], [s, c * ca, -c * sa], [0, sa, ca]])
@@ -71,7 +79,7 @@ def joint_torques(links, q, w, a, gravity=0):
         rotations.append(rotation)
         offsets.append(offset)
         coms.append(com)
-    tau = [sp.S.Zero] * len(links)
+    tau: list[sp.Expr] = [sp.S.Zero] * len(links)
     force, moment = sp.zeros(3, 1), sp.zeros(3, 1)
     for i in reversed(range(len(links))):
         if i + 1 < len(links):
@@ -83,15 +91,17 @@ def joint_torques(links, q, w, a, gravity=0):
     return tau
 
 
-def link_frames(links, q):
+def link_frames(
+    links: tuple[Link, Link, Link, Link, Link, Link], q: NDArray[np.float64],
+) -> list[tuple[NDArray[np.float64], NDArray[np.float64]]]:
     """Each link's rotation and origin in the base frame at joint angles ``q`` (NumPy)."""
-    R, p, out = np.eye(3), np.zeros(3), []
-    for link, qi in zip(links, q):
+    rot, p, out = np.eye(3), np.zeros(3), []
+    for link, qi in zip(links, q, strict=True):
         ca, sa = _twist(link.alpha)
         c, s = np.cos(qi), np.sin(qi)
-        p = p + R @ np.array([float(link.a) * c, float(link.a) * s, float(link.d)])
-        R = R @ np.array([[c, -s * ca, s * sa], [s, c * ca, -c * sa], [0, sa, ca]], dtype=float)
-        out.append((R, p))
+        p = p + rot @ np.array([float(link.a) * c, float(link.a) * s, float(link.d)])
+        rot = rot @ np.array([[c, -s * ca, s * sa], [s, c * ca, -c * sa], [0, sa, ca]], dtype=float)
+        out.append((rot, p))
     return out
 
 
@@ -115,7 +125,9 @@ SIX_JOINT_LINKS = (
 GRAVITY = _R(981, 100)
 
 
-def jerk_controlled_arm(links, *, gravity=GRAVITY, name="arm"):
+def jerk_controlled_arm(
+    links: tuple[Link, Link, Link, Link, Link, Link], *, gravity: sp.Expr = GRAVITY, name: str = "arm",
+) -> OptimalControlProblem:
     """Rest to rest in a fixed time, minimum jerk, with a limit on each joint's torque.
 
     States: the joint angles ``q``, rates ``w`` and accelerations ``a``; the
@@ -127,7 +139,7 @@ def jerk_controlled_arm(links, *, gravity=GRAVITY, name="arm"):
     n = len(links)
     t = sp.Symbol("t", real=True)
     q, w, a, j = (sp.symbols(f"{s}1:{n + 1}", real=True) for s in ("q", "w", "a", "j"))
-    T = sp.Symbol("T", positive=True)
+    duration = sp.Symbol("T", positive=True)
     q0, qf = (sp.symbols(f"{s}1:{n + 1}", real=True) for s in ("q0_", "qf_"))
     limits = sp.symbols(f"tau_max1:{n + 1}", positive=True)
     tau = joint_torques(links, q, w, a, gravity)
@@ -135,31 +147,38 @@ def jerk_controlled_arm(links, *, gravity=GRAVITY, name="arm"):
     for i in range(n):
         constraints += [PathConstraint(tau[i] - limits[i], f"tau{i + 1}_max"),
                         PathConstraint(-tau[i] - limits[i], f"tau{i + 1}_min")]
-    start = {**dict(zip(q, q0)), **{s: 0 for s in (*w, *a)}}
-    final = {**dict(zip(q, qf)), **{s: 0 for s in (*w, *a)}}
+    start = {**dict(zip(q, q0, strict=True)), **dict.fromkeys((*w, *a), 0)}
+    final = {**dict(zip(q, qf, strict=True)), **dict.fromkeys((*w, *a), 0)}
     return OptimalControlProblem(
         name=name, time=t, states=[*q, *w, *a], controls=list(j),
-        params=[T, *q0, *qf, *limits], dynamics=[*w, *a, *j],
+        params=[duration, *q0, *qf, *limits], dynamics=[*w, *a, *j],
         running_cost=sum(u ** 2 for u in j) / 2, initial_state=start, final_state=final,
-        final_time=T, path_constraints=constraints)
+        final_time=duration, path_constraints=constraints)
 
 
-def _ends(q, w, a, moving_ends):
+def _ends(
+    q: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
+    w: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
+    a: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
+    moving_ends: bool,
+) -> tuple[dict[sp.Symbol, int | sp.Symbol], dict[sp.Symbol, int | sp.Symbol], list[sp.Symbol]]:
     """Initial and final states, and the parameters they add: rest at ``q0`` and ``qf``,
     or any state at both ends (``w0, a0, wf, af`` too) with ``moving_ends``."""
     n = len(q)
     q0, qf = (sp.symbols(f"{s}1:{n + 1}", real=True) for s in ("q0_", "qf_"))
     if not moving_ends:
-        start = {**dict(zip(q, q0)), **{s: 0 for s in (*w, *a)}}
-        final = {**dict(zip(q, qf)), **{s: 0 for s in (*w, *a)}}
+        start = {**dict(zip(q, q0, strict=True)), **dict.fromkeys((*w, *a), 0)}
+        final = {**dict(zip(q, qf, strict=True)), **dict.fromkeys((*w, *a), 0)}
         return start, final, [*q0, *qf]
     w0, a0, wf, af = (sp.symbols(f"{s}1:{n + 1}", real=True) for s in ("w0_", "a0_", "wf_", "af_"))
-    start = {**dict(zip(q, q0)), **dict(zip(w, w0)), **dict(zip(a, a0))}
-    final = {**dict(zip(q, qf)), **dict(zip(w, wf)), **dict(zip(a, af))}
+    start = {**dict(zip(q, q0, strict=True)), **dict(zip(w, w0, strict=True)), **dict(zip(a, a0, strict=True))}
+    final = {**dict(zip(q, qf, strict=True)), **dict(zip(w, wf, strict=True)), **dict(zip(a, af, strict=True))}
     return start, final, [*q0, *w0, *a0, *qf, *wf, *af]
 
 
-def joint_limits(q, w, *, rates=False, positions=False):
+def joint_limits(
+    q: Sequence[sp.Symbol], w: Sequence[sp.Symbol], *, rates: bool = False, positions: bool = False,
+) -> tuple[list[PathConstraint], list[sp.Symbol]]:
     """Limits on the joint rates and angles: ``(constraints, params)``.
 
     ``rates`` adds ``|w_i| <= w_max_i``, ``positions`` adds ``q_min_i <= q_i
@@ -185,14 +204,17 @@ def joint_limits(q, w, *, rates=False, positions=False):
     return constraints, params
 
 
-def link_origins(links, q):
+def link_origins(
+    links: tuple[Link, Link, Link, Link, Link, Link],
+    q: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
+) -> list[sp.Matrix]:
     """Each link's origin in the base frame at joint angles ``q``, as SymPy 3-vectors."""
-    R, p, out = sp.eye(3), sp.zeros(3, 1), []
-    for link, qi in zip(links, q):
+    rot, p, out = sp.eye(3), sp.zeros(3, 1), []
+    for link, qi in zip(links, q, strict=True):
         ca, sa = _twist(link.alpha)
         c, s = sp.cos(qi), sp.sin(qi)
-        p = p + R * sp.Matrix([link.a * c, link.a * s, link.d])
-        R = R * sp.Matrix([[c, -s * ca, s * sa], [s, c * ca, -c * sa], [0, sa, ca]])
+        p = p + rot * sp.Matrix([link.a * c, link.a * s, link.d])
+        rot = rot * sp.Matrix([[c, -s * ca, s * sa], [s, c * ca, -c * sa], [0, sa, ca]])
         out.append(p)
     return out
 
@@ -201,7 +223,9 @@ def link_origins(links, q):
 # radius). A point is ``(1 - fraction) O_a + fraction O_b`` with ``O_k`` the origin of
 # link ``k`` (``link_origins``, 1-based) and the radius the arm's half-width there, which
 # inflates the obstacle. The elbow, the middle of the forearm, the wrist and the tool.
-SIX_JOINT_BODY = (
+#: ``(name, from joint, to joint, fraction of the way, radius)``.
+BodyPoint = tuple[str, int, int, float | sp.Expr, sp.Expr]
+SIX_JOINT_BODY: tuple[BodyPoint, ...] = (
     ("elbow", 2, 2, 0.0, _R(7, 100)),
     ("forearm", 2, 3, _R(1, 2), _R(6, 100)),
     ("wrist", 3, 3, 0.0, _R(6, 100)),
@@ -210,20 +234,33 @@ SIX_JOINT_BODY = (
 BOX_POWER = 4                 # a box obstacle's superquadric exponent
 
 
-def body_points(links, q, body=SIX_JOINT_BODY):
+def body_points(
+    links: tuple[Link, Link, Link, Link, Link, Link],
+    q: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
+    body: Sequence[BodyPoint] = SIX_JOINT_BODY,
+) -> list[tuple[str, sp.Matrix, sp.Expr]]:
     """``[(name, point, radius)]``: the points of ``body`` at joint angles ``q`` (SymPy).
     With NumPy angles, see :func:`body_points_numeric`."""
-    O = link_origins(links, q)
-    return [(name, (1 - f) * O[a - 1] + f * O[b - 1], r) for name, a, b, f, r in body]
+    o = link_origins(links, q)
+    return [(name, sp.Matrix((1 - f) * o[a - 1] + f * o[b - 1]), r) for name, a, b, f, r in body]
 
 
-def body_points_numeric(links, q, body=SIX_JOINT_BODY):
+def body_points_numeric(
+    links: tuple[Link, Link, Link, Link, Link, Link],
+    q: NDArray[np.float64],
+    body: Sequence[BodyPoint] = SIX_JOINT_BODY,
+) -> NDArray[np.float64]:
     """The points of ``body`` at NumPy joint angles ``q``, an array (points x 3)."""
-    O = [p for _, p in link_frames(links, q)]
-    return np.array([(1 - float(f)) * O[a - 1] + float(f) * O[b - 1] for _, a, b, f, _ in body])
+    o = [p for _, p in link_frames(links, q)]
+    return np.array([(1 - float(f)) * o[a - 1] + float(f) * o[b - 1] for _, a, b, f, _ in body])
 
 
-def obstacle_limits(links, q, kind, body=SIX_JOINT_BODY):
+def obstacle_limits(
+    links: tuple[Link, Link, Link, Link, Link, Link],
+    q: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
+    kind: str,
+    body: Sequence[BodyPoint] = SIX_JOINT_BODY,
+) -> tuple[list[PathConstraint], list[sp.Symbol]]:
     """Keep every point of ``body`` out of one obstacle: ``(constraints, params)``.
 
     ``kind`` is ``"sphere"`` (params ``obs_cx, obs_cy, obs_cz, obs_r``) or ``"box"``,
@@ -241,36 +278,42 @@ def obstacle_limits(links, q, kind, body=SIX_JOINT_BODY):
     they have order 3, like the angle limits of :func:`joint_limits`, and with a
     smooth control law they are touched, never ridden.
     """
-    c = sp.Matrix(sp.symbols("obs_cx obs_cy obs_cz", real=True))
+    centre = sp.symbols("obs_cx obs_cy obs_cz", real=True)
+    c = sp.Matrix(centre)
     if kind == "sphere":
-        R = sp.Symbol("obs_r", positive=True)
-        params = [*c, R]
+        radius = sp.Symbol("obs_r", positive=True)
+        params = [*centre, radius]
+
+        def level(d: sp.Matrix, r: sp.Expr) -> sp.Expr:
+            return 1 - (d.T * d)[0] / (radius + r) ** 2
     elif kind == "box":
         ext = sp.symbols("obs_a obs_b obs_c", positive=True)
         yaw = sp.Symbol("obs_yaw", real=True)
-        params = [*c, *ext, yaw]
-    else:
-        raise ValueError(f"unknown obstacle kind {kind!r}")
-    constraints = []
-    for name, p, r in body_points(links, q, body):
-        d = p - c
-        if kind == "sphere":
-            g = 1 - (d.T * d)[0] / (R + r) ** 2
-        else:
+        params = [*centre, *ext, yaw]
+
+        def level(d: sp.Matrix, r: sp.Expr) -> sp.Expr:
             cy, sy = sp.cos(yaw), sp.sin(yaw)
             local = (cy * d[0] + sy * d[1], -sy * d[0] + cy * d[1], d[2])
-            g = 1 - sum((x / (e + r)) ** BOX_POWER for x, e in zip(local, ext))
-        constraints.append(PathConstraint(g, f"obs_{name}"))
+            return 1 - sp.Add(*((x / (e + r)) ** BOX_POWER for x, e in zip(local, ext, strict=True)))
+    else:
+        raise ValueError(f"unknown obstacle kind {kind!r}")
+    constraints = [PathConstraint(level(p - c, r), f"obs_{name}") for name, p, r in body_points(links, q, body)]
     return constraints, params
 
 
-def obstacle_values(links, q, kind, obs, body=SIX_JOINT_BODY):
+def obstacle_values(
+    links: tuple[Link, Link, Link, Link, Link, Link],
+    q: NDArray[np.float64],
+    kind: str,
+    obs: NDArray[np.float64] | Sequence[float],
+    body: Sequence[BodyPoint] = SIX_JOINT_BODY,
+) -> NDArray[np.float64]:
     """The obstacle limits ``g`` of :func:`obstacle_limits` at NumPy angles: ``q`` is
     (samples x joints), ``obs`` the obstacle's params; returns (samples x points)."""
     q = np.atleast_2d(q)
     radii = np.array([float(r) for *_, r in body])
-    P = np.array([body_points_numeric(links, qi, body) for qi in q])     # samples x points x 3
-    d = P - np.asarray(obs[:3], dtype=float)
+    p = np.array([body_points_numeric(links, qi, body) for qi in q])     # samples x points x 3
+    d = p - np.asarray(obs[:3], dtype=float)
     if kind == "sphere":
         return 1 - (d ** 2).sum(-1) / (obs[3] + radii) ** 2
     a, b, c, yaw = obs[3:7]
@@ -280,8 +323,16 @@ def obstacle_values(links, q, kind, obs, body=SIX_JOINT_BODY):
     return 1 - ((local / ext) ** BOX_POWER).sum(-1)
 
 
-def jerk_limited_arm(links, *, gravity=GRAVITY, name="arm_min_time", moving_ends=False,
-                     rate_limits=False, position_limits=False, obstacle=None):
+def jerk_limited_arm(
+    links: tuple[Link, Link, Link, Link, Link, Link],
+    *,
+    gravity: sp.Expr = GRAVITY,
+    name: str = "arm_min_time",
+    moving_ends: bool = False,
+    rate_limits: bool = False,
+    position_limits: bool = False,
+    obstacle: str | None = None,
+) -> OptimalControlProblem:
     """Rest to rest in minimum time, with bounded jerks and a limit on each joint's torque.
 
     ``min t_f`` subject to ``|j_i| <= j_max_i`` and ``|tau_i| <= tau_max_i``, from rest at
@@ -314,7 +365,7 @@ def jerk_limited_arm(links, *, gravity=GRAVITY, name="arm_min_time", moving_ends
         obs, obs_params = obstacle_limits(links, q, obstacle)
         more, more_params = more + obs, more_params + obs_params
     inertias_positive = all(sp.sympify(m).is_positive is True for link in links for m in link.inertia)
-    certified = {
+    certified: Certified = {
         "mass_matrix_positive_definite": (
             inertias_positive,
             "Lemma A: every link's principal moments of inertia are positive, so the kinetic "
@@ -331,4 +382,4 @@ def jerk_limited_arm(links, *, gravity=GRAVITY, name="arm_min_time", moving_ends
         name=name, time=t, states=[*q, *w, *a], controls=list(j),
         params=[*ends, *j_max, *limits, *more_params], dynamics=[*w, *a, *j], running_cost=1,
         initial_state=start, final_state=final, path_constraints=constraints + more,
-        control_sets=[Box(u, -m, m) for u, m in zip(j, j_max)], certified=certified)
+        control_sets=[Box(u, -m, m) for u, m in zip(j, j_max, strict=True)], certified=certified)

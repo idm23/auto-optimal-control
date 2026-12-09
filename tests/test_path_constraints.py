@@ -8,6 +8,8 @@ grows.
 """
 
 import warnings
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import pytest
@@ -15,8 +17,13 @@ import sympy as sp
 
 from auto_optimal_control.pontryagin import constraint_derivatives, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
-from auto_optimal_control.shooting import (ShootingError, SingleShooting,
-                                           parameter_continuation)
+from auto_optimal_control.shooting import ShootingError, SingleShooting, parameter_continuation
+
+if TYPE_CHECKING:
+    from auto_optimal_control.build import Kernels
+    from auto_optimal_control.numeric import NumericSystem
+    from auto_optimal_control.pontryagin import PontryaginSystem
+    from auto_optimal_control.shooting import ShootingSolution
 
 # An extremal near rho = 2e4 at l = 0.2 (touch regime), found by continuation.
 # With the penalty off the flow overshoots, so g has a peak and a trough
@@ -26,27 +33,27 @@ TOUCH_P = np.array([0.2, 19952.62314968879])
 TOUCH_Z0 = np.array([0.0, 1.0, 4.499634128106173, 3.1182084032267263])
 
 
-def touch_cost(ell):
+def touch_cost(ell: float) -> float:
     """Exact cost for 1/6 <= l <= 1/4: the cubic from (0, 1) to (l, 0) at t = 1/2, mirrored."""
     a, b = -4 + 12 * ell, 4 - 16 * ell        # x = t + a t^2 + b t^3 on [0, 1/2]
-    c0, c1, T = 2 * a, 6 * b, 0.5              # u = c0 + c1 t
-    return 2 * 0.5 * (c0 ** 2 * T + c0 * c1 * T ** 2 + c1 ** 2 * T ** 3 / 3)
+    c0, c1, duration = 2 * a, 6 * b, 0.5              # u = c0 + c1 t
+    return 2 * 0.5 * (c0 ** 2 * duration + c0 * c1 * duration ** 2 + c1 ** 2 * duration ** 3 / 3)
 
 
 @pytest.fixture(scope="module")
-def bd(compiled):
+def bd(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
     return compiled["bryson_denham"][2]
 
 
 @pytest.fixture(scope="module")
-def bd_start(bd):
+def bd_start(bd: "Kernels") -> "ShootingSolution":
     """The rho = 1 solution at l = 0.2."""
     return SingleShooting(bd, [0.2, 1.0]).solve([0, 2.0, 0, 0])
 
 
 # --- order ---------------------------------------------------------------------------------------
 
-def jerk_chain(*constraints):
+def jerk_chain(*constraints: Callable[[sp.Symbol, sp.Symbol, sp.Symbol], sp.Expr]) -> OptimalControlProblem:
     t, p, v, a, j = sp.symbols("t p v a j", real=True)
     exprs = [c(p, v, a) for c in constraints]
     return OptimalControlProblem(
@@ -56,7 +63,7 @@ def jerk_chain(*constraints):
         path_constraints=exprs)
 
 
-def test_order_is_the_number_of_derivatives_until_a_control_appears():
+def test_order_is_the_number_of_derivatives_until_a_control_appears() -> None:
     prob = jerk_chain(lambda p, v, a: a - 1, lambda p, v, a: v - 2, lambda p, v, a: p - 3)
     orders = [len(constraint_derivatives(prob, c.expr)) - 1 for c in prob.path_constraints]
     assert orders == [1, 2, 3]
@@ -67,26 +74,26 @@ def test_order_is_the_number_of_derivatives_until_a_control_appears():
     assert [c.name for c in pmp.path_constraints] == ["g0", "g1", "g2"]
 
 
-def test_planet_avoidance_is_order_two():
+def test_planet_avoidance_is_order_two() -> None:
     t, x, y, vx, vy, ux, uy = sp.symbols("t x y vx vy ux uy", real=True)
-    R = sp.Symbol("R", positive=True)
+    radius = sp.Symbol("R", positive=True)
     prob = OptimalControlProblem(
-        name="flyby", time=t, states=[x, y, vx, vy], controls=[ux, uy], params=[R],
+        name="flyby", time=t, states=[x, y, vx, vy], controls=[ux, uy], params=[radius],
         dynamics=[vx, vy, ux, uy], running_cost=(ux ** 2 + uy ** 2) / 2,
         initial_state=[-3, 0.5, 1, 0], final_state={x: 3, y: 0.5, vx: 1, vy: 0}, final_time=6,
-        path_constraints=[PathConstraint(R ** 2 - x ** 2 - y ** 2, "surface")])
+        path_constraints=[PathConstraint(radius ** 2 - x ** 2 - y ** 2, "surface")])
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         pmp = derive(prob)
     assert pmp.path_constraints[0].order == 2
 
 
-def test_bryson_denham_is_order_two(compiled):
+def test_bryson_denham_is_order_two(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
     c = compiled["bryson_denham"][0].path_constraints[0]
     assert (c.name, c.order) == ("x_max", 2)
 
 
-def test_constraint_no_control_can_reach_raises():
+def test_constraint_no_control_can_reach_raises() -> None:
     t, x, y, u = sp.symbols("t x y u", real=True)
     prob = OptimalControlProblem(
         name="drift", time=t, states=[x, y], controls=[u], dynamics=[1, u],
@@ -95,11 +102,11 @@ def test_constraint_no_control_can_reach_raises():
         derive(prob)
 
 
-def test_validation():
+def test_validation() -> None:
     t, x, u = sp.symbols("t x u", real=True)
     k = sp.Symbol("k", positive=True)
-    base = dict(name="v", time=t, states=[x], controls=[u], dynamics=[u], running_cost=u ** 2,
-                initial_state=[0], final_time=1, params=[k])
+    base = {"name": "v", "time": t, "states": [x], "controls": [u], "dynamics": [u], "running_cost": u ** 2,
+            "initial_state": [0], "final_time": 1, "params": [k]}
     with pytest.raises(ValueError, match="unique"):
         OptimalControlProblem(**base, path_constraints=[PathConstraint(x - 1, "a"),
                                                          PathConstraint(-x - 1, "a")])
@@ -111,7 +118,9 @@ def test_validation():
 
 # --- penalty and crossings ---------------------------------------------------------------------
 
-def test_monitor_constraint_leaves_the_dynamics_alone(compiled):
+def test_monitor_constraint_leaves_the_dynamics_alone(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """Without a penalty, a constraint is only watched: crossings are reported
     and the extremal is the unconstrained one (here, the l = 0.2 overshoot)."""
     t, x, v, u = sp.symbols("t x v u", real=True)
@@ -130,18 +139,27 @@ def test_monitor_constraint_leaves_the_dynamics_alone(compiled):
     assert sol.max_violation == pytest.approx(0.05, rel=1e-6)
 
 
-def test_every_run_sees_the_same_crossings(bd):
+class Outputs(TypedDict, total=False):
+    """What a run carries besides the flow."""
+
+    stm: bool
+    cost: bool
+    param_sensitivity: bool
+
+
+def test_every_run_sees_the_same_crossings(bd: "Kernels") -> None:
     """The residual, cost, STM and fine-step runs of one extremal agree on the
     crossings, so Newton's residual and Jacobian describe the same dynamics."""
     ref = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, max_step=1e-3)["constraint_times"]
     assert ref.size == 2
-    for kw in (dict(), dict(cost=True), dict(stm=True), dict(stm=True, cost=True),
-               dict(stm=True, param_sensitivity=True)):
+    runs: list[Outputs] = [{}, {"cost": True}, {"stm": True}, {"stm": True, "cost": True},
+                           {"stm": True, "param_sensitivity": True}]
+    for kw in runs:
         r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, **kw)
         np.testing.assert_allclose(r["constraint_times"], ref, rtol=1e-9, err_msg=str(kw))
 
 
-def test_stm_matches_finite_differences_across_crossings(bd):
+def test_stm_matches_finite_differences_across_crossings(bd: "Kernels") -> None:
     r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=True)
     h = 1e-7
     fd = np.empty((4, 4))
@@ -150,10 +168,12 @@ def test_stm_matches_finite_differences_across_crossings(bd):
         dz[j] = h
         fd[:, j] = (bd.propagate(0, TOUCH_Z0 + dz, 1.0, TOUCH_P)["z"]
                     - bd.propagate(0, TOUCH_Z0 - dz, 1.0, TOUCH_P)["z"]) / (2 * h)
-    np.testing.assert_allclose(r["stm"], fd, rtol=1e-5, atol=1e-6 * np.abs(fd).max())
+    stm = r["stm"]
+    assert stm is not None
+    np.testing.assert_allclose(stm, fd, rtol=1e-5, atol=1e-6 * np.abs(fd).max())
 
 
-def test_endpoint_only_detection_misses_the_overshoot(bd):
+def test_endpoint_only_detection_misses_the_overshoot(bd: "Kernels") -> None:
     """Why interior detection is on by default with path constraints: the STM
     run's long step holds both zeros of dg/dt, so with only endpoint tests
     neither the peak guard nor the constraint fires."""
@@ -161,7 +181,7 @@ def test_endpoint_only_detection_misses_the_overshoot(bd):
     assert r["constraint_times"].size == 0
 
 
-def test_touch_point_continuation_converges(bd, bd_start):
+def test_touch_point_continuation_converges(bd: "Kernels", bd_start: "ShootingSolution") -> None:
     """l = 0.2: the penalty solution tends to the touch at t = 1/2, cost 2.24.
     This continuation used to stall at rho ~ 2.4e4."""
     path = parameter_continuation(bd, [0.2, 1.0], "rho", np.logspace(0, 7, 29), bd_start.v)
@@ -170,26 +190,30 @@ def test_touch_point_continuation_converges(bd, bd_start):
     r = bd.propagate(0, sol.z0, 1.0, [0.2, rho], cost=True)
     exact = touch_cost(0.2)
     assert exact == pytest.approx(2.24)
-    assert exact - 1e-3 < r["cost"] < exact
+    cost = r["cost"]
+    assert cost is not None
+    assert exact - 1e-3 < cost < exact
     np.testing.assert_allclose(r["constraint_times"], [0.5, 0.5], atol=0.02)
     assert sol.max_violation < 1e-4
 
 
-def test_boundary_arc_continuation_approaches_closed_form(bd):
+def test_boundary_arc_continuation_approaches_closed_form(bd: "Kernels") -> None:
     """l = 0.1: the limit is ridden on [0.3, 0.7] with cost 4 / (9 l)."""
     ell = 0.1
     v = SingleShooting(bd, [ell, 1.0]).solve([0, 2.0, 0, 0]).v
     path = parameter_continuation(bd, [ell, 1.0], "rho", np.logspace(0, 5, 21), v,
-                                  solve_options=dict(tol=1e-8))
+                                  solve_options={"tol": 1e-8})
     rho, sol = path[-1]
     r = bd.propagate(0, sol.z0, 1.0, [ell, rho], cost=True)
     exact = 4 / (9 * ell)
-    assert exact * 0.99 < r["cost"] < exact
+    cost = r["cost"]
+    assert cost is not None
+    assert exact * 0.99 < cost < exact
     c = r["constraint_times"]
     assert c.size >= 2 and c[0] < 0.3 and c[-1] > 0.7     # the soft limit spreads the arc
 
 
-def test_trajectory_reports_g_and_crossings(bd):
+def test_trajectory_reports_g_and_crossings(bd: "Kernels") -> None:
     tr = bd.trajectory(0, TOUCH_Z0, 1.0, TOUCH_P, n_points=2001)
     r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P)
     np.testing.assert_allclose(tr["constraint_times"], r["constraint_times"], rtol=1e-9)
@@ -200,7 +224,7 @@ def test_trajectory_reports_g_and_crossings(bd):
 
 # --- termination -------------------------------------------------------------------------------
 
-def test_terminate_stops_at_the_first_violation(bd, bd_start):
+def test_terminate_stops_at_the_first_violation(bd: "Kernels", bd_start: "ShootingSolution") -> None:
     z0 = bd_start.z0
     p = [0.2, 1.0]
     full = bd.propagate(0, z0, 1.0, p)
@@ -219,14 +243,14 @@ def test_terminate_stops_at_the_first_violation(bd, bd_start):
     np.testing.assert_allclose(batch["t"], entry, rtol=1e-12)
 
 
-def test_terminate_on_an_already_violated_start(bd):
+def test_terminate_on_an_already_violated_start(bd: "Kernels") -> None:
     z0 = np.array([0.3, 1.0, 0.0, 0.0])          # x = 0.3 > l = 0.2
     r = bd.propagate(0, z0, 1.0, [0.2, 1.0], terminate=True)
     assert r["status"] == bd.module.STATUS_VIOLATED and r["t"] == 0.0
     np.testing.assert_array_equal(r["z"], z0)
 
 
-def test_shooting_with_terminate_rejects_violating_guesses(bd, bd_start):
+def test_shooting_with_terminate_rejects_violating_guesses(bd: "Kernels", bd_start: "ShootingSolution") -> None:
     shoot = SingleShooting(bd, [0.2, 1.0], terminate=True)
     with pytest.raises(ShootingError):
         shoot.residual(bd_start.v)

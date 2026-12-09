@@ -45,14 +45,21 @@ simplify the same way.
 
 import itertools
 import warnings
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import sympy as sp
+from hybrid_variational_compiler import Graph, Outlined, Unsupported
+from numpy.typing import NDArray
 
+from auto_optimal_control.expressions import as_expr, substitute
 from auto_optimal_control.functions import greater, lesser
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
-from hybrid_variational_compiler import Graph, Outlined, Unsupported
+
+if TYPE_CHECKING:
+    from auto_optimal_control.functions import Greater, Lesser
 
 
 @dataclass(frozen=True)
@@ -83,9 +90,9 @@ class SingularArc:
     """
 
     control: sp.Symbol
-    derivatives: tuple
-    law: dict
-    dynamics: tuple
+    derivatives: tuple[sp.Expr, ...]
+    law: dict[sp.Symbol, sp.Expr]
+    dynamics: tuple[sp.Expr, ...]
     hamiltonian: sp.Expr
     running_cost: sp.Expr
     legendre_clebsch: sp.Expr
@@ -93,9 +100,9 @@ class SingularArc:
     upper: sp.Expr
 
     @property
-    def junction(self):
+    def junction(self) -> tuple[sp.Expr, sp.Expr]:
         """``(S, S')``: zero at the entry of the arc."""
-        return self.derivatives[:2]
+        return self.derivatives[0], self.derivatives[1]
 
 
 @dataclass(frozen=True)
@@ -113,14 +120,15 @@ class StateConstraint:
     name: str
     expr: sp.Expr
     order: int
-    derivatives: tuple
-    penalty: sp.Expr
-    boundary: object = None        # BoundaryArc, or None if exact arcs are not supported
+    derivatives: tuple[sp.Expr, ...]
+    penalty: sp.Expr | None
+    #: BoundaryArc, or None if exact arcs are not supported.
+    boundary: "BoundaryArc | _RiddenAtRunTime | None" = None
     unsupported: str = ""          # why not, when boundary is None
-    barrier: sp.Expr = None
+    barrier: sp.Expr | None = None
 
     @property
-    def tangency(self):
+    def tangency(self) -> tuple[sp.Expr, ...]:
         """``N = (g, ..., g^(order-1))``: zero at the entry of a boundary arc."""
         return self.derivatives[:self.order]
 
@@ -153,14 +161,14 @@ class BoundaryArc:
     ``constraints`` lists the limits and ``multipliers`` their ``mu_i``.
     """
 
-    control: dict
+    control: dict[sp.Symbol, sp.Expr]
     multiplier: sp.Expr
-    dynamics: tuple
+    dynamics: tuple[sp.Expr, ...]
     hamiltonian: sp.Expr
     running_cost: sp.Expr
-    bounds: dict = None
-    constraints: tuple = ()        # for an arc riding several limits: their indices
-    multipliers: tuple = ()        # and one mu per limit (``multiplier`` is the first)
+    bounds: dict[sp.Symbol, tuple[sp.Expr, sp.Expr]] | None = None
+    constraints: tuple[int, ...] = ()        # for an arc riding several limits: their indices
+    multipliers: tuple[sp.Expr, ...] = ()        # and one mu per limit (``multiplier`` is the first)
 
 
 @dataclass(frozen=True)
@@ -181,17 +189,17 @@ class BoundaryConditions:
 
     t0: sp.Expr
     tf: sp.Expr
-    x0: tuple
-    lam0: tuple
-    xf: tuple
-    lamf: tuple
-    nu: tuple
-    unknowns: tuple
-    residuals: tuple
-    initial: tuple
-    terminal: tuple
-    transversality: tuple
-    hamiltonian: tuple
+    x0: tuple[sp.Symbol, ...]
+    lam0: tuple[sp.Symbol, ...]
+    xf: tuple[sp.Symbol, ...]
+    lamf: tuple[sp.Symbol, ...]
+    nu: tuple[sp.Symbol, ...]
+    unknowns: tuple[sp.Symbol, ...]
+    residuals: tuple[sp.Expr, ...]
+    initial: tuple[sp.Expr, ...]
+    terminal: tuple[sp.Expr, ...]
+    transversality: tuple[sp.Expr, ...]
+    hamiltonian: tuple[sp.Expr, ...]
 
 
 @dataclass(frozen=True)
@@ -207,10 +215,10 @@ class RidingSystem:
     """
 
     tape: Graph
-    roots: tuple
-    root_of: tuple
-    sign_of: tuple
-    orders: tuple = ()             # per root: the order of its limits (1 when empty)
+    roots: tuple[int, ...]
+    root_of: tuple[int, ...]
+    sign_of: tuple[int, ...]
+    orders: tuple[int, ...] = ()   # per root: the order of its limits (1 when empty)
 
 
 class _RiddenAtRunTime:
@@ -227,55 +235,56 @@ class PontryaginSystem:
 
     problem: OptimalControlProblem
     time: sp.Symbol
-    states: tuple
-    costates: tuple
-    controls: tuple
-    params: tuple
+    states: tuple[sp.Symbol, ...]
+    costates: tuple[sp.Symbol, ...]
+    controls: tuple[sp.Symbol, ...]
+    params: tuple[sp.Symbol, ...]
     hamiltonian_full: sp.Expr      # H(t, x, lambda, u, p), controls left symbolic
-    control_law: dict              # control -> u*(t, x, lambda, p)
-    switching_functions: tuple     # SwitchingFunction per bang-bang control
+    control_law: dict[sp.Symbol, sp.Expr]                   # control -> u*(t, x, lambda, p)
+    switching_functions: "tuple[SwitchingFunction, ...]"    # per bang-bang control
     hamiltonian: sp.Expr           # H at u*
     running_cost: sp.Expr          # L at u*
-    state_dynamics: tuple          # x' at u*
-    costate_dynamics: tuple        # lambda' at u*
+    state_dynamics: tuple[sp.Expr, ...]        # x' at u*
+    costate_dynamics: tuple[sp.Expr, ...]      # lambda' at u*
     boundary: BoundaryConditions
-    path_constraints: tuple = ()   # StateConstraint per path constraint
+    path_constraints: "tuple[StateConstraint, ...]" = ()   # per path constraint
     penalty: sp.Expr = sp.S.Zero   # sum of the exterior penalties, part of L and H above
     barrier: sp.Expr = sp.S.Zero   # sum of the interior penalties, part of L and H above
-    singular_arcs: tuple = ()      # per switching function: SingularArc, or None
-    singular_unsupported: tuple = ()   # per switching function: why not, when None
-    boundary_sets: tuple = ()      # ((constraint indices, BoundaryArc), ...): limits ridden at once
-    riding: object = None          # RidingSystem: boundary arcs solved at run time, or None
+    singular_arcs: tuple["SingularArc | None", ...] = ()      # per switching function: SingularArc, or None
+    singular_unsupported: tuple[str, ...] = ()   # per switching function: why not, when None
+    #: ``((constraint indices, BoundaryArc), ...)``: limits ridden at once.
+    boundary_sets: tuple[tuple[tuple[int, ...], "BoundaryArc | None"], ...] = ()
+    riding: "RidingSystem | None" = None          # RidingSystem: boundary arcs solved at run time, or None
 
     @property
-    def z(self):
+    def z(self) -> tuple[sp.Symbol, ...]:
         return self.states + self.costates
 
     @property
-    def dynamics(self):
+    def dynamics(self) -> tuple[sp.Expr, ...]:
         """``z' = F(t, z, p)``."""
         return self.state_dynamics + self.costate_dynamics
 
     @property
-    def is_autonomous(self):
+    def is_autonomous(self) -> bool:
         """True if ``H`` does not depend on time, so it is constant along extremals."""
         return self.time not in self.hamiltonian.free_symbols
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (f"<PontryaginSystem for {self.problem!r}: "
                 f"{len(self.switching_functions)} switching functions, "
                 f"{len(self.path_constraints)} path constraints, "
                 f"{len(self.boundary.unknowns)} shooting unknowns>")
 
 
-def _new_symbol(name, taken, **assumptions):
+def _new_symbol(name: str, taken: set[str], **assumptions: bool) -> sp.Symbol:
     if name in taken:
         raise ValueError(f"cannot create symbol {name!r}: a problem symbol already uses that name")
     taken.add(name)
     return sp.Symbol(name, **assumptions)
 
 
-def _is_zero(expr):
+def _is_zero(expr: sp.Expr) -> bool:
     return sp.simplify(expr) == 0
 
 
@@ -288,15 +297,15 @@ def _is_zero(expr):
 SIMPLIFY_LIMIT_OPS = 400
 
 
-def _simplified(expr):
+def _simplified(expr: sp.Expr) -> sp.Expr:
     """``simplify(expr)``, or ``expr`` as it is above :data:`SIMPLIFY_LIMIT_OPS`."""
     if sp.count_ops(expr) > SIMPLIFY_LIMIT_OPS:
         return expr
     return sp.simplify(expr)
 
 
-def _eliminate_unit_vector(H, cs):
-    b = [sp.diff(H, u) for u in cs.controls]
+def _eliminate_unit_vector(h: sp.Expr, cs: UnitVector) -> tuple[dict[sp.Symbol, sp.Expr], sp.Expr]:
+    b = [sp.diff(h, u) for u in cs.controls]
     for bi in b:
         for u in cs.controls:
             if not _is_zero(sp.diff(bi, u)):
@@ -310,19 +319,19 @@ def _eliminate_unit_vector(H, cs):
     norm = sp.sqrt(sp.factor(sp.Add(*[bi ** 2 for bi in b])))
     raw = [-bi / norm for bi in b]
     if all(sp.count_ops(e) <= SIMPLIFY_LIMIT_OPS for e in raw):
-        law = {u: sp.simplify(e) for u, e in zip(cs.controls, raw)}
+        law = {u: sp.simplify(e) for u, e in zip(cs.controls, raw, strict=True)}
     else:
         common = _common_nonnegative_factor(b)
         b_dir = [sp.factor_terms(bi) / common for bi in b]
         unit_norm = sp.sqrt(sp.factor(sp.Add(*[bi ** 2 for bi in b_dir])))
         norm = common * unit_norm
-        law = {u: _simplified(-bi / unit_norm) for u, bi in zip(cs.controls, b_dir)}
+        law = {u: _simplified(-bi / unit_norm) for u, bi in zip(cs.controls, b_dir, strict=True)}
     # H is linear in u, so H(u*) = H(0) + b . u* = H(0) - ||b||.
-    H_star = H.subs({u: 0 for u in cs.controls}) - norm
-    return law, H_star
+    h_star = h.subs(dict.fromkeys(cs.controls, 0)) - norm
+    return law, h_star
 
 
-def _common_nonnegative_factor(exprs):
+def _common_nonnegative_factor(exprs: Sequence[sp.Expr]) -> sp.Expr:
     """The product of the factors, known to be nonnegative, that every nonzero one of
     ``exprs`` has once its common terms are taken out (``factor_terms``)."""
     common = None
@@ -340,16 +349,16 @@ def _common_nonnegative_factor(exprs):
     return sp.Mul(*[x ** n for x, n in (common or {}).items()])
 
 
-def _eliminate_box(H, cs):
+def _eliminate_box(h: sp.Expr, cs: Box) -> tuple[dict[sp.Symbol, sp.Expr], SwitchingFunction | None]:
     u = cs.control
-    d1 = sp.diff(H, u)
+    d1 = sp.diff(h, u)
     d2 = _simplified(sp.diff(d1, u))
     if d2 == 0:
         if not (cs.lower.is_finite and cs.upper.is_finite):
             raise ValueError(f"H is linear in {u}: both of its bounds must be finite")
-        S = _simplified(d1)
-        law = sp.Piecewise((cs.upper, S < 0), (cs.lower, True))
-        return {u: law}, SwitchingFunction(u, S, cs.lower, cs.upper)
+        s = _simplified(d1)
+        law = sp.Piecewise((cs.upper, s < 0), (cs.lower, True))
+        return {u: law}, SwitchingFunction(u, s, cs.lower, cs.upper)
     if not _is_zero(sp.diff(d2, u)):
         raise NotImplementedError(f"H is neither linear nor quadratic in the bounded control {u}")
     if d2.is_positive is not True:
@@ -357,12 +366,9 @@ def _eliminate_box(H, cs):
             f"cannot show d2H/d{u}2 = {d2} is positive. Declare the symbols it depends on "
             f"with positive=True if it is (a negative value means H has no minimum in {u})")
     u_free = u - d1 / d2
-    if sp.count_ops(u_free) > SIMPLIFY_LIMIT_OPS:
-        # Past simplify(), u would stay in its own law: d1 is linear in u, so the
-        # minimizer is -d1(u = 0) / d2 exactly.
-        u_free = -d1.subs(u, 0) / d2
-    else:
-        u_free = sp.simplify(u_free)
+    # Past simplify(), u would stay in its own law: d1 is linear in u, so the minimizer
+    # is -d1(u = 0) / d2 exactly.
+    u_free = -d1.subs(u, 0) / d2 if sp.count_ops(u_free) > SIMPLIFY_LIMIT_OPS else sp.simplify(u_free)
     law = u_free
     # Evaluating Max and Min compares their arguments (factor_terms on each), which on
     # a large law (a regularized throttle under J2) ran for over an hour: built as
@@ -375,18 +381,18 @@ def _eliminate_box(H, cs):
     return {u: law}, None
 
 
-def _positive_definite(M):
-    if M.shape == (1, 1):
-        return M[0, 0].is_positive
-    return M.is_positive_definite
+def _positive_definite(m: sp.MatrixBase) -> bool | None:
+    if m.shape == (1, 1):
+        return m[0, 0].is_positive
+    return m.is_positive_definite
 
 
-def _eliminate_unconstrained(H, controls):
-    eqs = [sp.diff(H, u) for u in controls]
+def _eliminate_unconstrained(h: sp.Expr, controls: Sequence[sp.Symbol]) -> dict[sp.Symbol, sp.Expr]:
+    eqs = [sp.diff(h, u) for u in controls]
     solutions = sp.solve(eqs, controls, dict=True)
     if not solutions:
         raise ValueError(f"dH/du = 0 has no closed-form solution for {controls}")
-    hessian = sp.hessian(H, controls)
+    hessian = sp.hessian(h, controls)
     graded = []
     for sol in solutions:
         if set(sol) != set(controls):
@@ -404,7 +410,7 @@ def _eliminate_unconstrained(H, controls):
         "For a direction, use a UnitVector control set; for bounds, a Box.")
 
 
-def _resolve(law, controls):
+def _resolve(law: Mapping[sp.Symbol, sp.Expr], controls: Sequence[sp.Symbol]) -> dict[sp.Symbol, sp.Expr]:
     """Substitute laws into each other until no control symbol remains."""
     resolved = dict(law)
     for _ in range(len(controls) + 1):
@@ -412,7 +418,7 @@ def _resolve(law, controls):
         for u, expr in resolved.items():
             if not expr.free_symbols & resolved.keys():
                 continue          # subs() would only walk it: minutes on an orbit's law
-            new = expr.subs(resolved)
+            new = substitute(expr, resolved)
             if new != expr:
                 resolved[u] = new
                 changed = True
@@ -425,7 +431,9 @@ def _resolve(law, controls):
     return resolved
 
 
-def _control_law(problem, H):
+def _control_law(
+    problem: OptimalControlProblem, h: sp.Expr,
+) -> tuple[dict[sp.Symbol, sp.Expr], tuple[SwitchingFunction, ...], sp.Expr]:
     in_set = set()
     boxes, vectors = [], []
     for cs in problem.control_sets:
@@ -444,58 +452,65 @@ def _control_law(problem, H):
     unsigned = {d: u for u, d in signed.items()}
 
     law, switching = {}, []
-    Hs = H.subs(signed)
+    h_s = h.subs(signed)
     for cs in vectors:
-        part, Hs = _eliminate_unit_vector(Hs, cs)
+        part, h_s = _eliminate_unit_vector(h_s, cs)
         law.update({u: e.subs(unsigned) for u, e in part.items()})
-    Hs = Hs.subs(unsigned)
+    h_s = h_s.subs(unsigned)
     for cs in boxes:
-        part, sw = _eliminate_box(Hs, cs)
+        part, sw = _eliminate_box(h_s, cs)
         law.update(part)
         if sw is not None:
             switching.append(sw)
-        Hs = Hs.subs(part)
+        h_s = substitute(h_s, part)
     if free:
-        part = _eliminate_unconstrained(Hs, free)
+        part = _eliminate_unconstrained(h_s, free)
         law.update(part)
-        Hs = Hs.subs(part)
+        h_s = substitute(h_s, part)
 
     law = _resolve(law, problem.controls)
     # Switching functions may still contain controls of other sets.
     switching = [SwitchingFunction(sw.control, _simplified(sw.expr.subs(law)), sw.lower, sw.upper)
                  for sw in switching]
-    return {u: law[u] for u in problem.controls}, tuple(switching), _simplified(Hs)
+    return {u: law[u] for u in problem.controls}, tuple(switching), _simplified(h_s)
 
 
-def _boundary_conditions(problem, H_star, costates, taken):
+def _boundary_conditions(
+    problem: OptimalControlProblem, h_star: sp.Expr, costates: Sequence[sp.Symbol], taken: set[str],
+) -> BoundaryConditions:
     x = problem.states
     t = problem.time
     x0 = tuple(_new_symbol(f"{s.name}(t_0)", taken, real=True) for s in x)
     xf = tuple(_new_symbol(f"{s.name}(t_f)", taken, real=True) for s in x)
-    lam0 = tuple(_new_symbol(f"{l.name}(t_0)", taken, real=True) for l in costates)
-    lamf = tuple(_new_symbol(f"{l.name}(t_f)", taken, real=True) for l in costates)
+    lam0 = tuple(_new_symbol(f"{lam_k.name}(t_0)", taken, real=True) for lam_k in costates)
+    lamf = tuple(_new_symbol(f"{lam_k.name}(t_f)", taken, real=True) for lam_k in costates)
     nu = tuple(_new_symbol(f"nu_{k}", taken, real=True)
                for k in range(len(problem.terminal_constraints)))
     t0 = problem.initial_time
-    tf = _new_symbol("t_f", taken, real=True) if problem.free_final_time else problem.final_time
+    tf = problem.final_time if problem.final_time is not None else _new_symbol("t_f", taken, real=True)
 
-    at_final = dict(zip(x, xf))
-    phi = problem.terminal_cost + sp.Add(*[n * c for n, c in zip(nu, problem.terminal_constraints)])
+    at_final = dict(zip(x, xf, strict=True))
+    phi = problem.terminal_cost + sp.Add(*[n * c for n, c in zip(nu, problem.terminal_constraints, strict=True)])
 
     initial = []
-    for s, s0, l0 in zip(x, x0, lam0):
+    for s, s0, l0 in zip(x, x0, lam0, strict=True):
         if s in problem.initial_state:
             initial.append(s0 - problem.initial_state[s].subs(t, t0))
         else:
             initial.append(l0)
-    terminal = [c.subs(at_final).subs(t, tf) for c in problem.terminal_constraints]
-    transversality = [lf - sp.diff(phi, s).subs(at_final).subs(t, tf) for s, lf in zip(x, lamf)]
+    terminal = [substitute(substitute(c, at_final), {t: tf}) for c in problem.terminal_constraints]
+    transversality = [lf - substitute(substitute(sp.diff(phi, s), at_final), {t: tf})
+                      for s, lf in zip(x, lamf, strict=True)]
     hamiltonian = []
     if problem.free_final_time:
-        H_f = H_star.subs({**at_final, **dict(zip(costates, lamf))}).subs(t, tf)
-        hamiltonian.append(H_f + sp.diff(phi, t).subs(at_final).subs(t, tf))
+        h_f = substitute(h_star.subs({**at_final, **dict(zip(costates, lamf, strict=True))}), {t: tf})
+        hamiltonian.append(h_f + substitute(substitute(sp.diff(phi, t), at_final), {t: tf}))
 
-    unknowns = x0 + lam0 + nu + ((tf,) if problem.free_final_time else ())
+    free_tf: tuple[sp.Symbol, ...] = ()
+    if problem.free_final_time:
+        assert isinstance(tf, sp.Symbol), "a free final time is a symbol"
+        free_tf = (tf,)
+    unknowns = x0 + lam0 + nu + free_tf
     residuals = tuple(initial + terminal + transversality + hamiltonian)
     assert len(residuals) == len(unknowns)
     return BoundaryConditions(
@@ -508,7 +523,7 @@ def _boundary_conditions(problem, H_star, costates, taken):
 MAX_CONSTRAINT_ORDER = 8
 
 
-def constraint_derivatives(problem, expr):
+def constraint_derivatives(problem: OptimalControlProblem, expr: sp.Expr) -> tuple[sp.Expr, ...]:
     """``(g, g', ..., g^(q))`` along the dynamics, stopping at the first that involves a control.
 
     Each derivative is ``dg/dt + dg/dx . f(t, x, u, p)`` with the controls
@@ -521,7 +536,7 @@ def constraint_derivatives(problem, expr):
     derivatives = [g]
     for _ in range(MAX_CONSTRAINT_ORDER):
         g = sp.diff(g, t) + sp.Add(*[sp.diff(g, x) * f for x, f in
-                                     zip(problem.states, problem.dynamics)])
+                                     zip(problem.states, problem.dynamics, strict=True)])
         if not g.has(Outlined):
             g = sp.simplify(g)
         derivatives.append(g)
@@ -545,33 +560,35 @@ BARRIER_POWER = 2
 SIMPLIFY_MAX_OPS = 40
 
 
-def _tidy(expr):
+def _tidy(expr: sp.Expr) -> sp.Expr:
     """``simplify(expr)`` when it is small, else ``expr`` as it is."""
     if sp.count_ops(expr) <= SIMPLIFY_MAX_OPS:
         return sp.simplify(expr)
     return expr
 
 
-def _solve_linear(eqs, unknowns):
+def _solve_linear(eqs: Sequence[sp.Expr], unknowns: Sequence[sp.Symbol]) -> dict[sp.Symbol, sp.Expr] | None:
     """The unique solution of equations linear in ``unknowns``, or None.
 
     None when they are not linear (the caller falls back to ``sp.solve``) or
     have no unique solution.
     """
     try:
-        A, b = sp.linear_eq_to_matrix(eqs, unknowns)
-    except (sp.polys.polyerrors.PolyNonlinearError, ValueError):
+        a, b = sp.linear_eq_to_matrix(eqs, unknowns)
+    except ValueError:                # sympy's NonlinearError is one
         return None
-    if A.shape[0] != A.shape[1]:
+    if a.shape[0] != a.shape[1]:
         return None
-    det = sp.cancel(A.det())
+    det = sp.cancel(a.det())
     if det == 0:
         return None
-    x = A.LUsolve(b)
-    return dict(zip(unknowns, x))
+    x = a.LUsolve(b)
+    return dict(zip(unknowns, x, strict=True))
 
 
-def _boundary_arc(problem, H, costates, derivatives):
+def _boundary_arc(
+    problem: OptimalControlProblem, h: sp.Expr, costates: Sequence[sp.Symbol], derivatives: Sequence[sp.Expr],
+) -> tuple[BoundaryArc | None, str]:
     """The :class:`BoundaryArc` of a constraint with ``g^(q) = derivatives[-1]``,
     or ``(None, reason)``."""
     order = len(derivatives) - 1
@@ -582,13 +599,15 @@ def _boundary_arc(problem, H, costates, derivatives):
     if any(problem.time in e.free_symbols for e in derivatives[:order]):
         # At the entry H then jumps by pi . dN/dt, which shooting does not model.
         return None, "g, ..., g^(q-1) depend on time: exact arcs need a time-invariant limit"
-    arc = _riding(problem, H, [derivatives[-1]])
+    arc = _riding(problem, h, [derivatives[-1]])
     if arc is None:
         return None, "g^(q) = 0 and dH/du + mu dg^(q)/du = 0 have no unique solution for u, mu"
     return arc, ""
 
 
-def _riding(problem, H, gqs, constraints=()):
+def _riding(
+    problem: OptimalControlProblem, h: sp.Expr, gqs: Sequence[sp.Expr], constraints: tuple[int, ...] = (),
+) -> BoundaryArc | None:
     """The :class:`BoundaryArc` that rides every limit whose top derivative is in
     ``gqs`` at once, or None when the controls and multipliers are not unique.
 
@@ -596,7 +615,7 @@ def _riding(problem, H, gqs, constraints=()):
     and ``g_i^(q) = 0``; the costates follow ``-d(H + sum mu_i g_i^(q))/dx``.
     """
     mus = [sp.Symbol(f"mu_b{i}" if len(gqs) > 1 else "mu_b") for i in range(len(gqs))]
-    lagrangian = H + sp.Add(*[m * g for m, g in zip(mus, gqs)])
+    lagrangian = h + sp.Add(*[m * g for m, g in zip(mus, gqs, strict=True)])
     unknowns = [*problem.controls, *mus]
     eqs = [sp.diff(lagrangian, u) for u in problem.controls] + list(gqs)
     sol = _solve_linear(eqs, unknowns)
@@ -613,41 +632,48 @@ def _riding(problem, H, gqs, constraints=()):
     sol = {k: _tidy(v) for k, v in sol.items()}
     sol = _clipped_on_line(problem, lagrangian, gqs, mus, sol)
     law = {u: sol[u] for u in problem.controls}
-    xdot = tuple(_tidy(f.subs(law)) for f in problem.dynamics)
-    lamdot = tuple(_tidy(-sp.diff(lagrangian, x).subs(sol)) for x in problem.states)
-    bounds = {cs.control: (cs.lower, cs.upper) for cs in problem.control_sets}
+    xdot = tuple(_tidy(substitute(f, law)) for f in problem.dynamics)
+    lamdot = tuple(_tidy(-substitute(sp.diff(lagrangian, x), sol)) for x in problem.states)
+    bounds = {cs.control: (cs.lower, cs.upper) for cs in problem.control_sets if isinstance(cs, Box)}
     multipliers = tuple(sol[m] for m in mus)
     return BoundaryArc(control=law, multiplier=multipliers[0], dynamics=xdot + lamdot,
-                       hamiltonian=_tidy(H.subs(law)),
-                       running_cost=_tidy(problem.running_cost.subs(law)),
+                       hamiltonian=_tidy(substitute(h, law)),
+                       running_cost=_tidy(substitute(problem.running_cost, law)),
                        bounds=bounds, constraints=tuple(constraints), multipliers=multipliers)
 
 
-def _sample_values(symbols, n, seed=0):
+def _sample_values(symbols: Sequence[sp.Symbol], n: int, seed: int = 0) -> list[NDArray[np.float64]]:
     """Random values of ``symbols``: positive ones in [0.5, 2], others in [-2, 2]."""
     rng = np.random.default_rng(seed)
     return [rng.uniform(0.5, 2.0, n) if s.is_positive else rng.uniform(-2.0, 2.0, n)
             for s in symbols]
 
 
-def _pivot(gqs, controls):
+def _pivot(gqs: Sequence[sp.Expr], controls: Sequence[sp.Symbol]) -> sp.Symbol | None:
     """The control to keep as the free parameter of the line ``g^(q) = 0``: the one
     whose complement's coefficient matrix stays farthest from singular at random
-    points (so the others can be solved for along the whole arc)."""
+    points (so the others can be solved for along the whole arc); None if no
+    complement's determinant is a number there."""
     best, best_score = None, -1.0
-    symbols = sorted(set().union(*(g.free_symbols for g in gqs)) - set(controls), key=str)
+    symbols = sorted({s for g in gqs for s in g.free_symbols if isinstance(s, sp.Symbol)} - set(controls), key=str)
     values = _sample_values(symbols, 64)
     for p in controls:
         others = [u for u in controls if u != p]
-        A = sp.Matrix([[sp.diff(g, u) for u in others] for g in gqs])
-        det = sp.lambdify(symbols, A.det(), "numpy")(*values)
+        a = sp.Matrix([[sp.diff(g, u) for u in others] for g in gqs])
+        det = sp.lambdify(symbols, a.det(), "numpy")(*values)
         score = float(np.min(np.abs(np.broadcast_to(det, (64,)))))
         if score > best_score:
             best, best_score = p, score
     return best
 
 
-def _clipped_on_line(problem, lagrangian, gqs, mus, sol):
+def _clipped_on_line(
+    problem: OptimalControlProblem,
+    lagrangian: sp.Expr,
+    gqs: Sequence[sp.Expr],
+    mus: Sequence[sp.Symbol],
+    sol: Mapping[sp.Symbol, sp.Expr],
+) -> Mapping[sp.Symbol, sp.Expr]:
     """``sol`` with the controls kept within their :class:`Box` bounds, when riding
     leaves a line of controls (one more control than limits ridden).
 
@@ -666,6 +692,8 @@ def _clipped_on_line(problem, lagrangian, gqs, mus, sol):
     if len(controls) != len(gqs) + 1 or not boxes:
         return sol
     p = _pivot(gqs, controls)
+    if p is None:
+        return sol
     others = [u for u in controls if u != p]
     along = _solve_linear(list(gqs), others)
     if along is None:
@@ -693,12 +721,15 @@ def _clipped_on_line(problem, lagrangian, gqs, mus, sol):
     s = lesser(greater(s_star, low), high)
     clipped = {p: s, **{u: along[u].subs(p, s) for u in others}}
 
-    def at_end(ends, is_low):
-        """Per multiplier, its value when the tightest of ``ends`` binds."""
+    def at_end(
+        ends: "Sequence[tuple[sp.Expr | Greater | Lesser, sp.Symbol]]", is_low: bool,
+    ) -> dict[sp.Symbol, sp.Expr] | None:
+        """Per multiplier, its value when the tightest of ``ends`` binds; None if the
+        rows give the multipliers no unique solution."""
         values = []
-        for e, u in ends:
+        for _e, u in ends:
             # The rows of every control but the saturated one give the multipliers.
-            rows = [sp.diff(lagrangian, v).subs(clipped) for v in controls if v != u]
+            rows = [substitute(sp.diff(lagrangian, v), clipped) for v in controls if v != u]
             m = _solve_linear(rows, mus)
             if m is None:
                 return None
@@ -727,14 +758,16 @@ def _clipped_on_line(problem, lagrangian, gqs, mus, sol):
     return out
 
 
-def _exclusive(problem, a, b):
+def _exclusive(problem: OptimalControlProblem, a: StateConstraint, b: StateConstraint) -> bool:
     """Whether limits ``a`` and ``b`` can never be active together: ``g_a + g_b``
     does not depend on the states (a lower and an upper bound on one quantity)."""
     total = sp.simplify(a.expr + b.expr)
     return not (total.free_symbols & set(problem.states)) and total != 0
 
 
-def _boundary_sets(problem, H, constraints, simultaneous):
+def _boundary_sets(
+    problem: OptimalControlProblem, h: sp.Expr, constraints: Sequence[StateConstraint], simultaneous: int,
+) -> tuple[tuple[tuple[int, int], BoundaryArc], ...]:
     """Boundary arcs riding several limits at once: ``((indices, BoundaryArc), ...)``.
 
     Every set of up to ``simultaneous`` limits with exact arcs (and at most one
@@ -749,13 +782,15 @@ def _boundary_sets(problem, H, constraints, simultaneous):
             if any(_exclusive(problem, constraints[a], constraints[b])
                    for a, b in itertools.combinations(idx, 2)):
                 continue
-            arc = _riding(problem, H, [constraints[i].derivatives[-1] for i in idx], idx)
+            arc = _riding(problem, h, [constraints[i].derivatives[-1] for i in idx], idx)
             if arc is not None:
                 out.append((idx, arc))
     return tuple(out)
 
 
-def _outline(problem, above):
+def _outline(
+    problem: OptimalControlProblem, above: int,
+) -> tuple[list[sp.Expr], Graph, tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None:
     """Put large path constraints on a tape: ``(exprs, tape, roots, root_of, sign_of)``, or None.
 
     None when every constraint has at most ``above`` operations written out,
@@ -769,7 +804,7 @@ def _outline(problem, above):
     tape, rng = Graph(), np.random.default_rng(0)
     points = [{}, {}]
 
-    def values(i):
+    def values(i: int) -> NDArray[np.float64]:
         for point in points:
             for name in tape.input_names(i):
                 point.setdefault(name, float(rng.uniform(0.5, 1.5)))
@@ -785,39 +820,40 @@ def _outline(problem, above):
         except Unsupported:
             return None
         v = values(step)
-        for k, other in enumerate(seen):
-            scale = 1e-9 * max(1.0, float(np.max(np.abs(v))))
+        scale = 1e-9 * max(1.0, float(np.max(np.abs(v))))
+        match = None                      # (root, sign) of a root seen before
+        for j, other in enumerate(seen):
             if np.all(np.abs(v - other) < scale):
-                sign = 1
+                match = (j, 1)
             elif np.all(np.abs(v + other) < scale):
-                sign = -1
-            else:
-                continue
-            break
-        else:
-            k, sign = len(roots), 1
+                match = (j, -1)
+            if match is not None:
+                break
+        if match is None:
+            match = (len(roots), 1)
             roots.append(step)
             seen.append(v)
+        k, sign = match
         root_of.append(k)
         sign_of.append(sign)
         exprs.append(sign * tape.outlined(roots[k]) + rest)
     return exprs, tape, tuple(roots), tuple(root_of), tuple(sign_of)
 
 
-def _rides_at_run_time(problem, derivatives_of):
+def _rides_at_run_time(problem: OptimalControlProblem, derivatives_of: Sequence[Sequence[sp.Expr]]) -> str:
     """Whether boundary arcs of these limits can be solved at run time, or why not."""
     if any(not isinstance(cs, Box) for cs in problem.control_sets):
         return "unit-vector control sets are not supported with exact arcs"
     z_free_bounds = {problem.time, *problem.states}
     if any((cs.lower.free_symbols | cs.upper.free_symbols) & z_free_bounds
-           for cs in problem.control_sets):
+           for cs in problem.control_sets if isinstance(cs, Box)):
         return "limits this large need control bounds free of the states and time"
     if any(not 2 <= len(d) <= 4 for d in derivatives_of):
         return "limits this large are supported at orders 1 to 3"
     t, u = problem.time, problem.controls
     z_free = {problem.time, *problem.states}
-    H_like = [problem.running_cost, *problem.dynamics]
-    if any(t in e.free_symbols for e in H_like):
+    h_like = [problem.running_cost, *problem.dynamics]
+    if any(t in e.free_symbols for e in h_like):
         return "limits this large need autonomous dynamics and cost"
     if any(sp.diff(f, a, b) != 0 for f in problem.dynamics for a in u for b in u):
         return "limits this large need dynamics affine in the controls"
@@ -837,7 +873,9 @@ def _rides_at_run_time(problem, derivatives_of):
 MAX_RUN_TIME_SETS = 1 << 17
 
 
-def _sets_at_run_time(root_of, n_controls, simultaneous, orders=()):
+def _sets_at_run_time(
+    root_of: Sequence[int], n_controls: int, simultaneous: int | None, orders: Sequence[int] = (),
+) -> tuple[tuple[tuple[int, int], None], ...]:
     """Each set of up to ``simultaneous`` limits, at most one per root and per control.
 
     Limits of order 3 or more are left out: they are only touched, never ridden.
@@ -861,12 +899,17 @@ def _sets_at_run_time(root_of, n_controls, simultaneous, orders=()):
     return tuple(out)
 
 
-def _state_constraints(problem, H=None, costates=(), outlined=None):
+def _state_constraints(
+    problem: OptimalControlProblem,
+    h: sp.Expr | None = None,
+    costates: Sequence[sp.Symbol] = (),
+    outlined: tuple[Sequence[sp.Expr], Graph, Sequence[int], Sequence[int], Sequence[int]] | None = None,
+) -> tuple[StateConstraint, ...]:
     out = []
     exprs = [c.expr for c in problem.path_constraints] if outlined is None else outlined[0]
     derivatives_of = [constraint_derivatives(problem, e) for e in exprs]
     why_not = _rides_at_run_time(problem, derivatives_of) if outlined is not None else ""
-    for c, expr, derivatives in zip(problem.path_constraints, exprs, derivatives_of):
+    for c, expr, derivatives in zip(problem.path_constraints, exprs, derivatives_of, strict=True):
         order = len(derivatives) - 1
         if order >= 4:
             warnings.warn(
@@ -876,14 +919,20 @@ def _state_constraints(problem, H=None, costates=(), outlined=None):
         if outlined is not None:
             arc, why = (None, why_not) if why_not else (_RiddenAtRunTime(), "")
         else:
-            arc, why = (None, "") if H is None else _boundary_arc(problem, H, costates, derivatives)
+            arc, why = (None, "") if h is None else _boundary_arc(problem, h, costates, derivatives)
         out.append(StateConstraint(name=c.name, expr=expr, order=order,
                                    derivatives=derivatives, penalty=c.penalty, boundary=arc,
                                    unsupported=why, barrier=c.barrier))
     return tuple(out)
 
 
-def _singular_arc(problem, H, law, costates, sw):
+def _singular_arc(
+    problem: OptimalControlProblem,
+    h: sp.Expr,
+    law: Mapping[sp.Symbol, sp.Expr],
+    costates: Sequence[sp.Symbol],
+    sw: SwitchingFunction,
+) -> tuple[SingularArc | None, str]:
     """The :class:`SingularArc` of switching function ``sw``, or ``(None, reason)``.
 
     The singular expressions are not simplified: ``simplify`` on the
@@ -896,48 +945,48 @@ def _singular_arc(problem, H, law, costates, sw):
     others = {w: e for w, e in law.items() if w != u}
     if any(e.has(sp.Piecewise, sp.Min, sp.Max) for e in others.values()):
         return None, "the other controls must have smooth laws (no bounds) on a singular arc"
-    t, z = problem.time, problem.states + costates
+    t, z = problem.time, (*problem.states, *costates)
     # The flow with u symbolic: H is linear in u, so u enters only there.
-    F = [f.subs(others) for f in problem.dynamics] + [
-        -sp.diff(H, x).subs(others) for x in problem.states]
+    rhs = [substitute(f, others) for f in problem.dynamics] + [
+        -substitute(sp.diff(h, x), others) for x in problem.states]
 
-    def rate(e):
-        return sp.diff(e, t) + sp.Add(*[sp.diff(e, zi) * fi for zi, fi in zip(z, F)])
+    def rate(e: sp.Expr) -> sp.Expr:
+        return sp.diff(e, t) + sp.Add(*[sp.diff(e, zi) * fi for zi, fi in zip(z, rhs, strict=True)])
 
-    S = sw.expr
-    S1 = rate(S)
-    if not _is_zero(sp.diff(S1, u)):         # cannot happen for one control (Kelley et al.)
+    s = sw.expr
+    s1 = rate(s)
+    if not _is_zero(sp.diff(s1, u)):         # cannot happen for one control (Kelley et al.)
         return None, f"S' depends on {u}"
-    S1 = sp.factor_terms(S1.subs(u, 0))
-    S2 = rate(S1)
-    b = sp.diff(S2, u)
+    s1 = sp.factor_terms(s1.subs(u, 0))
+    s2 = rate(s1)
+    b = sp.diff(s2, u)
     if not _is_zero(sp.diff(b, u)):
         return None, f"S'' is not linear in {u}"
     if _is_zero(b):
         return None, (f"{u} does not appear in S'': the arc has order 2 or more, where "
                       "bang-singular junctions chatter (Fuller's phenomenon)")
-    a = S2.subs(u, 0)
+    a = s2.subs(u, 0)
     u_s = -a / b
     sing = {u: u_s, **{w: e.subs(u, u_s) for w, e in others.items()}}
-    xdot = tuple(f.subs(sing) for f in problem.dynamics)
-    lamdot = tuple(-sp.diff(H, x).subs(sing) for x in problem.states)
-    return SingularArc(control=u, derivatives=(S, S1, S2), law=sing, dynamics=xdot + lamdot,
-                       hamiltonian=H.subs(sing), running_cost=problem.running_cost.subs(sing),
+    xdot = tuple(substitute(f, sing) for f in problem.dynamics)
+    lamdot = tuple(-substitute(sp.diff(h, x), sing) for x in problem.states)
+    return SingularArc(control=u, derivatives=(s, s1, s2), law=sing, dynamics=xdot + lamdot,
+                       hamiltonian=substitute(h, sing), running_cost=substitute(problem.running_cost, sing),
                        legendre_clebsch=-b, lower=sw.lower,
                        upper=sw.upper), ""
 
 
-def bang_bang_controls(problem):
+def bang_bang_controls(problem: OptimalControlProblem) -> tuple[sp.Symbol, ...]:
     """The controls the Hamiltonian is linear in, on a :class:`Box`: the control law alone."""
     if not any(isinstance(cs, Box) for cs in problem.control_sets):
         return ()
     taken = {s.name for s in (problem.time, *problem.states, *problem.controls, *problem.params)}
     costates = tuple(_new_symbol(f"lam_{s.name}", taken, real=True) for s in problem.states)
-    H = problem.running_cost + sp.Add(*[l * f for l, f in zip(costates, problem.dynamics)])
-    return tuple(sw.control for sw in _control_law(problem, H)[1])
+    h = problem.running_cost + sp.Add(*[lam_k * f for lam_k, f in zip(costates, problem.dynamics, strict=True)])
+    return tuple(sw.control for sw in _control_law(problem, h)[1])
 
 
-def substitute_law(expr, law):
+def substitute_law(expr: sp.Expr, law: Mapping[sp.Symbol, sp.Expr]) -> sp.Expr:
     """``expr`` with the controls replaced by their laws, as ``expr.subs(law)`` gives it
     (a law may hold a control eliminated after it), by structural replacement: ``subs``
     tries every subexpression against every key, which on a problem with many controls
@@ -946,12 +995,17 @@ def substitute_law(expr, law):
     for _ in range(len(law) + 1):
         if not expr.free_symbols & controls:
             return expr
-        expr = expr.xreplace(law)
-    return expr.subs(law)
+        expr = as_expr(expr.xreplace(law))
+    return substitute(expr, law)
 
 
-def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABOVE_OPS,
-           penalties_when_riding=True):
+def derive(
+    problem: OptimalControlProblem,
+    singular: bool = False,
+    simultaneous: int | None = None,
+    outline_above: int = OUTLINE_ABOVE_OPS,
+    penalties_when_riding: bool = True,
+) -> PontryaginSystem:
     """Derive the first-order necessary conditions of ``problem``.
 
     With ``singular=True``, also derive the singular arc of each bang-bang
@@ -972,30 +1026,30 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
     taken = {s.name for s in (problem.time, *problem.states, *problem.controls, *problem.params)}
     costates = tuple(_new_symbol(f"lam_{s.name}", taken, real=True) for s in problem.states)
 
-    H = problem.running_cost + sp.Add(*[l * f for l, f in zip(costates, problem.dynamics)])
+    h = problem.running_cost + sp.Add(*[lam_k * f for lam_k, f in zip(costates, problem.dynamics, strict=True)])
     # H_star comes out of the elimination, where each direction contributed
     # -||b||; substituting u* into H gives the same value in a messier form.
-    law, switching, H_star = _control_law(problem, H)
+    law, switching, h_star = _control_law(problem, h)
 
     # dH/dx with the controls still symbolic, then u* substituted: correct
     # for interior, saturated and bang-bang controls alike.
     state_dynamics = tuple(_simplified(substitute_law(f, law)) for f in problem.dynamics)
-    costate_dynamics = tuple(_simplified(-substitute_law(sp.diff(H, s), law)) for s in problem.states)
+    costate_dynamics = tuple(_simplified(-substitute_law(sp.diff(h, s), law)) for s in problem.states)
 
     # Path-constraint penalties depend on the state only, so they leave the
     # control law alone and add w max(0, g) dg/dx to -lambda'.
     outlined = _outline(problem, outline_above)
     # A problem with barriers has no boundary arcs: a barrier is infinite on them.
     barred = any(c.barrier is not None for c in problem.path_constraints)
-    constraints = _state_constraints(problem, None if barred else H, costates, outlined)
+    constraints = _state_constraints(problem, None if barred else h, costates, outlined)
     if not penalties_when_riding and any(isinstance(c.boundary, _RiddenAtRunTime)
                                          for c in constraints):
         constraints = tuple(replace(c, penalty=None) for c in constraints)
-    penalized = [c for c in constraints if c.penalty is not None]
-    penalty = sp.Add(*[c.penalty / 2 * sp.Max(0, c.expr) ** 2 for c in penalized])
+    penalized = [(c, c.penalty) for c in constraints if c.penalty is not None]
+    penalty = sp.Add(*[w / 2 * sp.Max(0, c.expr) ** 2 for c, w in penalized])
     costate_dynamics = tuple(
-        e - sp.Add(*[c.penalty * sp.Max(0, c.expr) * sp.diff(c.expr, s) for c in penalized])
-        for e, s in zip(costate_dynamics, problem.states))
+        e - sp.Add(*[w * sp.Max(0, c.expr) * sp.diff(c.expr, s) for c, w in penalized])
+        for e, s in zip(costate_dynamics, problem.states, strict=True))
     # Interior penalties (Lemma IP): d/dx w (-g)^-n = w n (-g)^-(n+1) dg/dx.
     n_bar = BARRIER_POWER
     barrier = sp.Add(*[c.barrier * (-c.expr) ** (-n_bar) for c in constraints
@@ -1003,39 +1057,38 @@ def derive(problem, singular=False, simultaneous=None, outline_above=OUTLINE_ABO
     costate_dynamics = tuple(
         e - sp.Add(*[c.barrier * n_bar * (-c.expr) ** (-n_bar - 1) * sp.diff(c.expr, s)
                      for c in constraints if c.barrier is not None])
-        for e, s in zip(costate_dynamics, problem.states))
+        for e, s in zip(costate_dynamics, problem.states, strict=True))
     penalty_and_barrier = penalty + barrier
 
     singular_arcs, singular_unsupported = [], []
     for sw in switching:
-        arc, why = (_singular_arc(problem, H, law, costates, sw) if singular
+        arc, why = (_singular_arc(problem, h, law, costates, sw) if singular
                     else (None, "not derived: use derive(problem, singular=True)"))
         singular_arcs.append(arc)
         singular_unsupported.append(why)
 
-    at_run_time = outlined is not None and all(isinstance(c.boundary, _RiddenAtRunTime)
-                                               for c in constraints)
     riding = None
-    if at_run_time:
-        orders = [1] * len(outlined[2])
-        for c, k in enumerate(outlined[3]):
+    if outlined is not None and all(isinstance(c.boundary, _RiddenAtRunTime) for c in constraints):
+        _, tape, roots, root_of, sign_of = outlined
+        orders = [1] * len(roots)
+        for c, k in enumerate(root_of):
             orders[k] = constraints[c].order
-        riding = RidingSystem(*outlined[1:], orders=tuple(orders))
+        riding = RidingSystem(tape, roots, root_of, sign_of, orders=tuple(orders))
         sets = _sets_at_run_time(riding.root_of, len(problem.controls), simultaneous,
                                  riding.orders)
     elif outlined is not None:
         sets = ()
     else:
         simultaneous = 2 if simultaneous is None else simultaneous
-        sets = (_boundary_sets(problem, H, constraints, simultaneous)
+        sets = (_boundary_sets(problem, h, constraints, simultaneous)
                 if simultaneous > 1 and not barred else ())
-    boundary = _boundary_conditions(problem, H_star + penalty_and_barrier, costates, taken)
+    boundary = _boundary_conditions(problem, h_star + penalty_and_barrier, costates, taken)
     return PontryaginSystem(
         problem=problem, time=problem.time, states=problem.states, costates=costates,
         controls=problem.controls, params=problem.params,
-        hamiltonian_full=H + penalty_and_barrier, control_law=law,
-        switching_functions=switching, hamiltonian=H_star + penalty_and_barrier,
-        running_cost=_simplified(problem.running_cost.subs(law)) + penalty_and_barrier,
+        hamiltonian_full=h + penalty_and_barrier, control_law=law,
+        switching_functions=switching, hamiltonian=h_star + penalty_and_barrier,
+        running_cost=_simplified(substitute(problem.running_cost, law)) + penalty_and_barrier,
         state_dynamics=state_dynamics, costate_dynamics=costate_dynamics, boundary=boundary,
         path_constraints=constraints, penalty=penalty, barrier=barrier,
         singular_arcs=tuple(singular_arcs),

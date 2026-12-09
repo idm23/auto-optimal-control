@@ -20,12 +20,43 @@ The animation has four stages:
 with matplotlib.
 """
 
+import contextlib
+import logging
 import time
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
+from matplotlib.artist import Artist
+from matplotlib.collections import LineCollection, PathCollection
+from matplotlib.colors import to_rgb
+from matplotlib.lines import Line2D
+from matplotlib.text import Text
+from numpy.typing import NDArray
+from problems import CART_POLE_PARAMS, _kernels, cart_pole_problem
 
-from problems import CART_POLE_PARAMS, ShootingError, SingleShooting, _kernels, cart_pole_problem
-from visuals.common import BLUE, GRID, INK, INK2, MUTED, ORANGE, SURF, Problem, write
+from auto_optimal_control.build import Kernels, running_cost
+from auto_optimal_control.shooting import ShootingError, ShootingSolution, SingleShooting
+from visuals.common import (
+    BLUE,
+    GRID,
+    INK2,
+    MUTED,
+    ORANGE,
+    Frame,
+    Problem,
+    Recorded,
+    RecordingShooting,
+    load,
+    save,
+    style,
+    write,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["PROBLEM", "animate", "load", "record", "save"]
 
 PUBLISHED_J = 58.80819
 N_SAMPLES = 121          # time samples per recorded trajectory
@@ -63,68 +94,58 @@ PROBLEM = Problem(
 # Recording
 # =============================================================================
 
-class _RecordingShooting(SingleShooting):
-    """SingleShooting that keeps every point the root finder evaluates."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.evaluations = []
-
-    def residual_jacobian(self, v):
-        R, J = super().residual_jacobian(v)
-        self.evaluations.append((np.array(v, dtype=float), float(np.linalg.norm(R))))
-        return R, J
-
-    __call__ = residual_jacobian
+#: A direct-method iterate: states (n + 1, 4), controls (n + 1,), cost, ``||defects||``.
+Iterate = tuple[NDArray[np.float64], NDArray[np.float64], float, float]
 
 
-def _direct_iterates(p, N=40):
+def _direct_iterates(p: Sequence[float], n: int = 40) -> tuple[NDArray[np.float64], list[Iterate]]:
     """Kelly's direct method with every SLSQP iterate: (t, [(X, U, J, defect)])."""
+    from problems import _cart_pole_plant
     from scipy.optimize import minimize
 
-    from problems import _cart_pole_plant
+    duration, umax, d = p[6], p[4], p[5]
+    h = duration / n
 
-    T, umax, d = p[6], p[4], p[5]
-    h = T / N
+    def split(w: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        return w[:4 * (n + 1)].reshape(n + 1, 4), w[4 * (n + 1):]
 
-    def split(w):
-        return w[:4 * (N + 1)].reshape(N + 1, 4), w[4 * (N + 1):]
-
-    def defects(w):
-        X, U = split(w)
-        out = []
-        for i in range(N):
-            fk, fk1 = _cart_pole_plant(X[i], U[i], p), _cart_pole_plant(X[i + 1], U[i + 1], p)
-            um = 0.5 * (U[i] + U[i + 1])
-            xm = 0.5 * (X[i] + X[i + 1]) + h / 8 * (fk - fk1)
-            out.append(X[i + 1] - X[i] - h / 6 * (fk + 4 * _cart_pole_plant(xm, um, p) + fk1))
-        out += [X[0], X[-1] - [d, np.pi, 0, 0]]
+    def defects(w: NDArray[np.float64]) -> NDArray[np.float64]:
+        xs, us = split(w)
+        out: list[NDArray[np.float64]] = []
+        for i in range(n):
+            fk, fk1 = _cart_pole_plant(xs[i], us[i], p), _cart_pole_plant(xs[i + 1], us[i + 1], p)
+            um = 0.5 * (us[i] + us[i + 1])
+            xm = 0.5 * (xs[i] + xs[i + 1]) + h / 8 * (fk - fk1)
+            out.append(xs[i + 1] - xs[i] - h / 6 * (fk + 4 * _cart_pole_plant(xm, um, p) + fk1))
+        out += [xs[0], xs[-1] - [d, np.pi, 0, 0]]
         return np.concatenate(out)
 
-    def cost(w):
-        _, U = split(w)
-        um = 0.5 * (U[:-1] + U[1:])
-        return h / 6 * np.sum(U[:-1] ** 2 + 4 * um ** 2 + U[1:] ** 2)
+    def cost(w: NDArray[np.float64]) -> float:
+        _, us = split(w)
+        um = 0.5 * (us[:-1] + us[1:])
+        return h / 6 * float(np.sum(us[:-1] ** 2 + 4 * um ** 2 + us[1:] ** 2))
 
-    t = np.linspace(0, T, N + 1)
-    w0 = np.concatenate([np.stack([d * t / T, np.pi * t / T, 0 * t, 0 * t], 1).ravel(),
-                         np.zeros(N + 1)])
-    iterates = []
+    t = np.linspace(0, duration, n + 1)
+    w0 = np.concatenate([np.stack([d * t / duration, np.pi * t / duration, 0 * t, 0 * t], 1).ravel(),
+                         np.zeros(n + 1)])
+    iterates: list[Iterate] = []
 
-    def keep(w):
-        X, U = split(w)
-        iterates.append((X.copy(), U.copy(), float(cost(w)),
+    def keep(w: NDArray[np.float64]) -> None:
+        xs, us = split(w)
+        iterates.append((xs.copy(), us.copy(), float(cost(w)),
                          float(np.linalg.norm(defects(w)))))
 
     keep(w0)
-    bounds = ([(-2, 2), (None, None), (None, None), (None, None)] * (N + 1)
-              + [(-umax, umax)] * (N + 1))
+    bounds = ([(-2, 2), (None, None), (None, None), (None, None)] * (n + 1)
+              + [(-umax, umax)] * (n + 1))
     minimize(cost, w0, method="SLSQP", constraints={"type": "eq", "fun": defects},
              bounds=bounds, callback=keep, options={"maxiter": 500, "ftol": 1e-12})
     return t, iterates
 
 
-def _sample(k, z0, p, n=N_SAMPLES):
+def _sample(
+    k: Kernels, z0: NDArray[np.float64], p: NDArray[np.float64], n: int = N_SAMPLES,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]] | None:
     """(t, z, u) of the extremal from z0, or None if it cannot be propagated."""
     try:
         tr = k.trajectory(0.0, z0, p[6], p, n_points=n)
@@ -135,23 +156,23 @@ def _sample(k, z0, p, n=N_SAMPLES):
     return tr["t"], tr["z"][:, :4], tr["u"][:, 0]
 
 
-def record(cache_dir=None, seed=0, n_random=400, verbose=True):
+def record(cache_dir: Path | None = None, seed: int = 0, n_random: int = 400, verbose: bool = True) -> Recorded:
     """Run the three solve stages and keep what the animation needs."""
-    def say(msg):
+    def say(msg: str) -> None:
         if verbose:
-            print(msg, flush=True)
+            logger.info(msg)
 
     start = time.perf_counter()
     k = _kernels(cart_pole_problem(), cache_dir)
     p = np.array(CART_POLE_PARAMS)
-    out = {"params": p}
+    out: Recorded = {"params": p}
 
     # 1. Direct method.
-    t_dir, its = _direct_iterates(p)
+    t_dir, its = _direct_iterates(CART_POLE_PARAMS)
     out["direct_t"] = t_dir
     out["direct_X"] = np.array([X for X, *_ in its])
     out["direct_U"] = np.array([U for _, U, *_ in its])
-    out["direct_J"] = np.array([J for *_, J, _ in its])
+    out["direct_J"] = np.array([cost for *_, cost, _ in its])
     out["direct_defect"] = np.array([d for *_, d in its])
     say(f"direct: {len(its) - 1} SLSQP iterations, J = {its[-1][2]:.4f} "
         f"({time.perf_counter() - start:.0f} s)")
@@ -160,68 +181,71 @@ def record(cache_dir=None, seed=0, n_random=400, verbose=True):
     # replayed with every Newton evaluation kept.
     plain = SingleShooting(k, p)
     rng = np.random.default_rng(seed)
-    draws, tries_J, tries_z, tries_ok = [], [], [], []
+    draws: list[NDArray[np.float64]] = []
+    tries_j: list[float] = []
+    tries_z: list[NDArray[np.float64]] = []
+    tries_ok: list[bool] = []
     for _ in range(n_random):
         lam0 = rng.uniform(-60, 60, 4)
         draws.append(lam0)
-        try:
+        s: ShootingSolution | None = None
+        with contextlib.suppress(ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
             s = plain.solve(plain.guess_multipliers(lam0))
-        except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
-            s = None
-        ok = s is not None and s.residual_norm < 1e-10
-        J = k.propagate(0, s.z0, p[6], p, cost=True)["cost"] if ok else np.nan
-        sample = _sample(k, s.z0, p) if ok else None
-        tries_ok.append(ok and sample is not None)
-        tries_J.append(J if tries_ok[-1] else np.nan)
-        tries_z.append(sample[1] if tries_ok[-1] else np.full((N_SAMPLES, 4), np.nan))
-    out["search_J"], out["search_ok"] = np.array(tries_J), np.array(tries_ok)
+        # A draw counts if it converged and its extremal can be sampled.
+        sample = _sample(k, s.z0, p) if s is not None and s.residual_norm < 1e-10 else None
+        if s is None or sample is None:
+            tries_ok.append(False)
+            tries_j.append(np.nan)
+            tries_z.append(np.full((N_SAMPLES, 4), np.nan))
+            continue
+        tries_ok.append(True)
+        tries_j.append(running_cost([k.propagate(0, s.z0, p[6], p, cost=True)]))
+        tries_z.append(sample[1])
+    search_ok = np.array(tries_ok)
+    out["search_J"], out["search_ok"] = np.array(tries_j), search_ok
     out["search_z"] = np.array(tries_z)
-    out["best_found"] = bool(out["search_ok"].any())
     # The direct solution, resampled for the motion (orange).
     from scipy.interpolate import CubicSpline
     t_m = np.linspace(0, p[6], 241)
     out["published_t"] = t_m
     out["published_z"] = CubicSpline(t_dir, its[-1][0])(t_m)
     out["published_u"] = CubicSpline(t_dir, its[-1][1])(t_m)
-    out["published_J"] = its[-1][2]
-    if not out["best_found"]:
+    out["published_J"] = np.asarray(its[-1][2])
+    if not search_ok.any():
         raise RuntimeError(f"none of {n_random} random costate draws converged: use more")
-    first = int(np.flatnonzero(out["search_ok"])[0])
-    shoot = _RecordingShooting(k, p)
+    first = int(np.flatnonzero(search_ok)[0])
+    shoot = RecordingShooting(k, p)
     v0 = shoot.guess_multipliers(draws[first])
     shoot.evaluations.clear()
     shoot.solve(v0)
-    polish_t, polish_z, polish_u, polish_R = [], [], [], []
-    for v, R in [(v0, np.nan)] + shoot.evaluations:
+    polish_t: list[NDArray[np.float64]] = []
+    polish_z: list[NDArray[np.float64]] = []
+    polish_u: list[NDArray[np.float64]] = []
+    polish_r: list[float] = []
+    for v, res in [(v0, np.nan), *shoot.evaluations]:
         smp = _sample(k, np.concatenate([np.zeros(4), v[:4]]), p)
         if smp is None:
             continue
         polish_t.append(smp[0])
         polish_z.append(smp[1])
         polish_u.append(smp[2])
-        polish_R.append(R)
+        polish_r.append(res)
     out["polish_t"], out["polish_z"] = polish_t[0], np.array(polish_z)
-    out["polish_u"], out["polish_R"] = np.array(polish_u), np.array(polish_R)
+    out["polish_u"], out["polish_R"] = np.array(polish_u), np.array(polish_r)
     say(f"draw {first + 1}: {len(shoot.evaluations)} evaluations to converge")
     best = int(np.nanargmin(out["search_J"]))
     out["best_J"] = out["search_J"][best]
-    say(f"search: {int(out['search_ok'].sum())}/{n_random} converged, "
+    say(f"search: {int(search_ok.sum())}/{n_random} converged, "
         f"best J = {out['best_J']:.6f} ({time.perf_counter() - start:.0f} s)")
     lam_best = plain.solve(plain.guess_multipliers(draws[best])).lam0
 
     # 4. The cheapest extremal, finely sampled for the motion.
-    t, z, u = _sample(k, np.concatenate([np.zeros(4), lam_best]), p, n=241)
+    fine = _sample(k, np.concatenate([np.zeros(4), lam_best]), p, n=241)
+    if fine is None:
+        raise RuntimeError("the cheapest extremal could not be resampled")
+    t, z, u = fine
     out["best_t"], out["best_z"], out["best_u"] = t, z, u
     return out
-
-
-def save(data, path):
-    np.savez_compressed(path, **data)
-
-
-def load(path):
-    with np.load(path) as f:
-        return {key: f[key] for key in f.files}
 
 
 # =============================================================================
@@ -231,15 +255,15 @@ def load(path):
 POLE = 0.5                                     # pole length l (params[2])
 
 
-def _poses(z, k=9):
+def _poses(z: NDArray[np.float64], k: int = 9) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Cart and pole-tip positions at k evenly spaced times of a trajectory z (n, 4)."""
     idx = np.linspace(0, len(z) - 1, k).round().astype(int)
     x, q = z[idx, 0], z[idx, 1]
     return x, np.stack([x + POLE * np.sin(q), -POLE * np.cos(q)], 1)
 
 
-def _frame_plan(data, fps):
-    plan = []
+def _frame_plan(data: Recorded, fps: int) -> list[Frame]:
+    plan: list[Frame] = []
     n_dir = len(data["direct_J"])
     for i in np.unique(np.linspace(0, n_dir - 1, min(n_dir, 45)).round().astype(int)):
         plan += [("direct", int(i))] * 2
@@ -279,20 +303,29 @@ CAPTIONS = {
 }
 
 
-def animate(data, path, fps=30, dpi=100, stills_dir=None):
+@dataclass
+class _Scene:
+    """The animation's stage-dependent artists."""
+
+    stage: str | None = None
+    m_line: Line2D | None = None             # the metric's history, direct or polish
+    m_dots: PathCollection | None = None     # the search's costs
+    best: Text | None = None
+    mhead: Line2D | None = None
+
+
+def animate(
+    data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
+) -> Path:
     """Render ``data`` from :func:`record` to ``path`` (.mp4 needs ffmpeg; .gif needs Pillow).
 
     With ``stills_dir``, also save the last frame of each stage as a PNG.
     """
     import matplotlib.pyplot as plt
-    from matplotlib.collections import LineCollection
 
-    plt.rcParams.update({"font.size": 10, "axes.edgecolor": INK2, "axes.labelcolor": INK2,
-                         "xtick.color": INK2, "ytick.color": INK2, "text.color": INK,
-                         "axes.spines.top": False, "axes.spines.right": False,
-                         "figure.facecolor": SURF, "axes.facecolor": SURF})
+    style()
     p = data["params"]
-    T, d = p[6], p[5]
+    duration, d = p[6], p[5]
     fig = plt.figure(figsize=(12.8, 7.2), dpi=dpi)
     gs = fig.add_gridspec(3, 2, width_ratios=[1.35, 1], left=0.05, right=0.97, top=0.80,
                           bottom=0.08, hspace=0.45, wspace=0.18)
@@ -320,7 +353,7 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
     strobe_carts = LineCollection([], linewidths=12, zorder=2, capstyle="butt")
     scene.add_collection(strobe_carts)
     scene.add_collection(strobe_poles)
-    movers = {}
+    movers: dict[str, tuple[Line2D, Line2D]] = {}
     for name, color in (("published", ORANGE), ("best", BLUE)):
         cart, = scene.plot([], [], color=color, lw=16, solid_capstyle="butt", alpha=0.85,
                            zorder=4)
@@ -332,7 +365,7 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
         ax.axhline(target, color=INK2, lw=1, ls="--")
         ax.set_ylabel(label)
         ax.grid(color=GRID, lw=0.8)
-        ax.set_xlim(0, T)
+        ax.set_xlim(0, duration)
     ax_x.set_xlabel("t [s]")
     ax_q.set_ylim(-1.5, 4.8)
     ax_x.set_ylim(-0.8, 1.8)
@@ -347,23 +380,24 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
     ref_x, = ax_x.plot([], [], color=ORANGE, lw=2)
     head = [ax.axvline(np.nan, color=INK2, lw=1) for ax in (ax_q, ax_x)]
 
-    def strobe(z, color):
+    def strobe(z: NDArray[np.float64], color: str) -> None:
         xs, tips = _poses(z)
         alphas = np.linspace(0.15, 1.0, len(xs))
-        rgba = [(*plt.matplotlib.colors.to_rgb(color), a) for a in alphas]
-        strobe_poles.set_segments([[(x, 0), tuple(tp)] for x, tp in zip(xs, tips)])
+        r, g, b = to_rgb(color)
+        rgba = [(r, g, b, float(a)) for a in alphas]
+        strobe_poles.set_segments([[(x, 0), tuple(tp)] for x, tp in zip(xs, tips, strict=True)])
         strobe_carts.set_segments([[(x - 0.12, 0), (x + 0.12, 0)] for x in xs])
         strobe_poles.set_colors(rgba)
-        strobe_carts.set_colors([(*c[:3], c[3] * 0.6) for c in rgba])
+        strobe_carts.set_colors([(r, g, b, a * 0.6) for r, g, b, a in rgba])
 
-    def clear_movers():
+    def clear_movers() -> None:
         for cart, pole in movers.values():
             cart.set_data([], [])
             pole.set_data([], [])
 
-    state = {"stage": None}
+    state = _Scene()
 
-    def setup(stage):
+    def setup(stage: str) -> None:
         """Reset the stage-dependent artists when a stage begins."""
         ax_m.cla()
         ax_m.grid(color=GRID, lw=0.8)
@@ -379,12 +413,12 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
         strobe_carts.set_segments([])
         t_head, body = CAPTIONS[stage]
         if stage == "search":
-            ok = data["search_ok"]
-            J = data["search_J"][ok]
-            n_best = int(np.sum(np.abs(J - data["best_J"]) < 1e-6))
-            if len(J):
+            ok = data["search_ok"].astype(bool)
+            cost = data["search_J"][ok]
+            n_best = int(np.sum(np.abs(cost - data["best_J"]) < 1e-6))
+            if len(cost):
                 body = body.format(n_ok=int(ok.sum()), n=len(ok),
-                                   to_best="all" if n_best == len(J) else f"{n_best} of them",
+                                   to_best="all" if n_best == len(cost) else f"{n_best} of them",
                                    gain=100 * (1 - data["best_J"] / data["published_J"]))
             else:
                 body = (f"Shooting from random costates. None of {len(ok)} starts converged "
@@ -397,90 +431,94 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
                      ylabel="‖defects‖")
             ax_m.set_ylim(max(np.nanmin(data["direct_defect"]) * 0.3, 1e-14),
                           np.nanmax(data["direct_defect"]) * 3)
-            state["m"], = ax_m.plot([], [], color=BLUE, lw=2, marker="o", ms=3)
+            state.m_line, = ax_m.plot([], [], color=BLUE, lw=2, marker="o", ms=3)
         elif stage == "polish":
-            R = data["polish_R"]
-            n = len(R)
+            res = data["polish_R"]
+            n = len(res)
             ax_m.set(yscale="log", xlim=(-0.5, n - 0.5), xlabel="residual evaluation",
                      ylabel="‖shooting residual‖")
-            finite = R[np.isfinite(R) & (R > 0)]
+            finite = res[np.isfinite(res) & (res > 0)]
             ax_m.set_ylim(max(finite.min() * 0.3, 1e-16), finite.max() * 3)
-            state["m"], = ax_m.plot([], [], color=BLUE, lw=2, marker="o", ms=4)
+            state.m_line, = ax_m.plot([], [], color=BLUE, lw=2, marker="o", ms=4)
         elif stage == "search":
-            J = data["search_J"][data["search_ok"]]
-            if not len(J):
-                J = np.array([data["published_J"]])
-            lo = min(np.nanmin(J), data["published_J"])
-            hi = max(np.nanpercentile(J, 95), data["published_J"])
+            cost = data["search_J"][data["search_ok"].astype(bool)]
+            if not len(cost):
+                cost = np.array([data["published_J"]])
+            j_pub = float(data["published_J"])
+            lo = min(float(np.nanmin(cost)), j_pub)
+            hi = max(float(np.nanpercentile(cost, 95)), j_pub)
             pad = 0.25 * (hi - lo) + 0.1
             ax_m.set(xlim=(0, len(data["search_J"])), ylim=(lo - pad, hi + pad),
                      xlabel="random start", ylabel="cost J of the extremal")
-            ax_m.axhline(data["published_J"], color=ORANGE, lw=1.5, ls="--")
-            ax_m.text(0.99, (data["published_J"] - lo + pad) / (hi - lo + 2 * pad) + 0.04,
-                      f"published J = {data['published_J']:.3f}", transform=ax_m.transAxes,
+            ax_m.axhline(j_pub, color=ORANGE, lw=1.5, ls="--")
+            ax_m.text(0.99, (j_pub - lo + pad) / (hi - lo + 2 * pad) + 0.04,
+                      f"published J = {j_pub:.3f}", transform=ax_m.transAxes,
                       ha="right", color=ORANGE)
-            state["m"] = ax_m.scatter([], [], s=12, color=BLUE)
-            state["best"] = ax_m.text(0.01, 0.06, "", transform=ax_m.transAxes, color=BLUE)
+            state.m_dots = ax_m.scatter([], [], s=12, color=BLUE)
+            state.best = ax_m.text(0.01, 0.06, "", transform=ax_m.transAxes, color=BLUE)
         else:
-            ax_m.set(xlim=(0, T), xlabel="t [s]", ylabel="force u [N]")
+            ax_m.set(xlim=(0, duration), xlabel="t [s]", ylabel="force u [N]")
             ax_m.axhline(0, color=INK2, lw=0.8)
             ax_m.plot(data["published_t"], data["published_u"], color=ORANGE, lw=2)
             ax_m.plot(data["best_t"], data["best_u"], color=BLUE, lw=2)
-            state["mhead"] = ax_m.axvline(0, color=INK2, lw=1)
+            state.mhead = ax_m.axvline(0, color=INK2, lw=1)
             for z, lq, lx, tt in ((data["published_z"], ref_q, ref_x, data["published_t"]),
                                   (data["best_z"], cur_q, cur_x, data["best_t"])):
                 lq.set_data(tt, z[:, 1])
                 lx.set_data(tt, z[:, 0])
-        state["stage"] = stage
+        state.stage = stage
 
-    def draw(frame):
+    def draw(frame: Frame) -> Iterable[Artist]:
         stage, i = frame
         if stage == "__reset__":
-            state["stage"] = None
+            state.stage = None
             return ()
-        if stage != state["stage"]:
+        if stage != state.stage:
             setup(stage)
         if stage == "direct":
             t = data["direct_t"]
-            X = data["direct_X"]
+            xs_ = data["direct_X"]
             lo = max(0, i - 6)
-            hist_q.set_segments([np.column_stack([t, X[j, :, 1]]) for j in range(lo, i)])
-            hist_x.set_segments([np.column_stack([t, X[j, :, 0]]) for j in range(lo, i)])
-            cur_q.set_data(t, X[i, :, 1])
-            cur_x.set_data(t, X[i, :, 0])
-            strobe(X[i], BLUE)
+            hist_q.set_segments([np.column_stack([t, xs_[j, :, 1]]) for j in range(lo, i)])
+            hist_x.set_segments([np.column_stack([t, xs_[j, :, 0]]) for j in range(lo, i)])
+            cur_q.set_data(t, xs_[i, :, 1])
+            cur_x.set_data(t, xs_[i, :, 0])
+            strobe(xs_[i], BLUE)
             dfc = data["direct_defect"][: i + 1]
-            state["m"].set_data(np.arange(i + 1), dfc)
+            assert state.m_line is not None
+            state.m_line.set_data(np.arange(i + 1), dfc)
             status.set_text(f"iteration {i}   J = {data['direct_J'][i]:.3f}   "
                             f"‖defects‖ = {dfc[-1]:.1e}")
         elif stage == "polish":
-            t, Z = data["polish_t"], data["polish_z"]
-            hist_q.set_segments([np.column_stack([t, Z[j, :, 1]]) for j in range(i)])
-            hist_x.set_segments([np.column_stack([t, Z[j, :, 0]]) for j in range(i)])
-            cur_q.set_data(t, Z[i, :, 1])
-            cur_x.set_data(t, Z[i, :, 0])
-            strobe(Z[i], BLUE)
-            R = data["polish_R"][: i + 1]
-            state["m"].set_data(np.arange(i + 1), R)
-            miss = np.abs(Z[i, -1] - [d, np.pi, 0, 0]).max()
-            r_txt = "initial guess" if not np.isfinite(R[-1]) else f"‖R‖ = {R[-1]:.1e}"
+            t, zs = data["polish_t"], data["polish_z"]
+            hist_q.set_segments([np.column_stack([t, zs[j, :, 1]]) for j in range(i)])
+            hist_x.set_segments([np.column_stack([t, zs[j, :, 0]]) for j in range(i)])
+            cur_q.set_data(t, zs[i, :, 1])
+            cur_x.set_data(t, zs[i, :, 0])
+            strobe(zs[i], BLUE)
+            res = data["polish_R"][: i + 1]
+            assert state.m_line is not None
+            state.m_line.set_data(np.arange(i + 1), res)
+            miss = np.abs(zs[i, -1] - [d, np.pi, 0, 0]).max()
+            r_txt = "initial guess" if not np.isfinite(res[-1]) else f"‖R‖ = {res[-1]:.1e}"
             status.set_text(f"evaluation {i}   {r_txt}   end-state miss = {miss:.1e}")
         elif stage == "search":
-            ok, J, Z = data["search_ok"], data["search_J"], data["search_z"]
+            ok, cost, zs = data["search_ok"].astype(bool), data["search_J"], data["search_z"]
             idx = np.flatnonzero(ok[: i + 1])
             t = data["polish_t"]
             shown = idx[-40:]
-            hist_q.set_segments([np.column_stack([t, Z[j, :, 1]]) for j in shown])
-            hist_x.set_segments([np.column_stack([t, Z[j, :, 0]]) for j in shown])
+            hist_q.set_segments([np.column_stack([t, zs[j, :, 1]]) for j in shown])
+            hist_x.set_segments([np.column_stack([t, zs[j, :, 0]]) for j in shown])
             if len(idx):
                 j = idx[-1]
-                cur_q.set_data(t, Z[j, :, 1])
-                cur_x.set_data(t, Z[j, :, 0])
-                strobe(Z[j], BLUE)
-                state["m"].set_offsets(np.column_stack([idx, J[idx]]))
-                best = np.nanmin(J[idx])
-                state["best"].set_text(f"best so far J = {best:.3f}")
-            status.set_text(f"start {i + 1} / {len(J)}   converged: {len(idx)}")
+                cur_q.set_data(t, zs[j, :, 1])
+                cur_x.set_data(t, zs[j, :, 0])
+                strobe(zs[j], BLUE)
+                assert state.m_dots is not None and state.best is not None
+                state.m_dots.set_offsets(np.column_stack([idx, cost[idx]]))
+                best = np.nanmin(cost[idx])
+                state.best.set_text(f"best so far J = {best:.3f}")
+            status.set_text(f"start {i + 1} / {len(cost)}   converged: {len(idx)}")
         else:
             strobe_poles.set_segments([])
             strobe_carts.set_segments([])
@@ -492,7 +530,8 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
             tt = data["best_t"][i]
             for h in head:
                 h.set_xdata([tt])
-            state["mhead"].set_xdata([tt])
+            assert state.mhead is not None
+            state.mhead.set_xdata([tt])
             status.set_text(f"t = {tt:.2f} s   direct J = {data['published_J']:.3f}   "
                             f"found J = {data['best_J']:.3f}")
         return ()

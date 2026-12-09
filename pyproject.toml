@@ -23,11 +23,11 @@ classifiers = [
 # system C compiler).
 dependencies = [
     # The orbit dynamics for auto_optimal_control.orbits.
-    "analytical-astro-prop>=0.3.0",
+    "analytical-astro-prop>=0.4.0",
     "cython>=3.0",
-    "fast-numerical-integration>=0.5.0",
+    "fast-numerical-integration>=0.7.0",
     # Large expressions as graphs (tapes) and their derivatives.
-    "hybrid-variational-compiler>=0.4.0",
+    "hybrid-variational-compiler>=0.5.0",
     "numpy>=2.0",
     "setuptools>=77",
     "sympy>=1.12",
@@ -49,7 +49,7 @@ Repository = "https://github.com/idm23/auto-optimal-control"
 Issues = "https://github.com/idm23/auto-optimal-control/issues"
 
 [dependency-groups]
-dev = ["pytest>=8.0", "scipy>=1.13"]
+dev = ["pyright>=1.1.390", "pytest>=8.0", "ruff>=0.9", "scipy>=1.13"]
 # The documentation site: Sphinx, with the lecture notebooks executed by myst-nb.
 docs = ["ipykernel>=6", "matplotlib>=3.8", "myst-nb>=1.1", "pydata-sphinx-theme>=0.16",
         "scipy>=1.13", "sphinx>=8"]
@@ -70,3 +70,44 @@ auto_optimal_control = ["wrapper_template.pyx", "chains_template.pyx"]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
 markers = ["slow: literature benchmarks (run with --runslow)"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E", "W",  # pycodestyle
+    "F",       # pyflakes
+    "I",       # import sorting
+    "N",       # pep8 naming
+    "UP",      # pyupgrade
+    "B",       # bugbear
+    "C4",      # comprehensions
+    "DTZ",     # naive datetimes
+    "T20",     # print: use logging
+    "SIM",     # simplifiable constructs
+    "PTH",     # pathlib over os.path
+    "RUF",     # ruff's own checks
+    "ANN",     # every function annotated, never with Any
+    "PLW0603", # no global statement (nonlocal is checked in CI: ruff has no rule for it)
+]
+# The figures' captions are typeset: a minus sign, an en dash, Greek letters and a
+# multiplication sign there are meant.
+allowed-confusables = ["−", "–", "×", "ρ", "ν"]
+
+[tool.ruff.lint.per-file-ignores]
+# The lecture notebooks print their results: a cell's printed output is what the reader
+# sees on the page, so print is the notebooks' output, not a stray debugging call.
+"docs/notebooks/*.ipynb" = ["T201"]
+
+[tool.pyright]
+include = ["src", "tests", "benchmarks"]
+# The benchmark scripts import one another as top-level modules (they run from benchmarks/).
+extraPaths = ["benchmarks"]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+# A suppression comment must not silence the checker: fix the code instead.
+enableTypeIgnoreComments = false
+# A bare generic (``list``, ``dict``, ``Callable``) is an implicit Any.
+reportMissingTypeArgument = "error"

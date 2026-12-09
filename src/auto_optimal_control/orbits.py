@@ -22,18 +22,30 @@ weighted by a parameter ``w``: from the zonal problem (``w = 0``) a solution con
 to the perturbed one (``J_n = 0``, ``w = 1``).
 """
 
-import sympy as sp
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+import sympy as sp
 from analytical_astro_prop import equinoctial
 from analytical_astro_prop.forces import Gravity
 
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
 
+if TYPE_CHECKING:
+    from hybrid_variational_compiler.symbolic import Outlined
+
 ELEMENTS = ("p", "f", "g", "h", "k", "L")
 
 
-def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, perturbation=None,
-                        target="osculating", name=None):
+def low_thrust_transfer(
+    *,
+    objective: str = "time",
+    zonal_degree: int = 2,
+    free_node: bool = False,
+    perturbation: "Callable[..., list[sp.Expr | Outlined]] | None" = None,
+    target: str = "osculating",
+    name: str | None = None,
+) -> OptimalControlProblem:
     """A low-thrust orbit transfer.
 
     ``objective`` is ``"time"`` (thrust always on at ``T_max``, minimize ``t_f``) or
@@ -66,66 +78,74 @@ def low_thrust_transfer(*, objective="time", zonal_degree=2, free_node=False, pe
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
     t = sp.Symbol("t", real=True)
     p = sp.Symbol("p", positive=True)
-    f, g, h, k, L = sp.symbols("f g h k L", real=True)
+    f, g, h, k, ell = sp.symbols("f g h k L", real=True)
     m = sp.Symbol("m", positive=True)
     u = sp.symbols("u_r u_t u_n", real=True)
-    T, c = sp.symbols("T_max c", positive=True)
-    J = {n: sp.Symbol(f"J_{n}", real=True) for n in range(2, zonal_degree + 1)}
+    thrust_, c = sp.symbols("T_max c", positive=True)
+    zonals = {n: sp.Symbol(f"J_{n}", real=True) for n in range(2, zonal_degree + 1)}
     x0 = sp.symbols(" ".join(e + "_0" for e in ELEMENTS), real=True)
     xf = sp.symbols(" ".join(e + "_f" for e in ELEMENTS[:5]), real=True)
-    params = [T, c, *J.values(), *x0, *xf]
+    params = [thrust_, c, *zonals.values(), *x0, *xf]
     controls, sets = list(u), [UnitVector(u)]
     if objective == "fuel":
         delta = sp.Symbol("delta", real=True)
         tf = sp.Symbol("t_f", positive=True)
         controls, sets = [*u, delta], [UnitVector(u), Box(delta, 0, 1)]
         params.append(tf)
-        throttle, cost, final_time = delta, T * delta / c, tf
+        throttle, cost, final_time = delta, thrust_ * delta / c, tf
     else:
         throttle, cost, final_time = 1, 1, None
-    gravity = Gravity(1, 1 if J else None, J)
-    accel = T * throttle / m
+    gravity = Gravity(1, 1 if zonals else None, zonals)
+    accel = thrust_ * throttle / m
     thrust = [accel * ui for ui in u]
     kinks = []
     if perturbation is not None:
         w = sp.Symbol("w", real=True)
         params.append(w)
-        mass = (m,) if getattr(perturbation, "mass_dependent", False) else ()
-        thrust = [a + w * d for a, d in zip(thrust, perturbation(t, (p, f, g, h, k, L), *mass))]
-        if hasattr(perturbation, "kinks"):
-            kinks = perturbation.kinks(t, (p, f, g, h, k, L))
-    rates = equinoctial(gravity, (p, f, g, h, k, L), thrust)
-    name = name or f"low_thrust_{objective}" + (f"_j{zonal_degree}" if J else "_two_body")
+        from auto_optimal_control.orbit_forces import ForcePerturbation
+        forces = perturbation if isinstance(perturbation, ForcePerturbation) else None
+        mass = (m,) if forces is not None and forces.mass_dependent else ()
+        thrust = [a + w * d for a, d in zip(thrust, perturbation(t, (p, f, g, h, k, ell), *mass), strict=True)]
+        if forces is not None:
+            kinks = forces.kinks(t, (p, f, g, h, k, ell))
+    rates = equinoctial(gravity, (p, f, g, h, k, ell), thrust)
+    name = name or f"low_thrust_{objective}" + (f"_j{zonal_degree}" if zonals else "_two_body")
     if perturbation is not None and name is not None:
-        name += "_" + getattr(perturbation, "name", "perturbed")
+        from auto_optimal_control.orbit_forces import ForcePerturbation
+        name += "_" + (perturbation.name if isinstance(perturbation, ForcePerturbation) else "perturbed")
     if target not in ("osculating", "mean", "zonal_mean"):
         raise ValueError(f"target is 'osculating', 'mean' or 'zonal_mean', not {target!r}")
     final = (p, f, g, h, k)
     if target == "mean":
         from auto_optimal_control.averaged import mean_elements
-        final = mean_elements((p, f, g, h, k, L), t, m, zonal_degree=zonal_degree, perturbation=perturbation,
+        from auto_optimal_control.orbit_forces import ForcePerturbation
+        if perturbation is not None and not isinstance(perturbation, ForcePerturbation):
+            raise TypeError("a mean target averages a ForcePerturbation, not a plain callable")
+        final = mean_elements((p, f, g, h, k, ell), t, m, zonal_degree=zonal_degree, perturbation=perturbation,
                               w=sp.Symbol("w", real=True))
         name += "_mean_target"
     elif target == "zonal_mean":
         from auto_optimal_control.averaged import mean_elements
-        Jbar = {n: sp.Symbol(f"Jbar_{n}", real=True) for n in J}
-        params.extend(Jbar.values())
-        final = mean_elements((p, f, g, h, k, L), t, m, zonal_degree=zonal_degree, zonal=Jbar,
-                              graph=getattr(perturbation, "graph", None))
+        from auto_optimal_control.orbit_forces import ForcePerturbation
+        jbar = {n: sp.Symbol(f"Jbar_{n}", real=True) for n in zonals}
+        params.extend(jbar.values())
+        final = mean_elements((p, f, g, h, k, ell), t, m, zonal_degree=zonal_degree, zonal=jbar,
+                              graph=perturbation.graph if isinstance(perturbation, ForcePerturbation) else None)
         name += "_zonal_mean_target"
     if free_node:
         name += "_free_node"
         terminal = [final[3] ** 2 + final[4] ** 2 - (xf[3] ** 2 + xf[4] ** 2)]
-        pairs = zip(final[:3], xf[:3])
+        pairs = zip(final[:3], xf[:3], strict=True)
     else:
-        terminal, pairs = [], zip(final, xf)
+        terminal, pairs = [], zip(final, xf, strict=True)
     if target != "osculating":
         final_state = {}
         terminal = [e - v for e, v in pairs] + terminal
     else:
-        final_state = dict(pairs)
+        # The osculating elements are the states themselves.
+        final_state = {s: v for s, v in pairs if isinstance(s, sp.Symbol)}
     return OptimalControlProblem(
-        name=name, time=t, states=[p, f, g, h, k, L, m], controls=controls, params=params,
-        dynamics=[*rates, -T * throttle / c], running_cost=cost,
+        name=name, time=t, states=[p, f, g, h, k, ell, m], controls=controls, params=params,
+        dynamics=[*rates, -thrust_ * throttle / c], running_cost=cost,
         initial_state=[*x0, 1], final_state=final_state, terminal_constraints=terminal,
         final_time=final_time, control_sets=sets, kinks=kinks)

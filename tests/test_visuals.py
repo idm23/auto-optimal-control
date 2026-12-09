@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 
 
 @pytest.mark.slow
-def test_cart_pole_recording_and_animation(kernel_cache, tmp_path):
+def test_cart_pole_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     from visuals import cart_pole
 
@@ -37,7 +37,7 @@ def test_cart_pole_recording_and_animation(kernel_cache, tmp_path):
 
 
 @pytest.mark.slow
-def test_earth_mars_recording_and_animation(kernel_cache, tmp_path):
+def test_earth_mars_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     from visuals import earth_mars
 
@@ -57,7 +57,7 @@ def test_earth_mars_recording_and_animation(kernel_cache, tmp_path):
 
 
 @pytest.mark.slow
-def test_bryson_denham_recording_and_animation(kernel_cache, tmp_path):
+def test_bryson_denham_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     from visuals import bryson_denham
 
@@ -74,7 +74,7 @@ def test_bryson_denham_recording_and_animation(kernel_cache, tmp_path):
 
 
 @pytest.mark.slow
-def test_velocity_limit_recording_and_animation(kernel_cache, tmp_path):
+def test_velocity_limit_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     from visuals import velocity_limit
 
@@ -91,7 +91,7 @@ def test_velocity_limit_recording_and_animation(kernel_cache, tmp_path):
 
 
 @pytest.mark.slow
-def test_speed_limit_recording_and_animation(kernel_cache, tmp_path):
+def test_speed_limit_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     from visuals import speed_limit
 
@@ -107,7 +107,7 @@ def test_speed_limit_recording_and_animation(kernel_cache, tmp_path):
         assert (tmp_path / f"speed_limit_{stage}.png").exists()
 
 
-def test_every_suite_states_its_problem():
+def test_every_suite_states_its_problem() -> None:
     pytest.importorskip("matplotlib")
     from animate import SUITES
 
@@ -118,7 +118,7 @@ def test_every_suite_states_its_problem():
 
 
 @pytest.mark.slow
-def test_goddard_recording_and_animation(kernel_cache, tmp_path):
+def test_goddard_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     from visuals import goddard
 
