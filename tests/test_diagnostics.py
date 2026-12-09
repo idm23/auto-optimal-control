@@ -60,14 +60,14 @@ def test_a_solve_reports_what_it_ran_into(axis: "tuple[Homotopy, HomotopyResult]
     _, r = axis
     assert isinstance(r, HomotopySuccess)
     d = r.diagnostics
-    assert set(d) == {"evaluations", "steps", "rejected", "rules", "oracles", "snapshots", "routes"}
-    assert d["steps"].get("converged", 0) > 0
-    assert set(d["evaluations"]) <= CLASSES
+    assert set(d.record()) == {"evaluations", "steps", "rejected", "rules", "oracles", "snapshots", "routes"}
+    assert d.steps.get("converged", 0) > 0
+    assert set(d.evaluations) <= CLASSES
 
 
 def test_a_snapshot_rebuilds_its_step(axis: "tuple[Homotopy, HomotopyResult]") -> None:
     h, r = axis
-    paths = r.diagnostics["snapshots"]
+    paths = r.diagnostics.snapshots
     assert paths
     for path in paths:
         snap = load_snapshot(path)

@@ -213,7 +213,7 @@ def run(census: Census, name: str) -> CensusRow:
         row = _row(census, name, c, r, time.time() - t0)
     except Exception as exc:          # a case that raises is a result too
         row = CensusRow(name=name, exact=False, sec=0.0, tf=None, msg=repr(exc)[:80],
-                        diagnostics=Diagnostics().as_dict())
+                        diagnostics=Diagnostics().summary().record())
     if c is not None:
         _export(census, name, c, row, r)
     return row
@@ -224,7 +224,7 @@ def _row(census: Census, name: str, c: OrbitCase, r: HomotopyResult, sec: float)
     solution = r.solution if isinstance(r, HomotopySuccess) else None
     row = CensusRow(name=name, exact=solution is not None, sec=round(sec, 3),
                     tf=None if solution is None else float(solution.tf), msg=r.message[:80],
-                    tf_estimate=c["tf_estimate"], diagnostics=r.diagnostics)
+                    tf_estimate=c["tf_estimate"], diagnostics=r.diagnostics.record())
     cap = census.args.cap
     if row["exact"] and row["sec"] > cap:
         row.update({"exact": False, "tf": None, "msg": f"over the {cap:g} s cap (solved in {row['sec']} s)"})

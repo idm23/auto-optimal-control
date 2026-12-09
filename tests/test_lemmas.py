@@ -48,7 +48,7 @@ def test_the_objects_of_an_acceleration_limit_have_their_closed_forms(axis: "tup
 def test_the_lemmas_hold_on_the_path_and_the_answer(axis: "tuple[Homotopy, HomotopySuccess]") -> None:
     _, r = axis
     assert ("boundary", "a_max") in r.arcs
-    assert r.diagnostics["oracles"] == {}
+    assert r.diagnostics.oracles == {}
     assert check(r.shooting, r.solution.v) == LemmaFailures()
 
 
@@ -87,7 +87,7 @@ def test_the_drift_axis_has_a_velocity_dependent_margin(drift: Homotopy) -> None
     a, d = obj.rate_parts(c, 0.0, z)
     assert np.allclose(a, [1.0]) and abs(d - 2 * 0.5 * 0.8 * 0.4) < 1e-12
     assert abs(obj.margin(c, 0.0, z) - (1.0 - 0.32)) < 1e-12
-    assert r.diagnostics["oracles"] == {}
+    assert r.diagnostics.oracles == {}
     assert isinstance(r, HomotopySuccess)
     assert check(sh, r.solution.v) == LemmaFailures()
 

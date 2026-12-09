@@ -100,7 +100,7 @@ import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.build import build_kernels, running_cost
-from auto_optimal_control.diagnostics import Diagnostics, DiagnosticsRecord
+from auto_optimal_control.diagnostics import Diagnostics, DiagnosticsSummary
 from auto_optimal_control.expressions import substitute
 from auto_optimal_control.pipeline import (
     Accept,
@@ -465,7 +465,7 @@ class HomotopySuccess:
     policy: str = ""
     stages: list["HomotopyResult"] = field(default_factory=list)
     #: What the solve ran into (:class:`~auto_optimal_control.diagnostics.Diagnostics`).
-    diagnostics: DiagnosticsRecord = field(default_factory=lambda: Diagnostics().as_dict())
+    diagnostics: DiagnosticsSummary = field(default_factory=DiagnosticsSummary)
 
     @property
     def exact(self) -> bool:
@@ -493,7 +493,7 @@ class HomotopyFailure:
     message: str = ""
     policy: str = ""
     stages: list["HomotopyResult"] = field(default_factory=list)
-    diagnostics: DiagnosticsRecord = field(default_factory=lambda: Diagnostics().as_dict())
+    diagnostics: DiagnosticsSummary = field(default_factory=DiagnosticsSummary)
 
     @property
     def exact(self) -> bool:
@@ -3006,9 +3006,9 @@ class Homotopy:
                     out = (self._entries(xs), np.asarray(xsol.v, dtype=float),
                            (float(j_), replace(xsol, result=None),
                             bool(getattr(xs, "tangent_junctions", False))))
-                conn.send((out, self.diagnostics.as_dict()))
+                conn.send((out, self.diagnostics.summary()))
             except Exception:
-                conn.send((None, Diagnostics().as_dict()))
+                conn.send((None, Diagnostics().summary()))
             conn.close()
 
         running = []
@@ -3056,7 +3056,7 @@ class Homotopy:
                 try:
                     out, diag = conn.recv()
                 except EOFError:
-                    out, diag = None, Diagnostics().as_dict()
+                    out, diag = None, Diagnostics().summary()
                 running.remove(item)
                 p.join(timeout=1)
                 self.diagnostics.routes.append(
@@ -5531,7 +5531,7 @@ class Homotopy:
             self.active_set_seconds = budget
             self._solve_end = None
         r.policy = self.policy_text
-        r.diagnostics = self.diagnostics.as_dict()
+        r.diagnostics = self.diagnostics.summary()
         return r
 
     @property

@@ -279,7 +279,7 @@ def run(name: str) -> ArmRow:
         solution = r.solution if isinstance(r, HomotopySuccess) else None
         row = ArmRow(name=name, exact=solution is not None, sec=round(time.time() - t0, 3),
                      tf=None if solution is None else float(solution.tf), msg=r.message[:80],
-                     diagnostics=r.diagnostics)
+                     diagnostics=r.diagnostics.record())
         cap = getattr(CENSUS.args, "cap", None)
         if cap is not None and row["exact"] and row["sec"] > cap:
             # Over the cap is a failure, even if it solved in the end.
@@ -292,7 +292,7 @@ def run(name: str) -> ArmRow:
             row["orders"] = classify(r.shooting, solution.v)
     except Exception as exc:          # a case that raises is a result too
         row = ArmRow(name=name, exact=False, sec=0.0, tf=None, msg=repr(exc)[:80],
-                     diagnostics=Diagnostics().as_dict())
+                     diagnostics=Diagnostics().summary().record())
     export = CENSUS.export
     if export and p is not None:
         try:

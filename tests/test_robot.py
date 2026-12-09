@@ -448,7 +448,7 @@ def test_rule_r24_ends_at_the_stated_weight(kernel_cache: "Path", taus: tuple[fl
                  policy=SecondaryCost(), outline_above=0)
     h.weight_start = 10
     r = h.solve([1, 1, 1, 1, 1.5, 1.0, 1.0, *taus], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert isinstance(r, HomotopySuccess) and r.diagnostics["rules"].get("R24") == 1
+    assert isinstance(r, HomotopySuccess) and r.diagnostics.rules.get("R24") == 1
     assert r.shooting.params[len(h.problem.params)] == 0.01
     assert isinstance(r, HomotopySuccess), r.message
     assert r.solution.tf == pytest.approx(t_f, abs=2e-6)
