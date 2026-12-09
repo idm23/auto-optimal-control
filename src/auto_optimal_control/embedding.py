@@ -105,7 +105,7 @@ class ExtremalSet:
         d = np.load(path)
         arcs = [tuple((str(e), int(c)) for e, c in a) for a in json.loads(str(d["arcs"]))]
         values = [tuple(tuple(v) for v in vals) for vals in json.loads(str(d["values"]))]
-        return cls(float(d["t0"]), d["x0"], d["lam0"], d.tf, d["xf"], d["lamf"], d.cost,
+        return cls(float(d["t0"]), d["x0"], d["lam0"], d["tf"], d["xf"], d["lamf"], d["cost"],
                    arcs, values)
 
 

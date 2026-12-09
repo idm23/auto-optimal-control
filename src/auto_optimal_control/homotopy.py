@@ -3516,7 +3516,8 @@ class Homotopy:
         ``rtol T`` that is inside the integration's own error, so no order of the two
         can be told from the other (by symmetry, rate arcs of a rest-to-rest motion
         enter and leave at one instant, and their computed times differ by rounding)."""
-        floor = float(getattr(self, "options", {}).get("rtol", 0.0))
+        options: Tolerances | None = getattr(self, "options", None)     # a stub may have none
+        floor = 0.0 if options is None else float(options.rtol)
         if getattr(self, "coincident_junctions", False):
             return max(float(self.coincide_tol), floor)
         return floor

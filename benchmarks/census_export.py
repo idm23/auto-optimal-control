@@ -156,7 +156,7 @@ def write_manifest(out_dir: str | Path) -> int:
         d = json.loads(f.read_text())
         cases.append({"file": f.name, "name": d["name"], "family": d["family"],
                       "index": d["index"], "setting": d["setting"], "solved": d["solved"],
-                      "seconds": d["seconds"], "tf": d.tf, "rates": "rate_limits" in d,
+                      "seconds": d["seconds"], "tf": d["tf"], "rates": "rate_limits" in d,
                       "positions": "position_limits" in d,
                       "obstacle": d.get("obstacle", {}).get("kind")})
     (out / "manifest.json").write_text(json.dumps({"cases": cases}, indent=1))

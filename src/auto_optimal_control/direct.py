@@ -246,7 +246,7 @@ def solve(
         chi += [0.0] * len(psi)
     cost = cost + phi_e
 
-    w = (([tf_var] if tf_var is not None else []) + [v for pair in zip(x_mat, u_mat, strict=True) for v in pair]
+    w = (([tf_var] if tf_var is not None else []) + [v for pair in zip(x_mat[:-1], u_mat, strict=True) for v in pair]
          + [x_mat[n_vec]])
     wlo, whi, w0 = [], [], []
     if guess is not None:
