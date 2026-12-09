@@ -9,7 +9,7 @@ grows.
 
 import warnings
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -140,24 +140,17 @@ def test_monitor_constraint_leaves_the_dynamics_alone(
     assert sol.max_violation == pytest.approx(0.05, rel=1e-6)
 
 
-class Outputs(TypedDict, total=False):
-    """What a run carries besides the flow."""
-
-    stm: bool
-    cost: bool
-    param_sensitivity: bool
-
-
 def test_every_run_sees_the_same_crossings(bd: "Kernels") -> None:
     """The residual, cost, STM and fine-step runs of one extremal agree on the
     crossings, so Newton's residual and Jacobian describe the same dynamics."""
     ref = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, max_step=1e-3)).constraint_times
     assert ref.size == 2
-    runs: list[Outputs] = [{}, {"cost": True}, {"stm": True}, {"stm": True, "cost": True},
-                           {"stm": True, "param_sensitivity": True}]
-    for kw in runs:
-        r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, **kw))
-        np.testing.assert_allclose(r.constraint_times, ref, rtol=1e-9, err_msg=str(kw))
+    # (stm, cost, param_sensitivity): what a run carries besides the flow
+    runs = [(False, False, False), (False, True, False), (True, False, False), (True, True, False),
+            (True, False, True)]
+    for stm, cost, sens in runs:
+        r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=stm, cost=cost, param_sensitivity=sens))
+        np.testing.assert_allclose(r.constraint_times, ref, rtol=1e-9, err_msg=str((stm, cost, sens)))
 
 
 def test_stm_matches_finite_differences_across_crossings(bd: "Kernels") -> None:

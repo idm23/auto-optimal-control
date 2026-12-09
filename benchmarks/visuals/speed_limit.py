@@ -23,7 +23,6 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
 
 import numpy as np
 from matplotlib.artist import Artist
@@ -69,7 +68,8 @@ V, D, UMAX = 1.0, 3.0, 1.0
 N_T = 401
 
 
-class _Parts(TypedDict):
+@dataclass(frozen=True)
+class _Parts:
     """The steps of :func:`speed_limit_record`: the penalty path, the multi-arc seed
     and the smoothing path, as ``(value, solution)``."""
 
@@ -179,19 +179,19 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     us: list[NDArray[np.float64]] = []
     tfs: list[float] = []
     viol: list[float] = []
-    for rho, s in parts["penalty"]:
+    for rho, s in parts.penalty:
         tr = ks.trajectory(0, s.z0, s.tf, [V, D, UMAX, 1.0, rho], t_eval=tt * s.tf)
         zs.append(tr.z)
         us.append(tr.u[:, 0])
         tfs.append(s.tf)
         viol.append(s.max_violation)
-    out.update(rho=np.array([r for r, _ in parts["penalty"]]), pen_z=np.array(zs),
+    out.update(rho=np.array([r for r, _ in parts.penalty]), pen_z=np.array(zs),
                pen_u=np.array(us), pen_tf=np.array(tfs), pen_viol=np.array(viol))
     # 2. Smoothing continuation with exact arcs.
 
     zs, us, tfs = [], [], []
     epss: list[float] = []
-    for eps, s in parts["eps"]:
+    for eps, s in parts.eps:
         shoot = MultiArcShooting(ks, [V, D, UMAX, eps, 0.0], [("boundary", "v_max")])
         z, u, tf, _ = _sample(shoot, s.v, tt)
         zs.append(z)
@@ -202,7 +202,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     # 3. Bang-bang exact arcs: every residual evaluation.
     zs, us, tfs = [], [], []
     res: list[float] = []
-    seed = parts["eps"][-1][1].v
+    seed = parts.eps[-1][1].v
     for w, r in [(seed, float(np.linalg.norm(bang.residual(seed)))), *bang.evaluations]:
         try:
             z, u, tf, _ = _sample(bang, w, tt)
@@ -223,7 +223,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     xr, vr, ur, tfr = _no_limit(clock)
     out.update(ref_x=xr, ref_v=vr, ref_u=ur, ref_tf=np.asarray(tfr))
     if verbose:
-        logger.info(f"{len(parts['penalty'])} penalty solves, {len(epss)} smoothing steps to "
+        logger.info(f"{len(parts.penalty)} penalty solves, {len(epss)} smoothing steps to "
                     f"eps = {epss[-1]:.0e}, bang-bang in {len(bang.evaluations)} evaluations: "
                     f"t_f = {sol.tf:.15f} (closed form {D / V + V / UMAX})")
     return out

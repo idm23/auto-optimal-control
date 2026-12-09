@@ -31,7 +31,7 @@ exterior penalty ``penalty / 2 * max(0, g)**2`` to the running cost.
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, TypeAlias
 
 import sympy as sp
 
@@ -111,17 +111,19 @@ class PathConstraint:
         object.__setattr__(self, "barrier", None if barrier is None else sp.sympify(barrier))
 
 
-class Certified(TypedDict, total=False):
-    """What a constructor has proved about its own expressions, each with its lemma.
+@dataclass(frozen=True)
+class Certified:
+    """What a constructor has proved about its own expressions, each with its lemma
+    (None: not claimed).
 
     ``mass_matrix_positive_definite`` and ``limit_control_rows`` are ``(holds, evidence)``:
     the lemma's text, and each torque limit's ``(joint, sign)`` by name.
     ``limits_time_reversible`` is ``(lemma, image)``: each limit's name and the name of
     the limit reversal maps it to."""
 
-    mass_matrix_positive_definite: tuple[bool, str]
-    limit_control_rows: tuple[bool, dict[str, tuple[int, int]]]
-    limits_time_reversible: tuple[str, dict[str, str]]
+    mass_matrix_positive_definite: tuple[bool, str] | None = None
+    limit_control_rows: tuple[bool, dict[str, tuple[int, int]]] | None = None
+    limits_time_reversible: tuple[str, dict[str, str]] | None = None
 
 
 class OptimalControlProblem:
@@ -166,7 +168,7 @@ class OptimalControlProblem:
         kind changes the flow's derivative in the start (the state transition
         matrix passes unchanged).
     name : str
-    certified : dict, optional
+    certified : Certified, optional
         Properties the constructor has proved about its own expressions, by
         name, each ``(holds, lemma)``; read by :func:`~auto_optimal_control.certificates.certify`.
     """
@@ -203,7 +205,7 @@ class OptimalControlProblem:
         #: (:func:`~auto_optimal_control.averaged.averaged_transfer`).
         self.graph: Graph | None = None
         # Properties proved by the constructor (see auto_optimal_control.certificates).
-        self.certified: Certified = Certified(**certified) if certified else Certified()
+        self.certified = certified if certified is not None else Certified()
         if not self.states:
             raise ValueError("at least one state is required")
 

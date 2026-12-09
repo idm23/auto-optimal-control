@@ -184,8 +184,9 @@ def check(
         t_prev, bad_i, bad_e = ta, False, False
         for t in times[1:-1]:
             try:
-                z = np.asarray(k.propagate_boundary(c, t_prev, z, t, p, **shoot.integrator).z,
-                               dtype=float)[:2 * obj.n]
+                o = shoot.options
+                z = np.asarray(k.propagate_boundary(c, t_prev, z, t, p, method=o.method, rtol=o.rtol,
+                                                    atol=o.atol).z, dtype=float)[:2 * obj.n]
             except RuntimeError:
                 break
             t_prev = t

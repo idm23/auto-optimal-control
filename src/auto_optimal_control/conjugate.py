@@ -35,8 +35,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root_scalar
 
-from auto_optimal_control.kernel_types import PropagationFailure
-from auto_optimal_control.shooting import IntegrationOptions
+from auto_optimal_control.kernel_types import FreePropagationResult, PropagationFailure
 
 if TYPE_CHECKING:
     from auto_optimal_control.shooting import SingleShooting
@@ -114,11 +113,17 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     grid = np.linspace(t0, tf, n + 1)
     z = np.concatenate([x0, lam0])
     phi = np.eye(2 * nx)
-    opts = IntegrationOptions(**shooting.options)
-    opts.pop("terminate", None)
+    o, sw = shooting.options, shooting.switches
+
+    def propagate(ta: float, za: NDArray[np.float64], tb: float) -> FreePropagationResult:
+        # The shooting's integration, carried past a violation (no terminate).
+        return k.propagate(ta, za, tb, shooting.params, stm=True, method=o.method, rtol=o.rtol,
+                           atol=o.atol, max_switches=sw.max_switches, n_interior=sw.n_interior,
+                           constraint_events=sw.constraint_events)
+
     dets, starts = [0.0], [(z, phi)]
     for a, b in pairwise(grid):
-        r = k.propagate(a, z, b, shooting.params, stm=True, **opts)
+        r = propagate(a, z, b)
         if isinstance(r, PropagationFailure):
             return ConjugateNotApplicable(f"propagation failed at t = {a} (status {int(r.reason)})")
         z = r.z
@@ -132,7 +137,7 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
         za, pa = starts[j - 1]
         if s <= grid[j - 1]:
             return dets[j - 1]
-        r = k.propagate(grid[j - 1], za, s, shooting.params, stm=True, **opts)
+        r = propagate(grid[j - 1], za, s)
         if isinstance(r, PropagationFailure):
             raise RuntimeError(f"propagation failed at t = {s} (status {int(r.reason)})")
         return _normalized_det((np.asarray(r.stm) @ pa @ y0)[:nx])

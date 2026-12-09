@@ -268,7 +268,8 @@ class Polisher:
         h = self.h
         h.params = np.asarray(self.params_of(x0, xf), dtype=float)
         kx, px = h.exact_kernels, h.exact_params()
-        shoot = MultiArcShooting(kx, px, arcs, x0=x0, open_end=True, nodes=self.nodes, **h.options)
+        shoot = MultiArcShooting(kx, px, arcs, x0=x0, open_end=True, nodes=self.nodes,
+                                 rtol=h.options.rtol, atol=h.options.atol)
         if not kx.N_SWITCHING:
             shoot.tangent_junctions = True
         shoot.max_nfev = h.attempt_nfev

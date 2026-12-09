@@ -291,7 +291,6 @@ def test_held_set_events_follow_the_riding_in_fewer_steps(clipped_two_ways: "tup
     ks, kn = clipped_two_ways
     p = np.array([1, 1, 1, 1, 1.5, 1, 1.0, 2.2, 2.0])
     rng = np.random.default_rng(3)
-    opts: Tolerances = {"rtol": 1e-12, "atol": 1e-12}
     nfev_old = nfev_new = changed = unchanged = 0
     err_old: list[float] = []
     err_new: list[float] = []
@@ -301,10 +300,11 @@ def test_held_set_events_follow_the_riding_in_fewer_steps(clipped_two_ways: "tup
             z[ks.N_STATES:] *= rng.choice([0.01, 0.05, 0.3])
             try:
                 kn.boundary_control(arc, 0.3, z, p)
-                a = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, stm=True, **opts))
+                a = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, stm=True, rtol=1e-12, atol=1e-12))
             except RuntimeError:
                 continue
-            b = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True, **opts))
+            b = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
+                                                     rtol=1e-12, atol=1e-12))
             assert isinstance(b, HeldPropagationSuccess)          # no fallback
             np.testing.assert_allclose(b.z, a.z, rtol=0, atol=1e-9)
             a_stm, b_stm = a.stm, b.stm
@@ -341,7 +341,7 @@ def test_held_guards_tested_inside_steps_find_a_saturation_within_one_step(
     _, kn = clipped_two_ways
     p = np.array([1, 1, 1, 1, 1.5, 1, 1.0, 2.2, 2.0])
     rng = np.random.default_rng(3)
-    loose: Tolerances = {"rtol": 1e-6, "atol": 1e-6}
+    loose = Tolerances(rtol=1e-6, atol=1e-6)
     lost = compared = 0
     for arc in range(4):
         for _ in range(200):
@@ -353,11 +353,12 @@ def test_held_guards_tested_inside_steps_find_a_saturation_within_one_step(
                 ref = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, rtol=1e-13, atol=1e-14))
             except RuntimeError:
                 continue
-            ends = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, **loose))
+            ends = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True,
+                                                        rtol=loose.rtol, atol=loose.atol))
             inner = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, held_interior=4,
-                                                         **loose))
+                                                         rtol=loose.rtol, atol=loose.atol))
             inner_stm = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, held_interior=4,
-                                              stm=True, **loose))
+                                              stm=True, rtol=loose.rtol, atol=loose.atol))
             if not (isinstance(ends, HeldPropagationSuccess) and isinstance(inner, HeldPropagationSuccess)
                     and isinstance(inner_stm, HeldPropagationSuccess)):
                 continue                   # fell back to the integration without events

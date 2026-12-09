@@ -19,7 +19,7 @@ from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.pontryagin import OUTLINE_ABOVE_OPS
-from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, Tolerances
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -288,12 +288,11 @@ def assert_riding_sensitivities(
         # At 1e-12 the integration's noise over a relative step of 1e-4 is near 1e-6 of
         # the scale, and the difference's truncation O(1e-8) (at 1e-10 the noise is
         # larger than the difference's accuracy on the arm).
-        tight: Tolerances = {"rtol": 1e-12, "atol": 1e-14}
         dz_dp = expect_success(k.propagate_boundary(aid, ta, za, tb, p, stm=True, param_sensitivity=True,
-                                                    **tight)).dz_dp
+                                                    rtol=1e-12, atol=1e-14)).dz_dp
         assert dz_dp is not None
-        fd = central(lambda q, aid=aid, ta=ta, tb=tb, tight=tight, za=za:
-                     expect_success(k.propagate_boundary(aid, ta, za, tb, q, **tight)).z, h_=1e-4)
+        fd = central(lambda q, aid=aid, ta=ta, tb=tb, za=za:
+                     expect_success(k.propagate_boundary(aid, ta, za, tb, q, rtol=1e-12, atol=1e-14)).z, h_=1e-4)
         np.testing.assert_allclose(dz_dp, fd, atol=1e-5 * max(1.0, np.abs(fd).max()))
 
 

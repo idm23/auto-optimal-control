@@ -52,13 +52,6 @@ logger = logging.getLogger(__name__)
 _FAILURES = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
 
 
-class CappedOptions(Tolerances):
-    """The integration options of a boundary arc's propagation: the tolerances and an
-    evaluation cap."""
-
-    max_nfev: int
-
-
 class RejectedError(Exception):
     """A draw that does not give a valid extremal; ``reason`` says why."""
 
@@ -164,7 +157,7 @@ class ExtremalGenerator:
     ) -> None:
         self.kernels = k = kernels
         self.params = np.asarray(params, dtype=float)
-        self.options: Tolerances = {"rtol": rtol, "atol": atol}
+        self.options = Tolerances(rtol=rtol, atol=atol)
         # Right-hand-side evaluations allowed per integration: past this a stiff or
         # stalled integration fails instead of running on (the shooting has its own).
         self.max_nfev = 200000
@@ -210,10 +203,6 @@ class ExtremalGenerator:
         # How far past the drawn duration a motion may be extended to reach a peak.
         self.extend = 3.0
 
-    @property
-    def _capped(self) -> "CappedOptions":
-        return {**self.options, "max_nfev": self.max_nfev}
-
     def _out_of_time(self) -> None:
         if time.perf_counter() > self._deadline:
             raise RejectedError("out of time", f"{self.max_seconds} s")
@@ -241,7 +230,7 @@ class ExtremalGenerator:
         entries = [(kind, c) for _, _, kind, c, _ in events]
         order = [i for _, _, kind, _, i in events if kind == "enter"]
         shoot = MultiArcShooting(self.kernels, self.params, entries, x0=x0, open_end=True,
-                                 **self.options)
+                                 rtol=self.options.rtol, atol=self.options.atol)
         if self.regular:
             shoot.tangent_junctions = True
         shoot.max_nfev = 200000
@@ -359,7 +348,8 @@ class ExtremalGenerator:
             for tg in grid[1:]:
                 self._out_of_time()
                 try:
-                    r = k.propagate_boundary(aid, t_prev, z, tg, p, **self._capped)
+                    r = k.propagate_boundary(aid, t_prev, z, tg, p,
+                                             rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
                     z_next = r.z if isinstance(r, PropagationSuccess) else None
                 except RuntimeError:
                     z_next = None
@@ -376,7 +366,9 @@ class ExtremalGenerator:
                         self._out_of_time()
                         mid = 0.5 * (lo + hi)
                         try:
-                            rm = k.propagate_boundary(aid, t_prev, z, mid, p, **self._capped)
+                            rm = k.propagate_boundary(aid, t_prev, z, mid, p,
+                                                      rtol=self.options.rtol, atol=self.options.atol,
+                                                      max_nfev=self.max_nfev)
                             ok = isinstance(rm, PropagationSuccess) and np.isfinite(mu_at(mid, rm.z))
                         except RuntimeError:
                             ok = False
@@ -392,7 +384,9 @@ class ExtremalGenerator:
                     lo, hi, zlo = t_prev, tg, z
                     for _ in range(60):
                         mid = 0.5 * (lo + hi)
-                        rm = k.propagate_boundary(aid, lo, zlo, mid, p, **self._capped)
+                        rm = k.propagate_boundary(aid, lo, zlo, mid, p,
+                                                  rtol=self.options.rtol, atol=self.options.atol,
+                                                  max_nfev=self.max_nfev)
                         if mu_at(mid, rm.z) < 0:
                             hi = mid
                         else:
@@ -582,10 +576,11 @@ class ExtremalGenerator:
             held = flags or {}
             arc = shoot._free_arc(ta, za, held)
             r = k.propagate(ta, za, t, p, constraint_events=False, arc=arc,
-                            frozen=sorted(held), **self._capped)
+                            frozen=sorted(held), rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
         else:
             assert aid is not None, "a boundary segment names its arc"
-            r = k.propagate_boundary(aid, ta, za, t, p, **self._capped)
+            r = k.propagate_boundary(aid, ta, za, t, p,
+                                     rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
         if isinstance(r, PropagationFailure):
             raise ShootingError(f"propagation failed with status {int(r.reason)}")
         return r.z
@@ -1147,7 +1142,8 @@ class ExtremalGenerator:
             curvature = float(k.constraint_acceleration(c, t, z, p)[0])
         except RuntimeError:
             h = 1e-4
-            r = k.propagate(t, z, t - h, p, constraint_events=False, **self._capped)
+            r = k.propagate(t, z, t - h, p, constraint_events=False,
+                            rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
             if isinstance(r, PropagationFailure) or k.constraint(t - h, r.z, p)[c] >= 0:
                 raise RejectedError("anchor not reached from inside") from None
             return z
@@ -1171,7 +1167,8 @@ class ExtremalGenerator:
 
         def rows(z: NDArray[np.float64], jac: bool) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
             e = self._entry_rows(c, self.t0, z)
-            r = k.propagate(t_a, z, self.t0, p, stm=jac, constraint_events=False, **self._capped)
+            r = k.propagate(t_a, z, self.t0, p, stm=jac, constraint_events=False,
+                            rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
             if isinstance(r, PropagationFailure):
                 raise ShootingError(f"propagation failed with status {int(r.reason)}")
             res = np.r_[e, r.z[idx] - target]
@@ -1255,13 +1252,15 @@ class ExtremalGenerator:
         # crossed the other way. Instead the stretch is sampled, and the motion starts
         # just after the last point where a limit is broken.
         eps = 1e-7 * before
-        r = k.propagate(t_a, za, t_a - eps, p, constraint_events=False, **self._capped)
-        rb = k.propagate(t_a - eps, r.z, self.t0, p, constraint_events=False, **self._capped)
+        r = k.propagate(t_a, za, t_a - eps, p, constraint_events=False,
+                        rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
+        rb = k.propagate(t_a - eps, r.z, self.t0, p, constraint_events=False,
+                         rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
         if isinstance(rb, PropagationFailure):
             raise RejectedError("propagation failed", f"status {int(rb.reason)}")
         ts = np.linspace(self.t0, t_a - eps, 400)
         tr = k.trajectory(self.t0, rb.z, t_a - eps, p, t_eval=ts, constraint_events=False,
-                          **self.options)
+                          rtol=self.options.rtol, atol=self.options.atol)
         tol_g = 1e-9 * np.maximum(1.0, np.abs(tr.g).max(axis=0))
         broken = np.flatnonzero((tr.g > tol_g).any(axis=1))
         t_start = self.t0
@@ -1270,7 +1269,7 @@ class ExtremalGenerator:
             for _ in range(50):                      # the last crossing, by bisection
                 mid = 0.5 * (lo + hi)
                 zm = k.propagate(t_a - eps, r.z, mid, p, constraint_events=False,
-                                 **self._capped).z
+                                 rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev).z
                 if (k.constraint(mid, zm, p) > tol_g).any():
                     lo = mid
                 else:
@@ -1280,7 +1279,8 @@ class ExtremalGenerator:
                 raise RejectedError("violated before the anchor", "the start is fixed")
             if t_a - t_start < 1e-3 * before:
                 raise RejectedError("violated just before the anchor")
-            rb = k.propagate(t_a - eps, r.z, t_start, p, constraint_events=False, **self._capped)
+            rb = k.propagate(t_a - eps, r.z, t_start, p, constraint_events=False,
+                             rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
         # Shift time so the motion starts at t0 (the problem does not depend on time).
         shift = t_start - self.t0
         x0, lam0 = rb.z[:n], rb.z[n:]

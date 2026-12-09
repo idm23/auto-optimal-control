@@ -13,7 +13,7 @@ from auto_optimal_control.build import Kernels
 from auto_optimal_control.diagnostics import Diagnostics, load_snapshot, replay
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
-from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution
+from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution, Tolerances
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -673,7 +673,7 @@ def test_junctions_crossed_below_the_integration_tolerance_coincide_without_r38(
     values = [(0.5, 0.8, None), (0.5 - 7.7e-17, 0.8, None)]
     h, shoot = _stub_structure(monkeypatch, arcs, values, [2, 2], duration=1.0)
     shoot.event_times = lambda v: [values[0][0], values[1][0]]
-    h.options = {"rtol": 1e-12, "atol": 1e-12}
+    h.options = Tolerances(rtol=1e-12, atol=1e-12)
     h.coincident_junctions, h.coincide_tol = False, 1e-8
     assert h._coincide() == 1e-12
     assert MultiArcShooting.in_order(shoot, _V, tol=h._coincide())

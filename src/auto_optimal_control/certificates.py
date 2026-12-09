@@ -16,7 +16,7 @@ The properties and the rules they license are set out in
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, NotRequired, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import sympy as sp
 
@@ -26,32 +26,38 @@ if TYPE_CHECKING:
 D = TypeVar("D")
 
 
-class ControlAffineDetail(TypedDict):
+@dataclass(frozen=True, eq=False)
+class ControlAffineDetail:
     """C1's evidence: the control matrix ``G`` and its rank (None unless constant)."""
 
     G: sp.Matrix
     rank: int | None
 
 
-class ConvexDetail(TypedDict):
+@dataclass(frozen=True, eq=False)
+class ConvexDetail:
     """C2's evidence: the running cost's Hessian in the controls."""
 
     R: sp.Matrix
 
 
-class SaturationDetail(TypedDict):
+@dataclass(frozen=True)
+class SaturationDetail:
     """C5's evidence: the controls a bound clips, by name."""
 
     clipped: list[str]
 
 
-class ReversalDetail(TypedDict):
-    """C6's evidence: the reversal's signs, and with them how the limits map."""
+@dataclass(frozen=True)
+class ReversalDetail:
+    """C6's evidence: the reversal's signs (None: none found), and with them how the
+    limits map (None: the dynamics do not reverse, so no limit was mapped) and the lemma
+    a mapping known by construction rests on (None: mapped exactly)."""
 
     state_signs: list[int] | None
     control_signs: list[int] | None
-    lemma: NotRequired[str]
-    limit_map: NotRequired[list[int | None]]
+    limit_map: list[int | None] | None = None
+    lemma: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,8 +77,9 @@ def _free_of(expr: sp.Expr, symbols: Sequence[sp.Symbol]) -> bool:
     return not (sp.sympify(expr).free_symbols & set(symbols))
 
 
-class Certificates(TypedDict):
-    """Every certificate :func:`certify` gives, by name, each with its own evidence."""
+@dataclass(frozen=True)
+class Certificates:
+    """Every certificate :func:`certify` gives, each with its own evidence."""
 
     control_affine: Certificate[ControlAffineDetail]
     strictly_convex_in_control: Certificate[ConvexDetail]
@@ -126,7 +133,8 @@ def certify(problem: "OptimalControlProblem") -> Certificates:
     # f(r x, s u) = -r f(x, u), found along chains x_i' = x_k and x_i' = u_k.
     found = _reversal_signs(problem)
     signs, controls_sign = found if found is not None else (None, None)
-    detail = ReversalDetail(state_signs=signs, control_signs=controls_sign)
+    lemma: str | None = None
+    limit_map: list[int | None] | None = None
     how = "exact"
     rev = False
     sub: dict[sp.Basic, sp.Basic] = {}
@@ -138,7 +146,7 @@ def certify(problem: "OptimalControlProblem") -> Certificates:
             all(_free_of(e, [t]) for e in problem.dynamics)
     if rev:
         limits = [c.expr if hasattr(c, "expr") else c for c in problem.path_constraints]
-        claimed = problem.certified.get("limits_time_reversible")
+        claimed = problem.certified.limits_time_reversible
         # Reversal must map the set of limits to itself (a rate limit's two sides swap).
         names = [c.name if hasattr(c, "name") else str(i) for i, c in enumerate(problem.path_constraints)]
         small = [i for i, e in enumerate(limits) if sp.count_ops(e) <= 2000]
@@ -152,19 +160,20 @@ def certify(problem: "OptimalControlProblem") -> Certificates:
             rev = exact_ok
         elif claimed is not None and exact_ok:
             lemma, by_name = claimed
-            how, detail["lemma"] = "by construction", lemma
+            how = "by construction"
             for i, nm in enumerate(names):
                 if i not in image:
                     image[i] = names.index(by_name.get(nm, nm)) if by_name.get(nm, nm) in names else None
             rev = all(v is not None for v in image.values())
         else:
             rev, how = None, "unknown"
-        detail["limit_map"] = [image.get(i) for i in range(len(limits))]
+        limit_map = [image.get(i) for i in range(len(limits))]
+    detail = ReversalDetail(state_signs=signs, control_signs=controls_sign, limit_map=limit_map, lemma=lemma)
     reversible = Certificate("time_reversible", rev, how if rev is not None else "unknown", detail)
 
     # C3/C4 by construction, from the constructor.
-    mass = problem.certified.get("mass_matrix_positive_definite")
-    rows = problem.certified.get("limit_control_rows")
+    mass = problem.certified.mass_matrix_positive_definite
+    rows = problem.certified.limit_control_rows
     return Certificates(
         control_affine=control_affine,
         strictly_convex_in_control=convex,
