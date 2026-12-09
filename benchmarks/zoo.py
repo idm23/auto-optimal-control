@@ -37,19 +37,28 @@ records the outcome as one of:
 
 import argparse
 import json
+import logging
 import math
 import multiprocessing as mp
 import sys
 import time
 import traceback
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import numpy as np
 import sympy as sp
+from numpy.random import Generator
+from numpy.typing import NDArray
 
+from auto_optimal_control.diagnostics import Json, as_json
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
+from auto_optimal_control.shooting import Sampler
+
+logger = logging.getLogger(__name__)
 
 t = sp.Symbol("t", real=True)
 PI = sp.pi
@@ -62,19 +71,19 @@ class Case:
     name: str
     reference: float
     #: The catalogue's initial guess of ``t_f`` when it is free, else None.
-    tf_guess: float = None
+    tf_guess: float | None = None
     #: What the port changed from the catalogue's statement, and why.
-    changes: list = field(default_factory=list)
+    changes: list[str] = field(default_factory=list)
     #: Why the problem cannot be stated in the problem class (no problem then).
     unsupported: str = ""
-    problem: OptimalControlProblem = None
+    problem: OptimalControlProblem | None = None
 
 
-def _states(names):
+def _states(names: str) -> tuple[sp.Symbol, ...]:
     return sp.symbols(names, real=True)
 
 
-def _limits(*items):
+def _limits(*items: tuple[sp.Expr, str]) -> list[PathConstraint]:
     """``(expr, name)`` pairs as path constraints ``expr <= 0``."""
     return [PathConstraint(e, n) for e, n in items]
 
@@ -83,21 +92,21 @@ def _limits(*items):
 # The problems, in the catalogue's alphabetical order
 # =============================================================================
 
-def balanced_field():
+def balanced_field() -> Case:
     """Aircraft take-off: the least ground distance to clear 35 ft (Mayer, free t_f)."""
     r, v, h, g_ = _states("r v h gamma")
     a = sp.Symbol("alpha", real=True)
-    m, g, rho, S, CD0, AR, e = 79015.8, 9.80665, 1.225, 124.7, 0.03, 9.45, 0.801
-    CL0, CL_max, h_w, span, a_max, T = 0.5, 2.0, 1.0, 35.7, 0.1745, 120102.0
-    b, K_nom = span / 2, 1 / (math.pi * AR * e)
+    m, g, rho, area, cd0, ar, e = 79015.8, 9.80665, 1.225, 124.7, 0.03, 9.45, 0.801
+    cl0, cl_max, h_w, span, a_max, thrust = 0.5, 2.0, 1.0, 35.7, 0.1745, 120102.0
+    b, k_nom = span / 2, 1 / (math.pi * ar * e)
     q = rho * v ** 2 / 2
-    CL = CL0 + a / a_max * (CL_max - CL0)
+    cl = cl0 + a / a_max * (cl_max - cl0)
     term = 33 * sp.Abs((h + h_w) / b) ** sp.Rational(3, 2)
-    K = K_nom * term / (1 + term)
-    D = q * S * (CD0 + K * CL ** 2)
-    L = q * S * CL
-    dyn = [v * sp.cos(g_), (T * sp.cos(a) - D) / m - g * sp.sin(g_), v * sp.sin(g_),
-           (T * sp.sin(a) + L) / (m * v) - g * sp.cos(g_) / v]
+    k = k_nom * term / (1 + term)
+    drag = q * area * (cd0 + k * cl ** 2)
+    lift = q * area * cl
+    dyn = [v * sp.cos(g_), (thrust * sp.cos(a) - drag) / m - g * sp.sin(g_), v * sp.sin(g_),
+           (thrust * sp.sin(a) + lift) / (m * v) - g * sp.cos(g_) / v]
     p = OptimalControlProblem(
         name="zoo_balanced_field", time=t, states=[r, v, h, g_], controls=[a], dynamics=dyn,
         terminal_cost=r, initial_state=[600.0, 70.0, 0.0, 0.0],
@@ -107,7 +116,7 @@ def balanced_field():
                 changes=["t_f >= 0.1 dropped (a bound the answer is far from)"])
 
 
-def beam():
+def beam() -> Case:
     """A beam's deflection: least energy, the position between 0 and 0.1 (order 2)."""
     x1, x2 = _states("x1 x2")
     u = sp.Symbol("u", real=True)
@@ -119,14 +128,14 @@ def beam():
     return Case("beam", 8.889282231873592, problem=p)
 
 
-def bioreactor():
+def bioreactor() -> Case:
     """Algae and bacteria under day light, 200 days (not statable: see ``unsupported``)."""
     return Case("bioreactor", -12.929690242620516, unsupported=(
         "the initial state is not fixed but bounded, y(t0) in [0.05, 0.25] and so on: the "
         "problem class has fixed or free initial states, not bounded ones"))
 
 
-def brachistochrone():
+def brachistochrone() -> Case:
     """The fastest slide between two points, the heading as the control (free t_f)."""
     px, py, v = _states("px py v")
     u = sp.Symbol("u", real=True)
@@ -140,7 +149,7 @@ def brachistochrone():
                 changes=["t_f in [0.1, 20] dropped (bounds the answer is far from)"])
 
 
-def bryson_denham():
+def bryson_denham() -> Case:
     """Least energy with the order-2 limit ``x1 <= 1/9``: a boundary arc."""
     x1, x2 = _states("x1 x2")
     u = sp.Symbol("u", real=True)
@@ -151,26 +160,26 @@ def bryson_denham():
     return Case("bryson_denham", 4.000143422061432, problem=p)
 
 
-def cart_pendulum():
+def cart_pendulum() -> Case:
     """A pendulum swung up on a cart, in least time, the cart's travel and speed limited."""
     x, v, th, w, ddx = _states("x v theta omega ddx")
-    F = sp.Symbol("F", real=True)
-    g, L, m, mcart = 9.81, 1, 1, 0.5
-    I = sp.Rational(m * L ** 2, 12)
+    f = sp.Symbol("F", real=True)
+    g, ell, m, mcart = 9.81, 1, 1, 0.5
+    i = sp.Rational(m * ell ** 2, 12)
 
-    def alpha(a):
-        return (L * m * (-a * sp.cos(th) - g * sp.sin(th)) / 2) / (I + sp.Rational(m * L ** 2, 4))
+    def alpha(a: sp.Expr) -> sp.Expr:
+        return (ell * m * (-a * sp.cos(th) - g * sp.sin(th)) / 2) / (i + sp.Rational(m * ell ** 2, 4))
 
     # The catalogue's model, line by line (its ddCOG has omega where omega^2 is usual).
-    ddcog_x = L * w * (-sp.sin(th)) + sp.Rational(L, 2) * sp.cos(th) * alpha(ddx) + ddx
-    eq = -m * ddcog_x + F - mcart * ddx
+    ddcog_x = ell * w * (-sp.sin(th)) + sp.Rational(ell, 2) * sp.cos(th) * alpha(ddx) + ddx
+    eq = -m * ddcog_x + f - mcart * ddx
     c = eq - mcart * ddx
     vdot = -c / mcart
     p = OptimalControlProblem(
-        name="zoo_cart_pendulum", time=t, states=[x, v, th, w, ddx], controls=[F],
+        name="zoo_cart_pendulum", time=t, states=[x, v, th, w, ddx], controls=[f],
         dynamics=[v, vdot, w, alpha(vdot), 0], running_cost=1,
         initial_state={x: 0, th: 0, w: 0}, final_state={th: sp.pi, w: 0},
-        control_sets=[Box(F, -5, 5)],
+        control_sets=[Box(f, -5, 5)],
         path_constraints=_limits((x - 1, "x_max"), (-1 - x, "x_min"),
                                  (v - 2, "v_max"), (-2 - v, "v_min")))
     return Case("cart_pendulum", 1.7439667940820989, 1.0, problem=p, changes=[
@@ -178,7 +187,7 @@ def cart_pendulum():
         "t_f >= 0.1 dropped (a bound the answer is far from)"])
 
 
-def chain():
+def chain() -> Case:
     """The hanging chain of length 4 between two heights (Mayer, fixed t_f)."""
     x1, x2, x3 = _states("x1 x2 x3")
     u = sp.Symbol("u", real=True)
@@ -190,7 +199,7 @@ def chain():
     return Case("chain", 5.068577790026834, problem=p)
 
 
-def dielectrophoretic_particle():
+def dielectrophoretic_particle() -> Case:
     """A particle steered by a field quadratic in the control, in least time."""
     x, y = _states("x y")
     u = sp.Symbol("u", real=True)
@@ -202,13 +211,13 @@ def dielectrophoretic_particle():
                 changes=["t_f >= 0.1 dropped (a bound the answer is far from)"])
 
 
-def double_oscillator():
+def double_oscillator() -> Case:
     """Two coupled masses driven by sin t, damped by the control (LQ-like, fixed t_f)."""
     x1, x2, x3, x4 = _states("x1 x2 x3 x4")
     u = sp.Symbol("u", real=True)
     m1, m2, c, k1, k2 = 100, 2, sp.Rational(1, 2), 100, 3
-    F = sp.sin(t)              # sin((t - t0) 2 pi / (tf - t0)) with t0 = 0, tf = 2 pi
-    dyn = [x3, x4, -sp.Rational(k1 + k2, m1) * x1 + sp.Rational(k2, m1) * x2 + F / m1,
+    f = sp.sin(t)              # sin((t - t0) 2 pi / (tf - t0)) with t0 = 0, tf = 2 pi
+    dyn = [x3, x4, -sp.Rational(k1 + k2, m1) * x1 + sp.Rational(k2, m1) * x2 + f / m1,
            sp.Rational(k2, m2) * x1 - sp.Rational(k2, m2) * x2 - c * (1 - u) / m2 * x4]
     p = OptimalControlProblem(
         name="zoo_double_oscillator", time=t, states=[x1, x2, x3, x4], controls=[u],
@@ -217,18 +226,18 @@ def double_oscillator():
     return Case("double_oscillator", 0.0009109230332461976, problem=p)
 
 
-def ducted_fan():
+def ducted_fan() -> Case:
     """A planar ducted fan moved 1 m: mean effort plus 1000 t_f (free t_f)."""
-    x1, v1, x2, v2, a, va, T = _states("x1 v1 x2 v2 alpha valpha T")
+    x1, v1, x2, v2, a, va, thrust = _states("x1 v1 x2 v2 alpha valpha T")
     u1, u2 = sp.symbols("u1 u2", real=True)
-    r, J, m, mg, mu = sp.Rational(1, 5), sp.Rational(1, 20), sp.Rational(11, 5), 4, 1000
+    r, inertia, m, mg, mu = sp.Rational(1, 5), sp.Rational(1, 20), sp.Rational(11, 5), 4, 1000
     f = [v1, (u1 * sp.cos(a) - u2 * sp.sin(a)) / m, v2,
-         (-mg + u1 * sp.sin(a) + u2 * sp.cos(a)) / m, va, r * u1 / J]
+         (-mg + u1 * sp.sin(a) + u2 * sp.cos(a)) / m, va, r * u1 / inertia]
     lim = sp.pi / 6
     p = OptimalControlProblem(
-        name="zoo_ducted_fan", time=t, states=[x1, v1, x2, v2, a, va, T],
-        controls=[u1, u2], dynamics=[T * e for e in f] + [0],
-        running_cost=2 * u1 ** 2 + u2 ** 2, terminal_cost=mu * T,
+        name="zoo_ducted_fan", time=t, states=[x1, v1, x2, v2, a, va, thrust],
+        controls=[u1, u2], dynamics=[thrust * e for e in f] + [0],
+        running_cost=2 * u1 ** 2 + u2 ** 2, terminal_cost=mu * thrust,
         initial_state={x1: 0, v1: 0, x2: 0, v2: 0, a: 0, va: 0},
         final_state={x1: 1, v1: 0, x2: 0, v2: 0, a: 0, va: 0}, final_time=1,
         control_sets=[Box(u1, -5, 5), Box(u2, 0, 17)],
@@ -240,7 +249,7 @@ def ducted_fan():
         "t_f >= 0.1 dropped (a bound the answer is far from)"])
 
 
-def electric_vehicle():
+def electric_vehicle() -> Case:
     """An electric car over a hilly road in fixed time, least energy."""
     x, v = _states("x v")
     u = sp.Symbol("u", real=True)
@@ -253,48 +262,48 @@ def electric_vehicle():
     return Case("electric_vehicle", 1228.5992844813138, problem=p)
 
 
-def glider():
+def glider() -> Case:
     """A hang glider's longest flight through a thermal (Mayer, free t_f)."""
     x, y, vx, vy = _states("x y vx vy")
-    cL = sp.Symbol("c_L", real=True)
-    uc, r0, m, g, c0, c1, S, rho = 2.5, 100, 100, 9.81, 0.034, 0.069662, 14, 1.13
+    c_l = sp.Symbol("c_L", real=True)
+    uc, r0, m, g, c0, c1, area, rho = 2.5, 100, 100, 9.81, 0.034, 0.069662, 14, 1.13
     rr = (x / r0 - sp.Rational(5, 2)) ** 2
     w = vy - uc * (1 - rr) * sp.exp(-rr)
     v = sp.sqrt(vx ** 2 + w ** 2)
-    D = (c0 + c1 * cL ** 2) * rho * S * v ** 2 / 2
-    L = cL * rho * S * v ** 2 / 2
+    drag = (c0 + c1 * c_l ** 2) * rho * area * v ** 2 / 2
+    ell = c_l * rho * area * v ** 2 / 2
     p = OptimalControlProblem(
-        name="zoo_glider", time=t, states=[x, y, vx, vy], controls=[cL],
-        dynamics=[vx, vy, -(L * w + D * vx) / (m * v), (L * vx - D * w) / (m * v) - g],
+        name="zoo_glider", time=t, states=[x, y, vx, vy], controls=[c_l],
+        dynamics=[vx, vy, -(ell * w + drag * vx) / (m * v), (ell * vx - drag * w) / (m * v) - g],
         terminal_cost=-x, initial_state=[0, 1000, 13.23, -1.288],
-        final_state={y: 900, vx: 13.23, vy: -1.288}, control_sets=[Box(cL, 0, 1.4)],
+        final_state={y: 900, vx: 13.23, vy: -1.288}, control_sets=[Box(c_l, 0, 1.4)],
         path_constraints=_limits((-x, "x_min"), (-vx, "vx_min")))
     return Case("glider", -1247.978429896315, 100.0, problem=p,
                 changes=["t_f >= 0 dropped"])
 
 
-def insurance():
+def insurance() -> Case:
     """An insurance contract over ten years (the algebraic controls substituted)."""
-    I, m, x3, P = _states("I m x3 P")
+    i, m, x3, p_mat = _states("I m x3 P")
     h = sp.Symbol("h", real=True)
     tf, gam, lam, h0, w, s, sig, al = 10, sp.Rational(1, 5), sp.Rational(1, 4), \
         sp.Rational(3, 2), 1, 10, 0, 4
     fx = lam * sp.exp(-lam * t) + sp.exp(-lam * tf) / tf
     v = m ** (al / 2) / (1 + m ** (al / 2))
     vprime = sp.Rational(al, 2) * m ** (sp.Rational(al, 2) - 1) / (1 + m ** (al / 2)) ** 2
-    R = w - P + I - m                       # eps = k (t - t0) / (tf - t + 1) with k = 0
-    H = h0 - gam * t * (1 - v)
-    U = 1 - sp.exp(-s * R) + H
-    dUdR = s * sp.exp(-s * R)
+    r = w - p_mat + i - m                       # eps = k (t - t0) / (tf - t + 1) with k = 0
+    ham = h0 - gam * t * (1 - v)
+    u = 1 - sp.exp(-s * r) + ham
+    d_ud_r = s * sp.exp(-s * r)
     p = OptimalControlProblem(
-        name="zoo_insurance", time=t, states=[I, m, x3, P], controls=[h],
-        dynamics=[(1 - gam * t * vprime / dUdR) * h, h, (1 + sig) * I * fx, 0],
-        running_cost=-U * fx, initial_state={I: 0, m: sp.Rational(1, 1000), x3: 0},
-        terminal_constraints=[P - x3], final_time=tf, control_sets=[Box(h, 0, 25)],
+        name="zoo_insurance", time=t, states=[i, m, x3, p_mat], controls=[h],
+        dynamics=[(1 - gam * t * vprime / d_ud_r) * h, h, (1 + sig) * i * fx, 0],
+        running_cost=-u * fx, initial_state={i: 0, m: sp.Rational(1, 1000), x3: 0},
+        terminal_constraints=[p_mat - x3], final_time=tf, control_sets=[Box(h, 0, 25)],
         path_constraints=_limits(
-            (I - sp.Rational(3, 2), "I_max"), (-I, "I_min"), (m - sp.Rational(3, 2), "m_max"),
-            (-m, "m_min"), (-R, "R_min"), (-H, "H_min"), (-U, "U_min"),
-            (sp.Rational(1, 1000) - dUdR, "dUdR_min")))
+            (i - sp.Rational(3, 2), "I_max"), (-i, "I_min"), (m - sp.Rational(3, 2), "m_max"),
+            (-m, "m_min"), (-r, "R_min"), (-ham, "H_min"), (-u, "U_min"),
+            (sp.Rational(1, 1000) - d_ud_r, "dUdR_min")))
     return Case("insurance", -2.059213403165573, problem=p, changes=[
         "the controls R, H, U, dUdR are defined by equalities: substituted, so their "
         "bounds are state limits",
@@ -302,7 +311,7 @@ def insurance():
         "P >= 0 dropped (a limit on a constant has no order: no control ever appears)"])
 
 
-def jackson():
+def jackson() -> Case:
     """A catalyst mixing problem (Mayer, fixed t_f): bang, singular, bang."""
     a, b, x3 = _states("a b x3")
     u = sp.Symbol("u", real=True)
@@ -319,23 +328,23 @@ def jackson():
     return Case("jackson", -0.19182176704691628, problem=p)
 
 
-def moonlander():
+def moonlander() -> Case:
     """A lander with two thrusters to a point at rest, in least time."""
     p1, p2, dp1, dp2, th, dth = _states("p1 p2 dp1 dp2 theta dtheta")
-    F1, F2 = sp.symbols("F1 F2", real=True)
-    m, g, I, D, Fmax = 1, sp.Rational(981, 100), sp.Rational(1, 10), 1, sp.Rational(981, 50)
+    f1, f2 = sp.symbols("F1 F2", real=True)
+    m, g, i, d, fmax = 1, sp.Rational(981, 100), sp.Rational(1, 10), 1, sp.Rational(981, 50)
     p = OptimalControlProblem(
-        name="zoo_moonlander", time=t, states=[p1, p2, dp1, dp2, th, dth], controls=[F1, F2],
-        dynamics=[dp1, dp2, -(F1 + F2) * sp.sin(th) / m, (F1 + F2) * sp.cos(th) / m - g, dth,
-                  D / (2 * I) * (F2 - F1)],
+        name="zoo_moonlander", time=t, states=[p1, p2, dp1, dp2, th, dth], controls=[f1, f2],
+        dynamics=[dp1, dp2, -(f1 + f2) * sp.sin(th) / m, (f1 + f2) * sp.cos(th) / m - g, dth,
+                  d / (2 * i) * (f2 - f1)],
         running_cost=1, initial_state=[0, 0, 0, 0, 0, 0],
         final_state={p1: 5, p2: 5, dp1: 0, dp2: 0},
-        control_sets=[Box(F1, 0, Fmax), Box(F2, 0, Fmax)])
+        control_sets=[Box(f1, 0, fmax), Box(f2, 0, fmax)])
     return Case("moonlander", 0.9618109334441546, 0.5, problem=p,
                 changes=["t_f in [0.1, 1] dropped (the answer, 0.96, is inside)"])
 
 
-def mountain_car():
+def mountain_car() -> Case:
     """The underpowered car out of the valley, in least time."""
     pos, vel = _states("pos vel")
     u = sp.Symbol("u", real=True)
@@ -354,7 +363,7 @@ def mountain_car():
         "t_f >= 0.1 dropped"])
 
 
-def robbins():
+def robbins() -> Case:
     """Robbins's problem: an order-3 limit ``x1 >= 0``, touched infinitely often."""
     x1, x2, x3 = _states("x1 x2 x3")
     u = sp.Symbol("u", real=True)
@@ -366,64 +375,64 @@ def robbins():
     return Case("robbins", 19.466633328418318, problem=p)
 
 
-def robot():
+def robot() -> Case:
     """The COPS robot arm (Monaco): three bang-bang torques, least time."""
     rho, drho, th, dth, ph, dph = _states("rho drho theta dtheta phi dphi")
     ur, ut, up = sp.symbols("u_rho u_theta u_phi", real=True)
-    L = 5
-    I_ph = (L - rho) ** 3 + rho ** 3
-    I_th = I_ph * (sp.sin(ph) ** 2 + sp.Float(1e-9))
+    ell = 5
+    i_ph = (ell - rho) ** 3 + rho ** 3
+    i_th = i_ph * (sp.sin(ph) ** 2 + sp.Float(1e-9))
     p = OptimalControlProblem(
         name="zoo_robot", time=t, states=[rho, drho, th, dth, ph, dph], controls=[ur, ut, up],
-        dynamics=[drho, ur / L, dth, 3 * ut / I_th, dph, 3 * up / I_ph], running_cost=1,
+        dynamics=[drho, ur / ell, dth, 3 * ut / i_th, dph, 3 * up / i_ph], running_cost=1,
         initial_state=[sp.Rational(9, 2), 0, 0, 0, sp.pi / 4, 0],
         final_state={rho: sp.Rational(9, 2), drho: 0, th: 2 * sp.pi / 3, dth: 0,
                      ph: sp.pi / 4, dph: 0},
         control_sets=[Box(ur, -1, 1), Box(ut, -1, 1), Box(up, -1, 1)],
-        path_constraints=_limits((rho - L, "rho_max"), (-rho, "rho_min"),
+        path_constraints=_limits((rho - ell, "rho_max"), (-rho, "rho_min"),
                                  (th - sp.pi, "theta_max"), (-sp.pi - th, "theta_min"),
                                  (ph - sp.pi, "phi_max"), (-ph, "phi_min")))
     return Case("robot", 9.141126989371823, 9.1, problem=p,
                 changes=["t_f >= 0.1 dropped"])
 
 
-def rocket():
+def rocket() -> Case:
     """Goddard's rocket, the catalogue's units: full thrust, singular, coast."""
     h, v, m = _states("h v m")
-    T = sp.Symbol("T", real=True)
-    c, Dc, hc, Tmax = sp.Rational(1, 2), 310, 500, sp.Rational(7, 2)
-    D = Dc * v ** 2 * sp.exp(-hc * (h - 1))
+    thrust = sp.Symbol("T", real=True)
+    c, dc, hc, tmax = sp.Rational(1, 2), 310, 500, sp.Rational(7, 2)
+    drag = dc * v ** 2 * sp.exp(-hc * (h - 1))
     p = OptimalControlProblem(
-        name="zoo_rocket", time=t, states=[h, v, m], controls=[T],
-        dynamics=[v, (T - D - m / h ** 2) / m, -T / c], terminal_cost=-h,
+        name="zoo_rocket", time=t, states=[h, v, m], controls=[thrust],
+        dynamics=[v, (thrust - drag - m / h ** 2) / m, -thrust / c], terminal_cost=-h,
         initial_state=[1, 0, 1], final_state={m: sp.Rational(3, 5)},
-        control_sets=[Box(T, 0, Tmax)],
+        control_sets=[Box(thrust, 0, tmax)],
         path_constraints=_limits((1 - h, "h_min"), (-v, "v_min"),
                                  (sp.Rational(3, 5) - m, "m_min"), (m - 1, "m_max")))
     return Case("rocket", -1.012834984035827, 1.0, problem=p,
                 changes=["t_f >= 0 dropped"])
 
 
-def space_shuttle():
+def space_shuttle() -> Case:
     """The shuttle's reentry, the greatest crossrange (Betts; Mayer, free t_f)."""
     sh, ph, th, sv, ga, ps = _states("h phi theta v gamma psi")
     al, be = sp.symbols("alpha beta", real=True)
-    w, g0, rho0, hr, Re, mu, S = 203000.0, 32.174, 0.002378, 23800, 20902900, 0.14076539e17, 2690
+    w, g0, rho0, hr, re, mu, s = 203000.0, 32.174, 0.002378, 23800, 20902900, 0.14076539e17, 2690
     a0, a1, b0, b1, b2 = -0.20704, 0.029244, 0.07854, -0.61592e-2, 0.621408e-3
     m = w / g0
     hh, vv = sh * 1e5, sv * 1e4
     deg = 180 / sp.pi
-    cD = b0 + b1 * al * deg + b2 * (al * deg) ** 2
-    cL = a0 + a1 * al * deg
+    c_d = b0 + b1 * al * deg + b2 * (al * deg) ** 2
+    c_l = a0 + a1 * al * deg
     rho = rho0 * sp.exp(-hh / hr)
-    D = cD * S * rho * vv ** 2 / 2
-    L = cL * S * rho * vv ** 2 / 2
-    r = Re + hh
+    d_mat = c_d * s * rho * vv ** 2 / 2
+    ell = c_l * s * rho * vv ** 2 / 2
+    r = re + hh
     g = mu / r ** 2
     dyn = [vv * sp.sin(ga) / 1e5, vv / r * sp.cos(ga) * sp.sin(ps) / sp.cos(th),
-           vv / r * sp.cos(ga) * sp.cos(ps), (-D / m - g * sp.sin(ga)) / 1e4,
-           L / (m * vv) * sp.cos(be) + sp.cos(ga) * (vv / r - g / vv),
-           L * sp.sin(be) / (m * vv * sp.cos(ga)) + vv / (r * sp.cos(th)) * sp.cos(ga)
+           vv / r * sp.cos(ga) * sp.cos(ps), (-d_mat / m - g * sp.sin(ga)) / 1e4,
+           ell / (m * vv) * sp.cos(be) + sp.cos(ga) * (vv / r - g / vv),
+           ell * sp.sin(be) / (m * vv * sp.cos(ga)) + vv / (r * sp.cos(th)) * sp.cos(ga)
            * sp.sin(ps) * sp.sin(th)]
     d = sp.pi / 180
     p = OptimalControlProblem(
@@ -439,7 +448,7 @@ def space_shuttle():
         "t_f in [1500, 2500] dropped"])
 
 
-def steering():
+def steering() -> Case:
     """Linear tangent steering: least time to an altitude and speed (free t_f)."""
     x1, x2, x3, x4 = _states("x1 x2 x3 x4")
     u = sp.Symbol("u", real=True)
@@ -453,7 +462,7 @@ def steering():
                 changes=["t_f >= 0 dropped"])
 
 
-def vanderpol():
+def vanderpol() -> Case:
     """The Van der Pol oscillator brought down, quadratic cost, free end (fixed t_f)."""
     x1, x2 = _states("x1 x2")
     u = sp.Symbol("u", real=True)
@@ -475,22 +484,22 @@ ZOO = {f.__name__: f for f in (
 # The run
 # =============================================================================
 
-def costate_sampler(kind, n, half_width):
+def costate_sampler(kind: str, n: int, half_width: float) -> tuple[list[float], list[float]] | Sampler:
     """The costate distribution every problem gets: a box, or the sphere (module doc)."""
     if kind == "box":
         return ([-half_width] * n, [half_width] * n)
 
-    def sphere(rng):
+    def sphere(rng: Generator) -> NDArray[np.float64]:
         z = rng.standard_normal(n + 1)
         z /= np.linalg.norm(z)
         return z[1:] / max(abs(z[0]), 1e-12)
     return sphere
 
 
-def run_case(name, args):
+def run_case(name: str, args: argparse.Namespace) -> dict[str, Json]:
     """One case, in its own process: build, then solve; the row of the census."""
     warnings.simplefilter("ignore")
-    row = {"name": name}
+    row: dict[str, Json] = {"name": name}
     t0 = time.perf_counter()
     try:
         case = ZOO[name]()
@@ -500,6 +509,8 @@ def run_case(name, args):
     if case.unsupported:
         return {**row, "outcome": "unsupported", "reason": case.unsupported}
     problem = case.problem
+    if problem is None:
+        return {**row, "outcome": "unsupported", "reason": "the port states no problem"}
     from auto_optimal_control.homotopy import Homotopy
     from auto_optimal_control.pontryagin import derive
     try:
@@ -509,7 +520,7 @@ def run_case(name, args):
                 "build_sec": round(time.perf_counter() - t0, 3)}
     try:
         h = Homotopy(problem, cache_dir=args.cache)
-        h.exact_kernels                # build the exact kernels now, outside the solve's clock
+        _ = h.exact_kernels            # build the exact kernels now, outside the solve's clock
     except Exception as exc:
         return {**row, "outcome": "build", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "trace": traceback.format_exc()[-1500:],
@@ -525,6 +536,8 @@ def run_case(name, args):
     costates = costate_sampler(args.costates, n, args.half_width)
     final = None
     if problem.free_final_time:
+        if case.tf_guess is None:
+            return {**row, "outcome": "unsupported", "reason": "free t_f without a guess of it"}
         final = (case.tf_guess / 3, case.tf_guess * 3)
     t1 = time.perf_counter()
     try:
@@ -535,14 +548,17 @@ def run_case(name, args):
                 "sec": round(time.perf_counter() - t1, 3)}
     row["sec"] = round(time.perf_counter() - t1, 3)
     row["msg"] = r.message[:200]
-    row["diagnostics"] = r.diagnostics
+    row["diagnostics"] = as_json(r.diagnostics)
     if not r.exact:
         return {**row, "outcome": "unsolved"}
+    assert r.solution is not None
     row.update(outcome="solved", objective=float(r.objective), tf=float(r.solution.tf),
                rel=float((r.objective - case.reference) / max(abs(case.reference), 1e-12)),
                arcs=[str(a)[:80] for a in r.arcs])
     from auto_optimal_control.conjugate import conjugate_times
     try:
+        if r.shooting is None:
+            raise ValueError("the result has no shooting problem")
         rep = conjugate_times(r.shooting, r.solution.v)
         row["conjugate"] = ({"times": list(rep.times), "fixed_final_state": rep.fixed_final_state,
                              "refuted": rep.local_minimum_refuted}
@@ -552,7 +568,7 @@ def run_case(name, args):
     return row
 
 
-def _child(name, args, path):
+def _child(name: str, args: argparse.Namespace, path: Path) -> None:
     try:
         row = run_case(name, args)
     except BaseException as exc:          # a row even for a crash
@@ -561,7 +577,7 @@ def _child(name, args, path):
     Path(path).write_text(json.dumps(row))
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
@@ -581,8 +597,10 @@ def main(argv=None):
     tmp = Path(args.out).with_suffix(".parts")
     tmp.mkdir(exist_ok=True)
     ctx = mp.get_context("fork")
-    pending, running, rows = list(names), {}, []
-    with open(args.out, "w") as fo:
+    pending: list[str] = list(names)
+    running: dict[str, tuple[BaseProcess, float, Path]] = {}
+    rows: list[dict[str, Json]] = []
+    with Path(args.out).open("w") as fo:
         while pending or running:
             while pending and len(running) < args.workers:
                 name = pending.pop(0)
@@ -599,7 +617,7 @@ def main(argv=None):
                 if pr.is_alive():
                     pr.kill()
                     pr.join()
-                    row = {"name": name, "outcome": "build",
+                    row: dict[str, Json] = {"name": name, "outcome": "build",
                            "reason": f"over {limit:.0f} s in all (killed)"}
                 else:
                     pr.join()
@@ -609,17 +627,19 @@ def main(argv=None):
                 rows.append(row)
                 fo.write(json.dumps(row) + "\n")
                 fo.flush()
-                print(f"{name:28s} {row['outcome']:11s} "
-                      + (f"{row['sec']:8.2f} s  J {row['objective']:.8g}  ref "
-                         f"{row['reference']:.8g}  rel {row['rel']:+.1e}"
-                         if row["outcome"] == "solved" else
-                         str(row.get("reason") or row.get("msg", ""))[:110]), flush=True)
-    counts = {}
+                logger.info(f"{name:28s} {row['outcome']:11s} "
+                            + (f"{row['sec']:8.2f} s  J {row['objective']:.8g}  ref "
+                               f"{row['reference']:.8g}  rel {row['rel']:+.1e}"
+                               if row["outcome"] == "solved" else
+                               str(row.get("reason") or row.get("msg", ""))[:110]))
+    counts: dict[str, int] = {}
     for r in rows:
-        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
-    print("outcomes:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        outcome = str(r["outcome"])
+        counts[outcome] = counts.get(outcome, 0) + 1
+    logger.info('%s %s', "outcomes:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     main()

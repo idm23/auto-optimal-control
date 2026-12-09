@@ -1,33 +1,63 @@
 """Shared pieces of the benchmark animations: palette, recording, writing."""
 
-from dataclasses import dataclass, field
+import functools
+import zipfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeAlias
 
 import numpy as np
+from matplotlib.artist import Artist
+from matplotlib.figure import Figure
+from matplotlib.text import Text
+from numpy.typing import ArrayLike, NDArray
+
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
 
 INK, INK2, MUTED, GRID, SURF = "#0b0b0b", "#52514e", "#a3a29c", "#e4e3df", "#fcfcfb"
 BLUE, ORANGE = "#2a78d6", "#eb6834"          # this package / a reference or second case
 RAMP = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#2a78d6", "#1c5cab", "#104281",
         "#0d366b"]                              # sequential blue, light -> dark
 
+#: One frame of an animation: its stage and the index within the stage.
+Frame: TypeAlias = tuple[str, int]
+#: Draws a frame and returns the artists it changed.
+Draw: TypeAlias = Callable[[Frame], Iterable[Artist]]
+#: A recorded animation: named arrays, as saved and loaded.
+Recorded: TypeAlias = dict[str, NDArray[np.float64]]
+#: A root finder's evaluation: the point and the residual's norm there.
+Evaluation: TypeAlias = tuple[NDArray[np.float64], float]
 
-def recording(cls):
-    """A subclass of shooting class ``cls`` that keeps every point the root finder evaluates."""
 
-    class Recording(cls):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.evaluations = []
+class RecordingShooting(SingleShooting):
+    """A :class:`SingleShooting` that keeps every point the root finder evaluates."""
 
-        def residual_jacobian(self, v):
-            R, J = super().residual_jacobian(v)
-            self.evaluations.append((np.array(v, dtype=float), float(np.linalg.norm(R))))
-            return R, J
+    @functools.cached_property
+    def evaluations(self) -> list[Evaluation]:
+        return []
 
-        __call__ = residual_jacobian
+    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        res, jac = super().residual_jacobian(v)
+        self.evaluations.append((np.array(v, dtype=float), float(np.linalg.norm(res))))
+        return res, jac
 
-    Recording.__name__ = f"Recording{cls.__name__}"
-    return Recording
+    __call__ = residual_jacobian
+
+
+class RecordingMultiArcShooting(MultiArcShooting):
+    """A :class:`MultiArcShooting` that keeps every point the root finder evaluates."""
+
+    @functools.cached_property
+    def evaluations(self) -> list[Evaluation]:
+        return []
+
+    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        res, jac = super().residual_jacobian(v)
+        self.evaluations.append((np.array(v, dtype=float), float(np.linalg.norm(res))))
+        return res, jac
+
+    __call__ = residual_jacobian
 
 
 @dataclass
@@ -40,40 +70,47 @@ class Problem:
 
     name: str
     story: str
-    formulation: list
-    solved_by: list
+    formulation: list[tuple[str, str]]
+    solved_by: list[str]
     summary: str
     source: str = ""
-    extra: dict = field(default_factory=dict)
 
 
-def save(data, path):
-    np.savez_compressed(path, **data)
+def save(data: Mapping[str, ArrayLike], path: str | Path) -> None:
+    """``data`` to a compressed ``.npz`` archive, as :func:`numpy.savez_compressed`
+    writes one (``.npz`` is appended to a path without it)."""
+    path = Path(path)
+    if path.suffix != ".npz":
+        path = path.with_name(path.name + ".npz")
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+        for key, value in data.items():
+            with archive.open(key + ".npy", "w", force_zip64=True) as member:
+                np.lib.format.write_array(member, np.asanyarray(value), allow_pickle=False)
 
 
-def load(path):
+def load(path: str | Path) -> Recorded:
     with np.load(path) as f:
         return {key: f[key] for key in f.files}
 
 
-def style():
+def style() -> None:
+    """Set the animations' matplotlib style."""
     import matplotlib.pyplot as plt
 
     plt.rcParams.update({"font.size": 10, "axes.edgecolor": INK2, "axes.labelcolor": INK2,
                          "xtick.color": INK2, "ytick.color": INK2, "text.color": INK,
                          "axes.spines.top": False, "axes.spines.right": False,
                          "figure.facecolor": SURF, "axes.facecolor": SURF})
-    return plt
 
 
-def header(fig):
+def header(fig: Figure) -> tuple[Text, Text]:
     """Title and caption text artists at the top of a 16:9 figure."""
     title = fig.text(0.05, 0.94, "", fontsize=17, weight="bold")
     caption = fig.text(0.05, 0.85, "", fontsize=10.5, color=INK2, va="bottom")
     return title, caption
 
 
-def _with_problem(fig, draw, problem):
+def _with_problem(fig: Figure, draw: Draw, problem: Problem) -> Draw:
     """Wrap ``draw`` so a ``("problem", 0)`` frame shows the title card, and
     add the footer. Everything else on the figure is hidden behind the card."""
     footer = fig.text(0.05, 0.008, "Problem: " + problem.summary, fontsize=9, color=INK2)
@@ -95,12 +132,12 @@ def _with_problem(fig, draw, problem):
         card.append(fig.text(0.07, 0.04, problem.source, fontsize=9, color=MUTED))
     for a in card:
         a.set_visible(False)
-    hidden = []
+    hidden: list[Artist] = []
 
-    def wrapped(frame):
+    def wrapped(frame: Frame) -> Iterable[Artist]:
         if frame[0] == "problem":
             if not hidden:
-                for a in fig.axes + [t for t in fig.texts if t not in card]:
+                for a in [*fig.axes, *(t for t in fig.texts if t not in card)]:
                     if a.get_visible():
                         hidden.append(a)
                         a.set_visible(False)
@@ -119,8 +156,18 @@ def _with_problem(fig, draw, problem):
     return wrapped
 
 
-def write(fig, draw, plan, path, fps, stills_dir=None, prefix="", still_frames=None,
-          problem=None, card_seconds=6):
+def write(
+    fig: Figure,
+    draw: Draw,
+    plan: Sequence[Frame],
+    path: str | Path,
+    fps: int,
+    stills_dir: str | Path | None = None,
+    prefix: str = "",
+    still_frames: Mapping[str, int] | None = None,
+    problem: Problem | None = None,
+    card_seconds: float = 6,
+) -> Path:
     """Render ``draw(frame)`` over ``plan`` to ``path`` (.mp4 via ffmpeg, .gif via Pillow).
 
     With ``stills_dir``, first save one PNG per stage (the first element of
@@ -141,7 +188,7 @@ def write(fig, draw, plan, path, fps, stills_dir=None, prefix="", still_frames=N
     if stills_dir is not None:
         stills_dir = Path(stills_dir)
         stills_dir.mkdir(parents=True, exist_ok=True)
-        ends = {}
+        ends: dict[str, int] = {}
         for j, frame in enumerate(plan):
             ends[frame[0]] = j
         ends.update(still_frames or {})

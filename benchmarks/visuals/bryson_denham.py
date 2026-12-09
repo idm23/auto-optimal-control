@@ -17,14 +17,41 @@ For each regime (``l = 0.2``, a touch, and ``l = 0.1``, a boundary arc):
 Then both solutions move side by side.
 """
 
+import logging
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+
 import numpy as np
+from matplotlib.artist import Artist
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
+from numpy.typing import NDArray
+from problems import _kernels, bryson_denham_exact, examples
 
-from problems import (MultiArcShooting, SingleShooting, _kernels, bryson_denham_exact, examples,
-                      parameter_continuation)
-from visuals.common import (BLUE, GRID, INK, INK2, MUTED, ORANGE, RAMP, Problem, header, load, recording,
-                            save, style, write)
+from auto_optimal_control.build import running_cost
+from auto_optimal_control.shooting import SingleShooting, arc_values, parameter_continuation
+from visuals.common import (
+    BLUE,
+    GRID,
+    INK2,
+    MUTED,
+    ORANGE,
+    Frame,
+    Problem,
+    Recorded,
+    RecordingMultiArcShooting,
+    header,
+    load,
+    save,
+    style,
+    write,
+)
 
-__all__ = ["record", "animate", "save", "load", "PROBLEM"]
+logger = logging.getLogger(__name__)
+
+__all__ = ["PROBLEM", "animate", "load", "record", "save"]
 CASES = (("touch", 0.2, 8, 1e-10, 3), ("arc", 0.1, 7, 1e-8, 3))   # name, l, log10 rho, tol, seed exp
 
 
@@ -49,54 +76,59 @@ PROBLEM = Problem(
     source="Closed form: J = 2.24 (l = 0.2, touch),  J = 4/(9l) (l = 0.1, boundary arc)",
 )
 
-def record(cache_dir=None, verbose=True):
+def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     k = _kernels(examples.bryson_denham(), cache_dir)
-    out = {}
+    out: Recorded = {}
     for name, ell, rmax, tol, seed_exp in CASES:
         v = SingleShooting(k, [ell, 1.0]).solve([0, 2.0, 0, 0]).v
         path = parameter_continuation(k, [ell, 1.0], "rho", np.logspace(0, rmax, 4 * rmax + 1), v,
-                                      solve_options=dict(tol=tol))
-        rho, Z, U, J, viol = [], [], [], [], []
+                                      solve_options={"tol": tol})
+        rho: list[float] = []
+        zs: list[NDArray[np.float64]] = []
+        us: list[NDArray[np.float64]] = []
+        cost: list[float] = []
+        viol: list[float] = []
         for r_, s in path:
             tr = k.trajectory(0, s.z0, 1.0, [ell, r_], n_points=401)
+            out[f"{name}_t"] = tr["t"]
             rho.append(r_)
-            Z.append(tr["z"])
-            U.append(tr["u"][:, 0])
-            J.append(k.propagate(0, s.z0, 1.0, [ell, r_], cost=True)["cost"])
+            zs.append(tr["z"])
+            us.append(tr["u"][:, 0])
+            cost.append(running_cost([k.propagate(0, s.z0, 1.0, [ell, r_], cost=True)]))
             viol.append(s.max_violation)
-        out[f"{name}_t"] = tr["t"]
-        out[f"{name}_rho"], out[f"{name}_pen_z"] = np.array(rho), np.array(Z)
-        out[f"{name}_pen_u"], out[f"{name}_pen_J"] = np.array(U), np.array(J)
+        out[f"{name}_rho"], out[f"{name}_pen_z"] = np.array(rho), np.array(zs)
+        out[f"{name}_pen_u"], out[f"{name}_pen_J"] = np.array(us), np.array(cost)
         out[f"{name}_pen_viol"] = np.array(viol)
-        out[f"{name}_ell"] = ell
-        out[f"{name}_exact_J"] = bryson_denham_exact(ell)
+        out[f"{name}_ell"] = np.asarray(ell)
+        out[f"{name}_exact_J"] = np.asarray(bryson_denham_exact(ell))
 
         # Exact arcs, seeded from a moderate penalty so the Newton steps show.
         j = int(np.argmin(np.abs(np.log10(out[f"{name}_rho"]) - seed_exp)))
         arcs = [("touch" if name == "touch" else "boundary", "x_max")]
-        shoot, v0 = recording(MultiArcShooting).from_penalty(k, [ell, 0.0], arcs, path[j][1],
-                                                            [ell, rho[j]])
+        shoot, v0 = RecordingMultiArcShooting.from_penalty(k, [ell, 0.0], arcs, path[j][1],
+                                                           [ell, rho[j]])
         sol = shoot.solve(v0)
         tt = np.linspace(0, 1, 401)
-        Ze, Ue, Re = [], [], []
-        for v, R in [(v0, np.nan)] + shoot.evaluations:
+        ze: list[NDArray[np.float64]] = []
+        ue: list[NDArray[np.float64]] = []
+        re: list[float] = []
+        for v, res in [(v0, np.nan), *shoot.evaluations]:
             try:
-                tr = shoot.trajectory(v, n_points=600)
+                arc_tr = shoot.trajectory(v, n_points=600)
             except Exception:                   # times out of order, failed propagation
                 continue
-            Ze.append(np.column_stack([np.interp(tt, tr["t"], tr["z"][:, i]) for i in range(4)]))
-            Ue.append(np.interp(tt, tr["t"], tr["u"][:, 0]))
-            Re.append(R)
-        out[f"{name}_exact_z"], out[f"{name}_exact_u"] = np.array(Ze), np.array(Ue)
-        out[f"{name}_exact_R"] = np.array(Re)
-        out[f"{name}_seed_rho"] = rho[j]
-        out[f"{name}_cost"] = shoot.cost(sol.v)
-        out[f"{name}_junctions"] = np.array(shoot.unpack_arcs(sol.v)[0][:2])
+            ze.append(np.column_stack([np.interp(tt, arc_tr["t"], arc_tr["z"][:, i]) for i in range(4)]))
+            ue.append(np.interp(tt, arc_tr["t"], arc_tr["u"][:, 0]))
+            re.append(res)
+        out[f"{name}_exact_z"], out[f"{name}_exact_u"] = np.array(ze), np.array(ue)
+        out[f"{name}_exact_R"] = np.array(re)
+        out[f"{name}_seed_rho"] = np.asarray(rho[j])
+        out[f"{name}_cost"] = np.asarray(shoot.cost(sol.v))
+        out[f"{name}_junctions"] = np.array(arc_values(shoot.unpack_arcs(sol.v)[0])[:2], dtype=float)
         if verbose:
-            print(f"{name}: {len(path)} penalty solves to rho = {rho[-1]:.0e}, exact from "
-                  f"rho = {rho[j]:.0e} in {len(shoot.evaluations)} evaluations, "
-                  f"J = {out[f'{name}_cost']:.12f} (exact {bryson_denham_exact(ell):.12f})",
-                  flush=True)
+            logger.info(f"{name}: {len(path)} penalty solves to rho = {rho[-1]:.0e}, exact from "
+                        f"rho = {rho[j]:.0e} in {len(shoot.evaluations)} evaluations, "
+                        f"J = {out[f'{name}_cost']:.12f} (exact {bryson_denham_exact(ell):.12f})")
     return out
 
 
@@ -122,9 +154,10 @@ CAPTIONS = {
 }
 
 
-def _plan(data, fps):
-    plan = []
-    def steps(n, most, frames):
+def _plan(data: Recorded, fps: int) -> list[Frame]:
+    plan: list[Frame] = []
+
+    def steps(n: int, most: int, frames: int) -> list[int]:
         idx = np.unique(np.linspace(0, n - 1, min(n, most)).round().astype(int))
         return [int(i) for i in idx for _ in range(max(2, frames // len(idx)))]
 
@@ -141,9 +174,23 @@ def _plan(data, fps):
     return plan
 
 
-def animate(data, path, fps=30, dpi=100, stills_dir=None):
-    plt = style()
-    from matplotlib.collections import LineCollection
+@dataclass
+class _Scene:
+    """The animation's stage-dependent artists."""
+
+    stage: str | None = None
+    case: str = "touch"
+    blocks: list[Rectangle] = field(default_factory=list)
+    heads: list[Line2D] = field(default_factory=list)
+    k: Line2D | None = None
+
+
+def animate(
+    data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
+) -> Path:
+    import matplotlib.pyplot as plt
+
+    style()
 
     fig = plt.figure(figsize=(12.8, 7.2), dpi=dpi)
     gs = fig.add_gridspec(3, 2, width_ratios=[1.25, 1], left=0.06, right=0.97, top=0.80,
@@ -161,9 +208,9 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
         ax.add_collection(c)
     cur = {ax: ax.plot([], [], color=BLUE, lw=2.2)[0] for ax in (ax_x, ax_u, ax_l)}
     second = {ax: ax.plot([], [], color=ORANGE, lw=2.2)[0] for ax in (ax_x, ax_u, ax_l)}
-    state = {"stage": None, "art": []}
+    state = _Scene()
 
-    def frame_axes():
+    def frame_axes() -> None:
         for ax in (ax_x, ax_u, ax_l, ax_k):
             for a in list(ax.lines) + list(ax.collections) + list(ax.patches) + list(ax.texts):
                 if a not in (status,) and a not in cur.values() and a not in second.values() \
@@ -171,15 +218,15 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
                     a.remove()
         ax_k.cla()
 
-    def setup(stage):
+    def setup(stage: str) -> None:
         frame_axes()
         for c in hist.values():
             c.set_segments([])
         for line in list(cur.values()) + list(second.values()):
             line.set_data([], [])
         case = "touch" if stage.startswith("touch") or stage == "motion" else "arc"
-        ell = data[f"{case}_ell"]
-        state["case"] = case
+        ell = float(data[f"{case}_ell"])
+        state.case = case
         for ax in (ax_x, ax_u, ax_l):
             ax.grid(color=GRID, lw=0.8)
             ax.set_xlim(0, 1)
@@ -188,12 +235,14 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
                      yticks=[])
             ax_x.grid(False)
             for y, c, name in ((1.0, ORANGE, "touch"), (0.0, BLUE, "arc")):
-                e = data[f"{name}_ell"]
+                e = float(data[f"{name}_ell"])
                 ax_x.axhline(y, color=INK2, lw=1)
-                ax_x.add_patch(plt.Rectangle((e, y - 0.35), 0.01, 0.7, color=c))
+                ax_x.add_patch(Rectangle((e, y - 0.35), 0.01, 0.7, color=c))
                 ax_x.text(-0.04, y + 0.25, f"l = {e}", color=c)
-            state["blocks"] = [ax_x.add_patch(plt.Rectangle((0, y - 0.12), 0.03, 0.24, color=c))
-                               for y, c in ((1.0, ORANGE), (0.0, BLUE))]
+            state.blocks = [Rectangle((0, y - 0.12), 0.03, 0.24, color=c)
+                            for y, c in ((1.0, ORANGE), (0.0, BLUE))]
+            for block in state.blocks:
+                ax_x.add_patch(block)
             ax_u.set(ylabel="force u", ylim=(-7.5, 1))
             ax_l.set(ylabel="x(t)", ylim=(-0.02, 0.27))
             ax_k.set(xlim=(0, 1), ylim=(-1.15, 1.15), ylabel="velocity v(t)", xlabel="t")
@@ -202,9 +251,9 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
                 z = data[f"{name}_exact_z"][-1]
                 ax_u.plot(t, data[f"{name}_exact_u"][-1], color=c, lw=2)
                 ax_l.plot(t, z[:, 0], color=c, lw=2)
-                ax_l.axhline(data[f"{name}_ell"], color=c, lw=1, ls="--")
+                ax_l.axhline(float(data[f"{name}_ell"]), color=c, lw=1, ls="--")
                 ax_k.plot(t, z[:, 1], color=c, lw=2)
-            state["heads"] = [ax.axvline(0, color=INK2, lw=1) for ax in (ax_u, ax_l, ax_k)]
+            state.heads = [ax.axvline(0, color=INK2, lw=1) for ax in (ax_u, ax_l, ax_k)]
         else:
             ax_x.set(xlim=(0, 1), ylim=(-0.02, 0.27), xlabel="t", ylabel="position x")
             ax_x.axhline(ell, color=ORANGE, lw=2, ls="--")
@@ -218,67 +267,71 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
                 rho = data[f"{case}_rho"]
                 ax_k.set(xscale="log", xlim=(rho[0] / 2, rho[-1] * 2), xlabel="penalty weight ρ",
                          ylabel="cost J")
-                Jp = data[f"{case}_pen_J"]
-                ax_k.set_ylim(Jp.min() - 0.1 * (data[f"{case}_exact_J"] - Jp.min()),
-                              data[f"{case}_exact_J"] * 1.01)
-                ax_k.axhline(data[f"{case}_exact_J"], color=ORANGE, lw=1.5, ls="--")
-                ax_k.text(rho[0], data[f"{case}_exact_J"] * 1.002,
-                          f"closed form {data[f'{case}_exact_J']:.4f}", color=ORANGE, fontsize=9)
-                state["k"], = ax_k.plot([], [], color=BLUE, lw=2, marker="o", ms=3)
+                jp, j_exact = data[f"{case}_pen_J"], float(data[f"{case}_exact_J"])
+                ax_k.set_ylim(float(jp.min() - 0.1 * (j_exact - jp.min())), j_exact * 1.01)
+                ax_k.axhline(j_exact, color=ORANGE, lw=1.5, ls="--")
+                ax_k.text(rho[0], j_exact * 1.002, f"closed form {j_exact:.4f}", color=ORANGE,
+                          fontsize=9)
+                state.k, = ax_k.plot([], [], color=BLUE, lw=2, marker="o", ms=3)
             else:
-                R = data[f"{case}_exact_R"]
-                fin = R[np.isfinite(R) & (R > 0)]
-                ax_k.set(yscale="log", xlim=(-0.5, len(R) - 0.5),
+                res = data[f"{case}_exact_R"]
+                fin = res[np.isfinite(res) & (res > 0)]
+                ax_k.set(yscale="log", xlim=(-0.5, len(res) - 0.5),
                          ylim=(max(fin.min() * 0.3, 1e-16), fin.max() * 3),
                          xlabel="residual evaluation", ylabel="‖multi-arc residual‖")
-                state["k"], = ax_k.plot([], [], color=BLUE, lw=2, marker="o", ms=4)
+                state.k, = ax_k.plot([], [], color=BLUE, lw=2, marker="o", ms=4)
         ax_k.grid(color=GRID, lw=0.8)
         head, body = CAPTIONS[stage]
         if "exact" in stage:
             body = body.format(rho=data[f"{case}_seed_rho"])
         title.set_text(head)
         caption.set_text(body)
-        state["stage"] = stage
+        state.stage = stage
 
-    def show(z, u, i_hist, Zs, Us):
+    def show(
+        z: NDArray[np.float64], u: NDArray[np.float64], i_hist: range, zs: NDArray[np.float64],
+        us: NDArray[np.float64],
+    ) -> None:
         for ax, j in ((ax_x, 0), (ax_l, 2)):
-            hist[ax].set_segments([np.column_stack([t, Zs[q][:, j]]) for q in i_hist])
+            hist[ax].set_segments([np.column_stack([t, zs[q][:, j]]) for q in i_hist])
             cur[ax].set_data(t, z[:, j])
-        hist[ax_u].set_segments([np.column_stack([t, Us[q]]) for q in i_hist])
+        hist[ax_u].set_segments([np.column_stack([t, us[q]]) for q in i_hist])
         cur[ax_u].set_data(t, u)
 
-    def draw(frame):
+    def draw(frame: Frame) -> Iterable[Artist]:
         stage, i = frame
         if stage == "__reset__":
-            state["stage"] = None
+            state.stage = None
             return ()
-        if stage != state["stage"]:
+        if stage != state.stage:
             setup(stage)
-        case = state["case"]
+        case, k = state.case, state.k
         if stage.endswith("pen"):
-            Z, U = data[f"{case}_pen_z"], data[f"{case}_pen_u"]
-            show(Z[i], U[i], range(max(0, i - 10), i), Z, U)
+            zs, us = data[f"{case}_pen_z"], data[f"{case}_pen_u"]
+            show(zs[i], us[i], range(max(0, i - 10), i), zs, us)
             for coll in list(ax_x.collections):
                 if coll not in hist.values():
                     coll.remove()
-            x = Z[i][:, 0]
+            x = zs[i][:, 0]
             ax_x.fill_between(t, data[f"{case}_ell"], x, where=x > data[f"{case}_ell"],
                               color=ORANGE, alpha=0.3, lw=0)
-            state["k"].set_data(data[f"{case}_rho"][: i + 1], data[f"{case}_pen_J"][: i + 1])
+            assert k is not None
+            k.set_data(data[f"{case}_rho"][: i + 1], data[f"{case}_pen_J"][: i + 1])
             status.set_text(f"ρ = {data[f'{case}_rho'][i]:.1e}   J = {data[f'{case}_pen_J'][i]:.5f}"
                             f"   max violation = {data[f'{case}_pen_viol'][i]:.1e}")
         elif stage.endswith("exact"):
-            Z, U, R = data[f"{case}_exact_z"], data[f"{case}_exact_u"], data[f"{case}_exact_R"]
-            show(Z[i], U[i], range(max(0, i - 10), i), Z, U)
-            state["k"].set_data(np.arange(i + 1), R[: i + 1])
-            r_txt = "seed from the penalty solution" if not np.isfinite(R[i]) else f"‖R‖ = {R[i]:.1e}"
-            done = f"   J = {data[f'{case}_cost']:.10f}" if i == len(R) - 1 else ""
+            zs, us, res = data[f"{case}_exact_z"], data[f"{case}_exact_u"], data[f"{case}_exact_R"]
+            show(zs[i], us[i], range(max(0, i - 10), i), zs, us)
+            assert k is not None
+            k.set_data(np.arange(i + 1), res[: i + 1])
+            r_txt = "seed from the penalty solution" if not np.isfinite(res[i]) else f"‖R‖ = {res[i]:.1e}"
+            done = f"   J = {data[f'{case}_cost']:.10f}" if i == len(res) - 1 else ""
             status.set_text(f"evaluation {i}   {r_txt}{done}")
         else:
             tt = t[i]
-            for blk, name in zip(state["blocks"], ("touch", "arc")):
+            for blk, name in zip(state.blocks, ("touch", "arc"), strict=True):
                 blk.set_x(data[f"{name}_exact_z"][-1][i, 0] - 0.03)
-            for h in state["heads"]:
+            for h in state.heads:
                 h.set_xdata([tt])
             status.set_text(f"t = {tt:.2f}   J = {data['touch_cost']:.4f} (touch), "
                             f"{data['arc_cost']:.4f} (arc)")

@@ -11,18 +11,22 @@ Needs ``pip install "auto-optimal-control[direct]"``.
 
 import argparse
 import json
+import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import arm_census  # noqa: E402
+import arm_census
 
-from auto_optimal_control import direct, examples  # noqa: E402
+from auto_optimal_control import direct, examples
+
+logger = logging.getLogger(__name__)
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", nargs="+")
@@ -36,7 +40,8 @@ def main(argv=None):
                                         parallel_routes=False, set=None, rule=[], export=None))
     census = {}
     if args.census:
-        census = {r["name"]: r for r in map(json.loads, open(args.census))}
+        with Path(args.census).open() as f:
+            census = {r["name"]: r for r in map(json.loads, f)}
     results = {}
     for name in args.cases:
         p = np.asarray(arm_census.params(name), float)
@@ -46,7 +51,9 @@ def main(argv=None):
         # One scale per limit, in the problem's order (max then min, joint by joint).
         scales = np.repeat(tau, 2) if not rates else np.r_[np.repeat(tau, 2), np.repeat(p[24:30], 2)]
         # A first guess for the time: the motion with jerk limits alone, stretched.
-        free = arm_census.H.solve([*p[:18], *np.full(6, 1e4)], arm_census.BOX, arm_census.TS)
+        free = arm_census.arm().solve([*p[:18], *np.full(6, 1e4)], arm_census.BOX, arm_census.TS)
+        assert free.shooting is not None
+        assert free.solution is not None
         tr = free.shooting.trajectory(free.solution.v, n_points=400)
         best = None
         for stretch in (1.2, 1.5):
@@ -56,23 +63,23 @@ def main(argv=None):
             sol = direct.solve(problem, p, intervals=args.intervals, guess=guess,
                                regularize=args.regularize, scale_limits=scales,
                                tf_bounds=arm_census.TS)
-            print(f"{name}: stretch {stretch}: tf {sol.tf:.5f} {sol.status} "
-                  f"({sol.iterations} iterations, {sol.seconds:.1f} s)", flush=True)
+            logger.info(f"{name}: stretch {stretch}: tf {sol.tf:.5f} {sol.status} "
+                        f"({sol.iterations} iterations, {sol.seconds:.1f} s)")
             if sol.success and (best is None or sol.tf < best.tf):
                 best = sol
         if best is None:
             continue
         ref = census.get(name, {})
-        print(f"{name}: direct tf {best.tf:.5f}; indirect "
-              f"{ref.get('tf') if ref.get('exact') else 'unsolved'}")
+        logger.info(f"{name}: direct tf {best.tf:.5f}; indirect "
+                    f"{ref.get('tf') if ref.get('exact') else 'unsolved'}")
         for limit, runs in best.arcs(1e-5).items():
             if runs:
                 c = best.names.index(limit)
                 peak = float(best.path_multipliers[:, c].max())
-                print(f"  {limit:10s} on {[(round(a, 4), round(b, 4)) for a, b in runs]}  "
-                      f"largest multiplier {peak:.3g}")
+                logger.info(f"  {limit:10s} on {[(round(a, 4), round(b, 4)) for a, b in runs]}  "
+                            f"largest multiplier {peak:.3g}")
         for i, runs in best.held(1e-5).items():
-            print(f"  jerk {i + 1} held {[(round(a, 3), round(b, 3), s) for a, b, s in runs]}")
+            logger.info(f"  jerk {i + 1} held {[(round(a, 3), round(b, 3), s) for a, b, s in runs]}")
         results[name] = {"tf": best.tf, "t": best.t.tolist(), "x": best.x.tolist(),
                          "u": best.u.tolist(), "arcs": best.arcs(1e-5),
                          "multipliers": best.path_multipliers.tolist(), "names": best.names}
@@ -81,4 +88,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     main()

@@ -43,21 +43,35 @@ in AOC (its mass state) as in the flights (the plan's mass).
 
 import argparse
 import json
+import logging
 import math
+import sys
 import time
 import warnings
+from collections.abc import Sequence
+from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
 from analytical_astro_prop import EARTH, CanonicalUnits, keplerian_to_equinoctial
-from analytical_astro_prop.elements import (cartesian_to_equinoctial, equinoctial_to_cartesian,
-                                            equinoctial_to_keplerian)
+from analytical_astro_prop.elements import cartesian_to_equinoctial, equinoctial_to_cartesian, equinoctial_to_keplerian
+from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control import rules
 from auto_optimal_control.averaged import averaged_transfer, through_average
-from auto_optimal_control.homotopy import Homotopy
-from auto_optimal_control.orbit_forces import per_mass
+from auto_optimal_control.build import Trajectory
+from auto_optimal_control.diagnostics import Json
+from auto_optimal_control.homotopy import Homotopy, HomotopyResult
+from auto_optimal_control.orbit_forces import ForcePerturbation, per_mass
 from auto_optimal_control.orbits import low_thrust_transfer
+from auto_optimal_control.shooting import ArcTrajectory, Tolerances
+
+if TYPE_CHECKING:
+    from analytical_astro_prop.propagation import Force, Model
+
+logger = logging.getLogger(__name__)
 
 UNITS = CanonicalUnits.of(EARTH)
 R = EARTH.radius
@@ -67,16 +81,63 @@ T = 1e-6 / UNITS.acceleration                     # 1 mN/kg = 1e-6 km/s^2
 FROM, TO, INCLINATION = 400.0, 550.0, 53.0       # km, km, degrees
 EPOCH = (2026, 6, 1)                             # 0h UTC
 FUEL_FACTOR = 1.5
-TIGHT = {"rtol": 1e-13, "atol": 1e-14}            # the trajectories' tolerances
+TIGHT: Tolerances = {"rtol": 1e-13, "atol": 1e-14}            # the trajectories' tolerances
 # The spacecraft for drag and radiation pressure: 150 kg at the start, 1.5 m^2 (0.01 m^2/kg).
 MASS, AREA, CD, CR = 150.0, 1.5, 2.2, 1.5
 
 
-def edelbaum(a0, af):
+class TransferCase(TypedDict):
+    """The raise for one objective: its parameters, end states and distributions."""
+
+    objective: str
+    params: list[float]
+    x0: NDArray[np.float64]
+    xf: NDArray[np.float64]
+    tf_estimate: float
+    costates: tuple[list[float], list[float]]
+    final_time: tuple[float, float]
+
+
+class Ends(TypedDict):
+    """The final orbit against the target: its misses, its height and node."""
+
+    a_km: float
+    e: float
+    i_deg: float
+    a: float
+    raan_deg: float
+
+
+class Replay(Ends):
+    """The plan flown under one force set: the final orbit (:class:`Ends`), its elements
+    averaged over the next revolution, against the J2 replay's, and the seconds."""
+
+    mean: dict[str, float]
+    sec: float
+    mean_vs_J2: dict[str, float]
+
+
+class RaiseRow(TypedDict):
+    """One objective's results (``results.json``)."""
+
+    frame: str
+    target: str
+    solve_sec: float
+    averaged: dict[str, Json] | None
+    tf_days: float
+    revolutions: float
+    mass_final: float
+    switches: int
+    aoc_end: Ends
+    replays: dict[str, Replay]
+    resolve: NotRequired[dict[str, Json] | None]
+
+
+def edelbaum(a0: float, af: float) -> float:
     return abs(a0 ** -0.5 - af ** -0.5)
 
 
-def case(objective, tf=None):
+def case(objective: str, tf: float | None = None) -> TransferCase:
     a0, af = (R + FROM) / R, (R + TO) / R
     i = math.radians(INCLINATION)
     x0 = keplerian_to_equinoctial(a0, 0.0, i, 0.0, 0.0, 0.0)
@@ -84,12 +145,18 @@ def case(objective, tf=None):
     est = edelbaum(a0, af) / T
     params = [T, C, EARTH.J[2], *x0, *xf]
     if objective == "fuel":
+        if tf is None:
+            raise ValueError("minimum fuel needs its final time")
         params.append(tf)
-    return {"objective": objective, "params": params, "x0": x0, "xf": xf, "tf_estimate": est,
-            "costates": ([-1 / T] * 7, [1 / T] * 7), "final_time": (0.5 * est, 3 * est)}
+    return TransferCase(objective=objective, params=params, x0=np.asarray(x0, dtype=float),
+                        xf=np.asarray(xf, dtype=float), tf_estimate=est,
+                        costates=([-1 / T] * 7, [1 / T] * 7), final_time=(0.5 * est, 3 * est))
 
 
-def homotopy(objective, cache, perturbation=None, averaged=None, target="osculating"):
+def homotopy(
+    objective: str, cache: str | None, perturbation: ForcePerturbation | None = None,
+    averaged: int | None = None, target: str = "osculating",
+) -> Homotopy:
     """The solver of the transfer to an ``"osculating"``, ``"mean"`` or ``"zonal_mean"`` target; with
     ``averaged`` (a node count), of its averaged problem in mean elements
     (:func:`auto_optimal_control.averaged.averaged_transfer`)."""
@@ -102,12 +169,12 @@ def homotopy(objective, cache, perturbation=None, averaged=None, target="osculat
     else:
         problem = low_thrust_transfer(objective=objective, zonal_degree=2, free_node=True,
                                       perturbation=perturbation, target=target)
-    h = Homotopy(problem, cache_dir=cache)
+    h = Homotopy(problem, cache_dir=None if cache is None else Path(cache))
     for r in rules.CENSUS_RULES:
         rules.set_rule(h, r, True)
     h.solve_seconds = h.active_set_seconds = 3600
     if h.bang_bang:
-        h.exact_kernels
+        _ = h.exact_kernels                # build the exact kernels now
     return h
 
 
@@ -120,7 +187,7 @@ class Schedule:
     with the throttle's switches as breaks; and the inverse of its mass, in units of
     the initial mass (:meth:`inverse_mass`)."""
 
-    def __init__(self, tr):
+    def __init__(self, tr: Trajectory | ArcTrajectory) -> None:
         from scipy.interpolate import CubicSpline
         t = np.asarray(tr["t"]) * UNITS.time
         z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
@@ -133,19 +200,19 @@ class Schedule:
         if len(exact) == 0:
             on = throttle > 0.5
             exact = np.array([t[k] for k in range(1, len(t)) if on[k] != on[k - 1]])
-        bounds = [t[0], *exact, t[-1]]
-        self.pieces = []
-        for a_, b_ in zip(bounds[:-1], bounds[1:]):
+        bounds = [float(t[0]), *exact, float(t[-1])]
+        self.pieces: list[tuple[float, float, CubicSpline | None, NDArray[np.float64]]] = []
+        for a_, b_ in pairwise(bounds):
             inside = (t > a_) & (t < b_)
             tt, aa = t[inside], acc[inside]
             keep = np.concatenate([[True], np.diff(tt) > 0])
             tt, aa = tt[keep], aa[keep]
             spline = CubicSpline(tt, aa, axis=0) if len(tt) > 3 else None
             self.pieces.append((a_, b_, spline, aa if len(aa) else np.zeros((1, 4))))
-        self.switches = list(exact)
-        self.tf = t[-1]
+        self.switches = [float(s) for s in exact]
+        self.tf = float(t[-1])
 
-    def _at(self, ts):
+    def _at(self, ts: ArrayLike) -> NDArray[np.float64]:
         ts = np.atleast_1d(ts)
         out = np.zeros((4, len(ts)))
         for j, t in enumerate(ts):
@@ -155,10 +222,10 @@ class Schedule:
                     break
         return out
 
-    def __call__(self, ts):
+    def __call__(self, ts: ArrayLike) -> NDArray[np.float64]:
         return self._at(ts)[:3]
 
-    def inverse_mass(self, ts):
+    def inverse_mass(self, ts: ArrayLike) -> NDArray[np.float64]:
         """Outside the transfer, the mass it starts or ends with: it coasts after."""
         return self._at(np.clip(np.atleast_1d(ts), self.pieces[0][0], self.tf))[3:]
 
@@ -167,12 +234,12 @@ class ScheduledThrust:
     """An AAP force model: the schedule's RTN acceleration, as Chebyshev series over
     cells of ``cell`` seconds (and the segments cut at its switches)."""
 
-    def __init__(self, schedule, cell=300.0, degree=14):
+    def __init__(self, schedule: Schedule, cell: float = 300.0, degree: int = 14) -> None:
         self.schedule, self.cell, self.degree = schedule, cell, degree
 
-    def on_graph(self, model):
-        from analytical_astro_prop.atmosphere import _nodes
+    def on_graph(self, model: "Model") -> list[int]:
         import hybrid_variational_compiler as hvc
+        from analytical_astro_prop.atmosphere import _nodes
         for s in self.schedule.switches:
             model.add_breakpoint(s)
         model.add_breakpoint(self.schedule.tf)
@@ -196,15 +263,15 @@ class PerMass:
     (:func:`auto_optimal_control.orbit_forces.per_mass`). The schedule's segments
     (:class:`ScheduledThrust`, flown with them) carry the series."""
 
-    def __init__(self, forces, schedule, degree=14):
+    def __init__(self, forces: "Sequence[Force]", schedule: Schedule, degree: int = 14) -> None:
         self.forces, self.schedule, self.degree = list(forces), schedule, degree
 
-    def on_graph(self, model):
+    def on_graph(self, model: "Model") -> list[int]:
         from analytical_astro_prop.atmosphere import _nodes
         g = model.graph
         total = [g.zero] * 3
         for force in self.forces:
-            total = [g.add(a, b) for a, b in zip(total, force.on_graph(model))]
+            total = [g.add(a, b) for a, b in zip(total, force.on_graph(model), strict=True)]
         ratio = _nodes(g, model.series("_inverse_mass", self.schedule.inverse_mass, self.degree))[0]
         return [(ratio * x).id for x in _nodes(g, total)]
 
@@ -216,7 +283,7 @@ LABELS = {"j2": "J2 (AOC's model)", "field": "J2 + field 30x30", "sunmoon": "J2 
           "j2_gcrf": "J2 about the GCRF's pole (diagnostic)"}
 
 
-def force_sets(frame):
+def force_sets(frame: str) -> "dict[str, list[Force]]":
     """``{key: [force models]}`` besides the thrust, in km and s (:data:`LABELS`), all
     flown in the GCRF but ``"j2"``. The J2 under each other force is AOC's: about the
     Earth's pole (EIGEN-6S's C20, which flies the plan to within millimetres) for
@@ -238,7 +305,7 @@ def force_sets(frame):
         "radiation": [SolarRadiationPressure(IsotropicRadiation(area=AREA, cr=CR, mass=MASS), occulting=("moon",))],
         "relativity": [Schwarzschild(EARTH.mu), LenseThirring(EARTH.mu), DeSitter()],
     }
-    sets = {"j2": [j2], "field": [field]}
+    sets: dict[str, list[Force]] = {"j2": [j2], "field": [field]}
     sets.update({k: [base, *fs] for k, fs in extra.items()})
     sets["all"] = [field, *[f for fs in extra.values() for f in fs]]
     # J2 alone, about the Earth's pole of date (EIGEN-6S's C20, the pole moving), and
@@ -248,7 +315,7 @@ def force_sets(frame):
     return sets
 
 
-def resolve_forces():
+def resolve_forces() -> "list[Force]":
     """The forces of ``"all"`` for AOC's dynamics, without the point mass (the transfer
     has its own: EIGEN-6S's ``mu`` differs from it by 7.5e-10)."""
     from analytical_astro_prop import gravity
@@ -263,21 +330,23 @@ def resolve_forces():
             Schwarzschild(EARTH.mu), LenseThirring(EARTH.mu), DeSitter()]
 
 
-def resolve(objective, r, c, Q, frame, cache, target="osculating"):
+def resolve(
+    objective: str, r: HomotopyResult, c: TransferCase, q: NDArray[np.float64], frame: str, cache: str | None,
+    target: str = "osculating",
+) -> tuple[HomotopyResult | None, float]:
     """Step 2: the J2 extremal ``r`` (of ``case`` ``c``) continued to the full forces.
     Returns the exact result (or None) and the seconds it took, compilation apart."""
-    import types
     from analytical_astro_prop.timescales import Epoch
+
     from auto_optimal_control import orbit_forces
     tf = c["final_time"][1] if objective == "time" else c["params"][-1]
     pert = orbit_forces.perturbation(resolve_forces(), Epoch.from_utc(*EPOCH), 1.05 * tf * UNITS.time, UNITS,
-                                     rotation=Q, name=f"ffr_all_{frame}")
+                                     rotation=q, name=f"ffr_all_{frame}")
     # a mean target stays J2's (the conventional mean): the field's other short-period
     # terms, its eclipses and its atmosphere's tables would make the target rough
     zonal = [c["params"][2]] if target == "mean" else []
     h = homotopy(objective, cache, perturbation=pert, target="zonal_mean" if target == "mean" else target)
-    start = types.SimpleNamespace(exact=True, solution=r.solution, params=[*c["params"], 0.0, *zonal],
-                                  arcs=r.arcs, objective=r.objective)
+    start = replace(r, params=np.array([*c["params"], 0.0, *zonal], dtype=float))
     full = [*c["params"], 1.0, *zonal]
     full[2] = 0.0                                          # J_2: the field has it
     t0 = time.time()
@@ -285,7 +354,7 @@ def resolve(objective, r, c, Q, frame, cache, target="osculating"):
     return (out if out.exact else None), time.time() - t0
 
 
-def _directions(tr, ts):
+def _directions(tr: Trajectory | ArcTrajectory, ts: NDArray[np.float64]) -> NDArray[np.float64]:
     """The thrust's unit vector (RTN) and throttle at times ``ts`` (s) of a trajectory."""
     t = np.asarray(tr["t"]) * UNITS.time
     u = np.asarray(tr["u"])
@@ -294,7 +363,7 @@ def _directions(tr, ts):
     return d
 
 
-def problem_frame(frame):
+def problem_frame(frame: str) -> NDArray[np.float64]:
     """``Q`` with ``x_frame = Q @ x_gcrf``: the identity for ``"gcrf"``; for ``"pole"``
     the Earth's equator at the epoch (z the ITRF's z axis then, x the GCRF's x made
     perpendicular to it)."""
@@ -309,7 +378,10 @@ def problem_frame(frame):
     return np.array([x, np.cross(z, x), z])
 
 
-def replay(schedule, x0, forces, name, times, Q, in_frame=False, samples=96):
+def replay(
+    schedule: Schedule, x0: NDArray[np.float64], forces: "Sequence[Force]", name: str, times: NDArray[np.float64],
+    q: NDArray[np.float64], in_frame: bool = False, samples: int = 96,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], dict[str, float], float]:
     """The schedule flown under ``forces`` from ``x0`` (equinoctial, in the problem
     frame ``Q``), in the GCRF, or with ``in_frame`` in the problem frame itself (AOC's
     model: its J2 about the frame's pole): the states ``(r, v)`` (km, km/s) at
@@ -323,52 +395,58 @@ def replay(schedule, x0, forces, name, times, Q, in_frame=False, samples=96):
     r0, v0 = equinoctial_to_cartesian(np.asarray(x0, float), 1.0)
     r, v = np.asarray(r0) * UNITS.length, np.asarray(v0) * UNITS.speed
     # the thrust is in the radial / transverse / normal frame: the same in every frame
-    M = np.eye(3) if in_frame else Q          # x_frame = M @ x_propagated
-    r, v = M.T @ r, M.T @ v
+    m_mat = np.eye(3) if in_frame else q          # x_frame = M @ x_propagated
+    r, v = m_mat.T @ r, m_mat.T @ v
     surface = [f for f in forces if per_mass(f)]
-    forces = [f for f in forces if not per_mass(f)] + ([PerMass(surface, schedule)] if surface else [])
-    prop = Propagator([*forces, ScheduledThrust(schedule)], epoch=Epoch.from_utc(*EPOCH), name=name)
+    flown: list[Force] = [f for f in forces if not per_mass(f)]
+    if surface:
+        flown.append(PerMass(surface, schedule))
+    prop = Propagator([*flown, ScheduledThrust(schedule)], epoch=Epoch.from_utc(*EPOCH), name=name)
     t0 = time.time()
-    t, states = 0.0, []
+    t = 0.0
+    states: list[NDArray[np.float64]] = []
     for t_next in times:
         if t_next > t:
             r, v = prop.propagate(t, r, v, t_next, rtol=1e-12, atol=1e-12)
             t = t_next
-        states.append(np.concatenate([M @ r, M @ v]))
+        states.append(np.concatenate([m_mat @ r, m_mat @ v]))
     if t < schedule.tf:
         r, v = prop.propagate(t, r, v, schedule.tf, rtol=1e-12, atol=1e-12)
-    mee = cartesian_to_equinoctial(M @ r / UNITS.length, M @ v / UNITS.speed, 1.0)
+    mee = cartesian_to_equinoctial(m_mat @ r / UNITS.length, m_mat @ v / UNITS.speed, 1.0)
     a_end = equinoctial_to_keplerian(mee)[0] * UNITS.length
     period = 2 * math.pi * math.sqrt(a_end ** 3 / EARTH.mu)
-    t, rows = schedule.tf, []
+    t = schedule.tf
+    rows: list[tuple[float, float, float, float]] = []
     for k in range(samples):
         t_next = schedule.tf + (k + 0.5) * period / samples
         r, v = prop.propagate(t, r, v, t_next, rtol=1e-12, atol=1e-12)
         t = t_next
-        rows.append(_aefgi(M @ r, M @ v))
+        rows.append(_aefgi(m_mat @ r, m_mat @ v))
     m = np.mean(rows, axis=0)
     mean = {"a": (m[0] - 1) * R, "e": float(math.hypot(m[1], m[2])), "i_deg": math.degrees(m[3])}
     return np.array(states), mee, mean, time.time() - t0
 
 
-def _aefgi(r, v):
+def _aefgi(r: NDArray[np.float64], v: NDArray[np.float64]) -> tuple[float, float, float, float]:
     """``(a, f, g, i)`` (a in Earth radii, i in rad) of the state (km, km/s)."""
     x = cartesian_to_equinoctial(np.asarray(r) / UNITS.length, np.asarray(v) / UNITS.speed, 1.0)
     kep = equinoctial_to_keplerian(x)
-    return kep[0], x[1], x[2], kep[2]
+    return float(kep[0]), float(x[1]), float(x[2]), float(kep[2])
 
 
-def summary(mee, xf):
-    a, e, i, raan, argp, nu = equinoctial_to_keplerian(np.asarray(mee))
+def summary(mee: NDArray[np.float64], xf: NDArray[np.float64]) -> Ends:
+    a, e, i, raan, _argp, _nu = equinoctial_to_keplerian(np.asarray(mee))
     af, ef, i_f, *_ = equinoctial_to_keplerian(np.concatenate([xf, [0.0]]))
-    return {"a_km": (a - af) * R, "e": e - ef, "i_deg": math.degrees(i - i_f),
-            "a": a * R - R, "raan_deg": math.degrees(raan)}
+    return Ends(a_km=float((a - af) * R), e=float(e - ef), i_deg=math.degrees(i - i_f),
+                a=float(a * R - R), raan_deg=math.degrees(raan))
 
 
 # ------------------------------------------------------------------ the page's data
 
 
-def _smooth(t, y, period):
+def _smooth(
+    t: NDArray[np.float64], y: NDArray[np.float64], period: float | NDArray[np.float64],
+) -> NDArray[np.float64]:
     """``y`` averaged over a window of one ``period`` (a number, or one per sample)
     about each sample (shorter at the ends): the elements without their terms of once
     and twice a revolution."""
@@ -378,7 +456,7 @@ def _smooth(t, y, period):
     return (np.interp(hi, t, c) - np.interp(lo, t, c)) / np.maximum(hi - lo, 1e-9)
 
 
-def _rtn(ref):
+def _rtn(ref: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """The radial, transverse and normal unit vectors at each reference state."""
     r, v = ref[:, :3], ref[:, 3:]
     ir = r / np.linalg.norm(r, axis=1)[:, None]
@@ -387,16 +465,19 @@ def _rtn(ref):
     return ir, np.cross(i_n, ir), i_n
 
 
-def _orbit(a, i, raan, n=181):
+def _orbit(a: float, i: float, raan: float, n: int = 181) -> list[list[float]]:
     """A circular orbit's polyline (Earth radii)."""
-    out = []
+    out: list[list[float]] = []
     for nu in np.linspace(0, 2 * np.pi, n):
         r, _ = equinoctial_to_cartesian(keplerian_to_equinoctial(a, 0.0, i, raan, 0.0, nu), 1.0)
         out.append([round(float(c), 5) for c in r])
     return out
 
 
-def export(path, objective, row, c, sched, times, states, frame):
+def export(
+    path: Path, objective: str, row: "RaiseRow", sched: Schedule, times: NDArray[np.float64],
+    states: dict[str, NDArray[np.float64]], frame: str,
+) -> None:
     """The page's data for ``objective``: the J2 plan's path and steering, each force
     set's offset from it (radial, along-track, cross-track) and its revolution-averaged
     elements against the plan's, over the transfer."""
@@ -418,9 +499,9 @@ def export(path, objective, row, c, sched, times, states, frame):
                                 * R ** 3 / EARTH.mu)
     sm = {k: np.array([_smooth(t, e[:, j], local) for j in range(4)]).T for k, e in el.items()}
 
-    def r3(a, d=3):
+    def r3(a: NDArray[np.float64], d: int = 3) -> list[float]:
         return [round(float(x), d) for x in a]
-    series = {}
+    series: dict[str, dict[str, Json]] = {}
     for k, st in states.items():
         d = st[:, :3] - ref[:, :3]
         e_k = np.hypot(sm[k][:, 1], sm[k][:, 2])
@@ -432,9 +513,10 @@ def export(path, objective, row, c, sched, times, states, frame):
                      "de_1e6": r3((e_k - e_0) * 1e6, 2)}
     i = math.radians(INCLINATION)
     raan_end = math.radians(row["aoc_end"]["raan_deg"])
-    data = {
+    data: dict[str, Json] = {
         "objective": objective, "label": "minimum time" if objective == "time" else "minimum fuel",
-        "epoch_utc": "%04d-%02d-%02d 00:00" % EPOCH, "frame": frame, "from_km": FROM, "to_km": TO, "inclination_deg": INCLINATION,
+        "epoch_utc": "{:04d}-{:02d}-{:02d} 00:00".format(*EPOCH), "frame": frame, "from_km": FROM, "to_km": TO,
+        "inclination_deg": INCLINATION,
         "thrust_mN_per_kg": T * UNITS.acceleration * 1e6, "isp_s": 3000,
         "spacecraft": {"mass_kg": MASS, "area_m2": AREA, "cd": CD, "cr": CR},
         "tf_days": row["tf_days"], "revolutions": row["revolutions"], "solve_sec": row["solve_sec"],
@@ -450,13 +532,13 @@ def export(path, objective, row, c, sched, times, states, frame):
         "final": {k: {"label": LABELS[k], **v["mean_vs_J2"],
                       "osc_a_m": v["a_km"] * 1e3, "osc_i_mdeg": v["i_deg"] * 1e3}
                   for k, v in row["replays"].items()},
-        "resolve": row.get("resolve"),  # step 2: re-solved under the full forces (None: not run)
+        "resolve": row.get("resolve"),   # step 2: re-solved under the full forces (None: not run)
     }
     path.mkdir(parents=True, exist_ok=True)
     (path / f"{objective}.json").write_text(json.dumps(data, separators=(",", ":")))
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--objective", nargs="+", default=["time", "fuel"])
@@ -475,13 +557,13 @@ def main():
     warnings.simplefilter("ignore")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    results = {}
-    tf_min = None
-    Q = problem_frame(args.frame)
+    results: dict[str, RaiseRow] = {}
+    tf_min: float | None = None
+    q = problem_frame(args.frame)
     for objective in args.objective:
         h = homotopy(objective, args.cache, target=args.target)
-        c = case(objective, None if objective == "time" else FUEL_FACTOR * tf_min)
-        averaged = None
+        c = case(objective, None if objective == "time" or tf_min is None else FUEL_FACTOR * tf_min)
+        averaged: dict[str, Json] | None = None
         if args.averaged and objective == "time":
             ha = homotopy(objective, args.cache, averaged=args.averaged, target=args.target)
             t0 = time.time()
@@ -489,53 +571,60 @@ def main():
             sec = time.time() - t0
             averaged = {"nodes": args.averaged, "exact": bool(ra.exact),
                         "tf_days": None if ra.solution is None else float(ra.solution.tf) * UNITS.time / 86400}
-            print(f"  averaged: {averaged}", flush=True)
+            logger.info(f"  averaged: {averaged}")
         else:
             t0 = time.time()
             r = h.solve(c["params"], c["costates"], c["final_time"])
             sec = time.time() - t0
-        print(f"{objective}: exact {r.exact} in {sec:.1f} s: {r.message}", flush=True)
+        logger.info(f"{objective}: exact {r.exact} in {sec:.1f} s: {r.message}")
         if not r.exact:
             continue
+        assert r.shooting is not None
+        assert r.solution is not None
         tr = r.shooting.trajectory(r.solution.v, n_points=40000, **TIGHT)
         z = np.asarray(tr["z"])
         if objective == "time":
+            assert r.solution is not None
             tf_min = float(r.solution.tf)
         sched = Schedule(tr)
-        row = {"frame": args.frame, "target": args.target, "solve_sec": sec, "averaged": averaged,
-               "tf_days": float(r.solution.tf) * UNITS.time / 86400,
-               "revolutions": float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), "mass_final": float(z[-1, 6]),
-               "switches": len(sched.switches), "aoc_end": summary(z[-1, :6], c["xf"]), "replays": {}}
-        print(json.dumps({k: v for k, v in row.items() if k != "replays"}), flush=True)
+        row = RaiseRow(frame=args.frame, target=args.target, solve_sec=sec, averaged=averaged,
+                       tf_days=float(r.solution.tf) * UNITS.time / 86400,
+                       revolutions=float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), mass_final=float(z[-1, 6]),
+                       switches=len(sched.switches), aoc_end=summary(z[-1, :6], c["xf"]), replays={})
+        logger.info(json.dumps({k: v for k, v in row.items() if k != "replays"}))
         np.savez(out / f"{objective}_extremal.npz", t=np.asarray(tr["t"]), z=z, u=np.asarray(tr["u"]),
                  switch_times=np.asarray(tr.get("switch_times", []), float))
         times = np.linspace(0.0, sched.tf, args.samples + 1)
-        states = {}
+        states: dict[str, NDArray[np.float64]] = {}
         for key, forces in force_sets(args.frame).items():
-            st, mee, mean, s = replay(sched, c["x0"], forces, f"ffr_{objective}_{key}", times, Q,
+            st, mee, mean, s = replay(sched, c["x0"], forces, f"ffr_{objective}_{key}", times, q,
                                       in_frame=key == "j2")
             states[key] = st
-            row["replays"][key] = {**summary(mee, c["xf"]), "mean": mean, "sec": s}
-            ref = row["replays"]["j2"]["mean"]
-            row["replays"][key]["mean_vs_J2"] = {
+            # "j2" is flown first: the others are against it
+            ref = row["replays"]["j2"]["mean"] if "j2" in row["replays"] else mean
+            row["replays"][key] = Replay(**summary(mee, c["xf"]), mean=mean, sec=s, mean_vs_J2={
                 "a_m": (mean["a"] - ref["a"]) * 1e3, "e": mean["e"] - ref["e"],
-                "i_mdeg": (mean["i_deg"] - ref["i_deg"]) * 1e3}
-            print(f"  {LABELS[key]:40s} {json.dumps(row['replays'][key])}", flush=True)
+                "i_mdeg": (mean["i_deg"] - ref["i_deg"]) * 1e3})
+            logger.info(f"  {LABELS[key]:40s} {json.dumps(row['replays'][key])}")
         if args.resolve:
-            row["resolve"] = step_two(objective, r, tr, sched, c, Q, args, out)
+            row["resolve"] = step_two(objective, r, tr, sched, c, q, args, out)
         results[objective] = row
         (out / "results.json").write_text(json.dumps(results, indent=1))
-        np.savez(out / f"{objective}_states.npz", t=times, **states)
+        np.savez(out / f"{objective}_states.npz", t=times, forces=np.array(list(states)),
+                 states=np.stack(list(states.values())))
         if args.export:
-            export(Path(args.export), objective, row, c, sched, times, states, args.frame)
+            export(Path(args.export), objective, row, sched, times, states, args.frame)
 
 
-def step_two(objective, r, tr, sched, c, Q, args, out):
+def step_two(
+    objective: str, r: HomotopyResult, tr: Trajectory | ArcTrajectory, sched: Schedule, c: TransferCase,
+    q: NDArray[np.float64], args: argparse.Namespace, out: Path,
+) -> dict[str, Json] | None:
     """Re-solve under the full forces, fly both plans through them, and compare."""
     from analytical_astro_prop import Gravity
-    rf, sec = resolve(objective, r, c, Q, args.frame, args.cache, args.target)
-    print(f"  re-solved under the full forces: exact {rf is not None} in {sec:.1f} s", flush=True)
-    if rf is None:
+    rf, sec = resolve(objective, r, c, q, args.frame, args.cache, args.target)
+    logger.info(f"  re-solved under the full forces: exact {rf is not None} in {sec:.1f} s")
+    if rf is None or rf.shooting is None or rf.solution is None:
         return None
     # sampled at tighter tolerances than the shooting's: a bang-bang extremal's switch
     # times decide its arrival, a hundredth of a second a decimetre
@@ -545,9 +634,9 @@ def step_two(objective, r, tr, sched, c, Q, args, out):
     np.savez(out / f"{objective}_resolved.npz", t=np.asarray(trf["t"]), z=zf, u=np.asarray(trf["u"]),
              switch_times=np.asarray(trf.get("switch_times", []), float))
     flown = [Gravity(EARTH.mu), *resolve_forces()]
-    plans = {}
+    plans: dict[str, Json] = {}
     for key, sc in (("resolved", schedf), ("j2", sched)):
-        _, mee, mean, _ = replay(sc, c["x0"], flown, f"ffr_{objective}_flown_{key}", np.zeros(1), Q)
+        _, mee, mean, _ = replay(sc, c["x0"], flown, f"ffr_{objective}_flown_{key}", np.zeros(1), q)
         m = summary(mee, c["xf"])
         plans[key] = {"a_m": m["a_km"] * 1e3, "e": m["e"], "i_mdeg": m["i_deg"] * 1e3, "mean": mean}
     ts = np.linspace(0.0, min(sched.tf, schedf.tf), 4001)
@@ -557,19 +646,21 @@ def step_two(objective, r, tr, sched, c, Q, args, out):
         t0_, tf_ = np.asarray(tr["t"]) * UNITS.time, np.asarray(trf["t"]) * UNITS.time
         on = (np.interp(ts, t0_, u0[:, 3]) > 0.5) & (np.interp(ts, tf_, uf[:, 3]) > 0.5)
     cos = np.sum(_directions(tr, ts) * _directions(trf, ts), axis=1)[on]
-    res = {"solve_sec": sec, "tf_days": float(rf.solution.tf) * UNITS.time / 86400,
-           "residual": float(np.abs(rf.shooting.residual(rf.solution.v)).max()),
-           "aoc_end_a_m": summary(zf[-1, :6], c["xf"])["a_km"] * 1e3,
-           "mass_final": float(zf[-1, 6]), "switches": len(schedf.switches),
-           "switch_times_s": [float(x) for x in schedf.switches],
-           "j2_switch_times_s": [float(x) for x in sched.switches],
-           "revolutions": float((zf[-1, 5] - zf[0, 5]) / (2 * np.pi)),
-           "steer_deg_max": float(np.degrees(np.arccos(np.clip(cos.min(), -1, 1)))),
-           "steer_deg_rms": float(np.degrees(np.sqrt(np.mean(np.arccos(np.clip(cos, -1, 1)) ** 2)))),
-           "flown": plans}
-    print(f"  {json.dumps(res)}", flush=True)
+    res: dict[str, Json] = {
+        "solve_sec": sec, "tf_days": float(rf.solution.tf) * UNITS.time / 86400,
+        "residual": float(np.abs(rf.shooting.residual(rf.solution.v)).max()),
+        "aoc_end_a_m": summary(zf[-1, :6], c["xf"])["a_km"] * 1e3,
+        "mass_final": float(zf[-1, 6]), "switches": len(schedf.switches),
+        "switch_times_s": [float(x) for x in schedf.switches],
+        "j2_switch_times_s": [float(x) for x in sched.switches],
+        "revolutions": float((zf[-1, 5] - zf[0, 5]) / (2 * np.pi)),
+        "steer_deg_max": float(np.degrees(np.arccos(np.clip(cos.min(), -1, 1)))),
+        "steer_deg_rms": float(np.degrees(np.sqrt(np.mean(np.arccos(np.clip(cos, -1, 1)) ** 2)))),
+        "flown": plans}
+    logger.info(f"  {json.dumps(res)}")
     return res
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     main()

@@ -9,19 +9,22 @@ without solving.
 """
 
 import argparse
+import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from visuals import (bryson_denham, cart_pole, earth_mars, goddard, speed_limit,  # noqa: E402
-                     velocity_limit)
+from visuals import bryson_denham, cart_pole, earth_mars, goddard, speed_limit, velocity_limit
+
+logger = logging.getLogger(__name__)
 
 SUITES = {"cart_pole": cart_pole, "earth_mars": earth_mars, "bryson_denham": bryson_denham,
           "velocity_limit": velocity_limit, "speed_limit": speed_limit, "goddard": goddard}
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("name", choices=list(SUITES))
@@ -45,9 +48,10 @@ def main(argv=None):
         data = suite.record(cache_dir=args.cache_dir, **extra)
         suite.save(data, rec)
     suite.animate(data, out, fps=args.fps, stills_dir=out.parent if args.stills else None)
-    print(f"wrote {out}")
+    logger.info(f"wrote {out}")
     return 0
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     sys.exit(main())

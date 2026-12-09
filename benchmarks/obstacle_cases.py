@@ -32,15 +32,20 @@ with the solver.
 
 import argparse
 import json
+import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import arm_census  # noqa: E402
-from auto_optimal_control.robot import (SIX_JOINT_BODY, SIX_JOINT_LINKS,  # noqa: E402
-                                        body_points_numeric, obstacle_values)
+import arm_census
+
+from auto_optimal_control.robot import SIX_JOINT_BODY, SIX_JOINT_LINKS, body_points_numeric, obstacle_values
+
+logger = logging.getLogger(__name__)
 
 RADII = np.array([float(r) for *_, r in SIX_JOINT_BODY])
 TOOL = [n for n, *_ in SIX_JOINT_BODY].index("tool")
@@ -52,57 +57,59 @@ CLEAR = -0.2                       # every body point of both end poses is at g 
 FRACTIONS = (0.5, 0.4, 0.6, 0.3, 0.7)
 
 
-def tool_frame(P, s):
+def tool_frame(
+    p: NDArray[np.float64], s: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """The tool point at fraction ``s`` of the path's length, the path's unit tangent
     there and a unit horizontal normal."""
-    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
     arc = np.concatenate([[0], np.cumsum(seg)])
-    k = int(np.clip(np.searchsorted(arc, s * arc[-1]), 1, len(P) - 2))
-    T = P[k + 1] - P[k - 1]
-    T /= np.linalg.norm(T)
-    N = np.cross(T, [0, 0, 1.0])
-    N = N / np.linalg.norm(N) if np.linalg.norm(N) > 1e-6 else np.array([1.0, 0, 0])
-    return P[k], T, N
+    k = int(np.clip(np.searchsorted(arc, s * arc[-1]), 1, len(p) - 2))
+    tangent = p[k + 1] - p[k - 1]
+    tangent /= np.linalg.norm(tangent)
+    normal = np.cross(tangent, [0, 0, 1.0])
+    normal = normal / np.linalg.norm(normal) if np.linalg.norm(normal) > 1e-6 else np.array([1.0, 0, 0])
+    return p[k], tangent, normal
 
 
-def place(kind, P, s, side):
+def place(kind: str, p_mat: NDArray[np.float64], s: float, side: int) -> list[float]:
     """The obstacle's params for rung ``kind`` at fraction ``s`` of the tool path, on
     side ``side`` (+1 or -1) of it."""
-    p, T, N = tool_frame(P, s)
+    p, tangent, normal = tool_frame(p_mat, s)
     rt = RADII[TOOL]
     if kind == "ograze":
         dist = (GRAZE_R + rt) * np.sqrt(1 - GRAZE_G)
-        return [*(p + side * dist * N), GRAZE_R]
+        return [*(float(x) for x in p + side * dist * normal), GRAZE_R]
     if kind == "oblock":
-        return [*(p + side * BLOCK_SIDE * (BLOCK_R + rt) * N), BLOCK_R]
+        return [*(float(x) for x in p + side * BLOCK_SIDE * (BLOCK_R + rt) * normal), BLOCK_R]
     a, b, c = WALL
-    th = np.array([T[0], T[1], 0.0])
+    th = np.array([tangent[0], tangent[1], 0.0])
     th = th / np.linalg.norm(th) if np.linalg.norm(th) > 1e-6 else np.array([1.0, 0, 0])
     yaw = float(np.arctan2(th[1], th[0]))
     across = np.array([-th[1], th[0], 0.0])             # the box's width axis
     centre = p + side * WALL_SIDE * (b + rt) * across - WALL_DOWN * (c + rt) * np.array([0, 0, 1.0])
-    return [*centre, a, b, c, yaw]
+    return [*(float(x) for x in centre), a, b, c, yaw]
 
 
-def obstacle_kind(name):
+def obstacle_kind(name: str) -> str:
     return "sphere" if name.startswith(("ograze", "oblock")) else "box"
 
 
-def choose(kind, Q):
+def choose(kind: str, q_mat: NDArray[np.float64]) -> tuple[list[float], NDArray[np.float64]] | None:
     """The first placement whose end poses are clear, with ``g`` along the rest answer
     ``Q`` (samples x joints): ``(params, g)`` or ``None``."""
-    P = np.array([body_points_numeric(SIX_JOINT_LINKS, q)[TOOL] for q in Q])
+    p = np.array([body_points_numeric(SIX_JOINT_LINKS, q)[TOOL] for q in q_mat])
     shape = obstacle_kind(kind)
     for s in FRACTIONS:
         for side in (1, -1):
-            obs = place(kind, P, s, side)
-            g = obstacle_values(SIX_JOINT_LINKS, Q, shape, obs)
+            obs = place(kind, p, s, side)
+            g = obstacle_values(SIX_JOINT_LINKS, q_mat, shape, obs)
             if g[0].max() < CLEAR and g[-1].max() < CLEAR and g.max() > 0:
                 return obs, g
     return None
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(Path(__file__).with_name("obstacle_cases.json")))
@@ -121,26 +128,30 @@ def main(argv=None):
     cases = {}
     for base in args.bases:
         p = arm_census.params(base)
-        r = arm_census.H.solve(p, arm_census.BOX, arm_census.TS)
+        r = arm_census.arm().solve(p, arm_census.BOX, arm_census.TS)
         if not r.exact:
-            print(f"{base}: not solved, no obstacle case ({r.message[:60]})", flush=True)
+            logger.info(f"{base}: not solved, no obstacle case ({r.message[:60]})")
             continue
-        Q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, :6]
+        assert r.shooting is not None
+        assert r.solution is not None
+        q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, :6]
         for kind in ("ograze", "oblock", "owall"):
-            found = choose(kind, Q)
+            found = choose(kind, q)
             name = kind + base[4:]
             if found is None:
-                print(f"{name}: no placement clears the end poses", flush=True)
+                logger.info(f"{name}: no placement clears the end poses")
                 continue
             obs, g = found
+            assert r.solution is not None
             cases[name] = {"base": base, "obstacle": obstacle_kind(kind),
                            "tf_base": float(r.solution.tf), "g_base": float(g.max()),
                            "params": [*p, *map(float, obs)]}
-            print(f"{name}: {obstacle_kind(kind)} at {np.round(obs[:3], 3).tolist()}, "
-                  f"the rest answer reaches g = {g.max():.3f}", flush=True)
+            logger.info(f"{name}: {obstacle_kind(kind)} at {np.round(obs[:3], 3).tolist()}, "
+                        f"the rest answer reaches g = {g.max():.3f}")
         Path(args.out).write_text(json.dumps(cases, indent=1) + "\n")
-    print(f"wrote {len(cases)} cases to {args.out}")
+    logger.info(f"wrote {len(cases)} cases to {args.out}")
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     main()

@@ -14,51 +14,86 @@ function stays at zero, before coasting to the top.
 3. **The climb**, with and without the limit.
 """
 
-import numpy as np
+import logging
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from problems import GODDARD_REFERENCE, MultiArcShooting, build_kernels, derive
-from visuals.common import (BLUE, GRID, INK2, MUTED, ORANGE, Problem, header, load,
-                            recording, save, style, write)
+import numpy as np
+from matplotlib.artist import Artist
+from matplotlib.axes import Axes
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from matplotlib.patches import Polygon
+from matplotlib.text import Text
+from numpy.typing import NDArray
+from problems import GODDARD_REFERENCE, build_kernels, derive
 
 from auto_optimal_control import examples
+from auto_optimal_control.build import Kernels
+from auto_optimal_control.shooting import ShootingSolution, arc_values
+from visuals.common import (
+    BLUE,
+    GRID,
+    INK2,
+    MUTED,
+    ORANGE,
+    Evaluation,
+    Frame,
+    Problem,
+    Recorded,
+    RecordingMultiArcShooting,
+    header,
+    load,
+    save,
+    style,
+    write,
+)
 
-__all__ = ["record", "animate", "save", "load", "PROBLEM"]
+logger = logging.getLogger(__name__)
+
+__all__ = ["PROBLEM", "animate", "load", "record", "save"]
 N_T = 401
 P = examples.GODDARD_Q_PARAMS
 RHO0, QMAX, BETA, UMAX = P[5], P[6], P[1], P[3]
 
 
-def goddard_kernels(cache_dir=None):
+def goddard_kernels(cache_dir: Path | None = None) -> tuple[Kernels, Kernels]:
     """Kernels of Goddard's rocket without and with the dynamic-pressure limit."""
-    return tuple(build_kernels(derive(examples.goddard(q), singular=True), cache_dir=cache_dir)
-                 for q in (False, True))
+    free, limited = (build_kernels(derive(examples.goddard(q), singular=True), cache_dir=cache_dir)
+                     for q in (False, True))
+    return free, limited
 
 
-def goddard_free(k, guess=None, record=None):
-    """Full thrust, singular, coast, from a rough guess (or ``guess``)."""
-    cls = record(MultiArcShooting) if record else MultiArcShooting
-    shoot = cls(k, list(examples.GODDARD_PARAMS), [("singular", "u", "upper", "lower")])
+def goddard_free(
+    k: Kernels, guess: NDArray[np.float64] | None = None,
+) -> tuple[RecordingMultiArcShooting, ShootingSolution]:
+    """Full thrust, singular, coast, from a rough guess (or ``guess``), recording the
+    solver's evaluations."""
+    shoot = RecordingMultiArcShooting(k, list(examples.GODDARD_PARAMS), [("singular", "u", "upper", "lower")])
     if guess is None:
         guess = shoot.pack_arcs(shoot.pack([-2.5, -0.18, 0.005], [-0.03], 0.2), [(0.03, 0.1)])
     return shoot, shoot.solve(guess)
 
 
-def goddard_q(kq, free, free_sol, record=None):
+def goddard_q(
+    kq: Kernels, free: RecordingMultiArcShooting, free_sol: ShootingSolution,
+) -> tuple[RecordingMultiArcShooting, ShootingSolution, NDArray[np.float64]]:
     """Full thrust, ride q = q_max, singular, coast: seeded from the free solution.
 
     The free extremal's q rises above the limit and falls back: the crossings
     give the boundary arc, the jump ``pi`` starts at 0 and the singular arc
-    ends where the free one did.
+    ends where the free one did. The solver's evaluations are recorded.
     """
     params = list(examples.GODDARD_Q_PARAMS)
-    cls = record(MultiArcShooting) if record else MultiArcShooting
-    shoot = cls(kq, params, [("boundary", "q_max"), ("singular", "u", "upper", "lower", "joined")])
+    shoot = RecordingMultiArcShooting(
+        kq, params, [("boundary", "q_max"), ("singular", "u", "upper", "lower", "joined")])
     tr = free.trajectory(free_sol.v, n_points=4001)
     h, v = tr["z"][:, 0], tr["z"][:, 1]
     q = params[5] * v ** 2 * np.exp(-params[1] * (h - 1)) / 2
     over = np.flatnonzero(q > params[6])
     t_in, t_out = tr["t"][over[0]], tr["t"][over[-1]]
-    t_sing = free.unpack_arcs(free_sol.v)[0][1]
+    t_sing = arc_values(free.unpack_arcs(free_sol.v)[0])[1]
     guess = shoot.pack_arcs(free_sol.v, [(t_in, t_out, [0.0]), max(t_sing, t_out + 1e-3)])
     return shoot, shoot.solve(guess), guess
 
@@ -92,64 +127,72 @@ PROBLEM = Problem(
 )
 
 
-def _q(h, v):
+def _q(h: NDArray[np.float64], v: NDArray[np.float64]) -> NDArray[np.float64]:
     return RHO0 * v ** 2 * np.exp(-BETA * (h - 1)) / 2
 
 
-def _sample(shoot, v, tt):
+def _sample(
+    shoot: RecordingMultiArcShooting, v: NDArray[np.float64], tt: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], float]:
     """h, v, m, u, q on ``tt * t_f``, and t_f."""
     tr = shoot.trajectory(v, n_points=1500)
     _, idx = np.unique(tr["t"], return_index=True)
-    T, Z, U = tr["t"][idx], tr["z"][idx], tr["u"][idx, 0]
-    tf = T[-1]
+    times, zs, us = tr["t"][idx], tr["z"][idx], tr["u"][idx, 0]
+    tf = float(times[-1])
     s = tt * tf
-    h, vel, m = (np.interp(s, T, Z[:, i]) for i in range(3))
-    return np.column_stack([h, vel, m, np.interp(s, T, U), _q(h, vel)]), tf
+    h, vel, m = (np.interp(s, times, zs[:, i]) for i in range(3))
+    return np.column_stack([h, vel, m, np.interp(s, times, us), _q(h, vel)]), tf
 
 
-def _iterates(shoot, seed, evaluations, tt):
-    X, TF, R = [], [], []
-    for w, r in [(seed, float(np.linalg.norm(shoot.residual(seed))))] + evaluations:
+def _iterates(
+    shoot: RecordingMultiArcShooting, seed: NDArray[np.float64], evaluations: Sequence[Evaluation],
+    tt: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    xs: list[NDArray[np.float64]] = []
+    tfs: list[float] = []
+    res: list[float] = []
+    for w, r in [(seed, float(np.linalg.norm(shoot.residual(seed)))), *evaluations]:
         try:
             x, tf = _sample(shoot, w, tt)
         except Exception:                    # times out of order, failed propagation
             continue
         if not np.isfinite(x).all():
             continue
-        X.append(x)
-        TF.append(tf)
-        R.append(r)
-    return np.array(X), np.array(TF), np.array(R)
+        xs.append(x)
+        tfs.append(tf)
+        res.append(r)
+    return np.array(xs), np.array(tfs), np.array(res)
 
 
-def record(cache_dir=None, verbose=True):
+def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     k, kq = goddard_kernels(cache_dir)
     tt = np.linspace(0, 1, N_T)
-    out = {}
-    free, fsol = goddard_free(k, record=recording)
+    out: Recorded = {}
+    free, fsol = goddard_free(k)
     seed = free.pack_arcs(free.pack([-2.5, -0.18, 0.005], [-0.03], 0.2), [(0.03, 0.1)])
-    X, TF, R = _iterates(free, seed, free.evaluations, tt)
-    out.update(free_x=X, free_tf=TF, free_R=R,
+    x_mat, tfs, res = _iterates(free, seed, free.evaluations, tt)
+    out.update(free_x=x_mat, free_tf=tfs, free_R=res,
                free_junctions=np.array(free.unpack_arcs(fsol.v)[0]))
-    qshoot, qsol, qseed = goddard_q(kq, free, fsol, record=recording)
-    X, TF, R = _iterates(qshoot, qseed, qshoot.evaluations, tt)
-    (b_in, b_out, _), s_out = qshoot.unpack_arcs(qsol.v)
-    out.update(q_x=X, q_tf=TF, q_R=R, q_junctions=np.array([b_in, b_out, s_out]))
+    qshoot, qsol, qseed = goddard_q(kq, free, fsol)
+    x_mat, tfs, res = _iterates(qshoot, qseed, qshoot.evaluations, tt)
+    boundary, s_out = qshoot.unpack_arcs(qsol.v)
+    b_in, b_out, _ = arc_values(boundary)
+    out.update(q_x=x_mat, q_tf=tfs, q_R=res, q_junctions=np.array([b_in, b_out, s_out]))
     # The climb on one clock, to the later arrival.
-    T = max(fsol.tf, qsol.tf)
-    clock = np.linspace(0, T, 600)
+    duration = max(fsol.tf, qsol.tf)
+    clock = np.linspace(0, duration, 600)
     for key, shoot, sol in (("run_free", free, fsol), ("run_q", qshoot, qsol)):
         x, tf = _sample(shoot, sol.v, clock[clock <= sol.tf] / sol.tf)
         pad = np.repeat(x[-1:], len(clock) - len(x), axis=0)
         pad[:, 3] = 0.0
         out[key] = np.vstack([x, pad])
-        out[key + "_tf"] = tf
+        out[key + "_tf"] = np.asarray(tf)
     out["clock"] = clock
     if verbose:
-        print(f"free: {len(free.evaluations)} evaluations, h(t_f) = {out['free_x'][-1][-1, 0]:.10f}"
-              f" ({GODDARD_REFERENCE['free'][0]});  q <= 10: {len(qshoot.evaluations)} "
-              f"evaluations, h(t_f) = {out['q_x'][-1][-1, 0]:.10f} "
-              f"({GODDARD_REFERENCE['q'][0]})", flush=True)
+        logger.info(f"free: {len(free.evaluations)} evaluations, h(t_f) = {out['free_x'][-1][-1, 0]:.10f}"
+                    f" ({GODDARD_REFERENCE['free'][0]});  q <= 10: {len(qshoot.evaluations)} "
+                    f"evaluations, h(t_f) = {out['q_x'][-1][-1, 0]:.10f} "
+                    f"({GODDARD_REFERENCE['q'][0]})")
     return out
 
 
@@ -169,7 +212,7 @@ CAPTIONS = {
 }
 
 
-def _phases(junctions, tf, limited):
+def _phases(junctions: NDArray[np.float64], tf: float, limited: bool) -> list[tuple[float, float, str]]:
     if limited:
         b_in, b_out, s_out = junctions
         return [(0, b_in, "full"), (b_in, b_out, "ride q = 10"), (b_out, s_out, "sing."),
@@ -178,12 +221,12 @@ def _phases(junctions, tf, limited):
     return [(0, t_in, "full"), (t_in, t_out, "singular"), (t_out, tf, "coast")]
 
 
-def _plan(data, fps):
-    def steps(n, frames):
+def _plan(data: Recorded, fps: int) -> list[Frame]:
+    def steps(n: int, frames: int) -> list[int]:
         idx = np.unique(np.linspace(0, n - 1, min(n, 60)).round().astype(int))
         return [int(i) for i in idx for _ in range(max(3, frames // len(idx)))]
 
-    plan = []
+    plan: list[Frame] = []
     for stage, secs in (("free", 5), ("q", 5)):
         n = len(data[f"{stage}_R"])
         plan += [(stage, i) for i in steps(n, secs * fps)] + [(stage, n - 1)] * (2 * fps)
@@ -193,18 +236,36 @@ def _plan(data, fps):
     return plan
 
 
-def _rocket(ax, plt, x, color):
-    body = plt.Polygon([[x - 0.09, 0], [x + 0.09, 0], [x + 0.09, 0.5], [x, 0.72],
-                        [x - 0.09, 0.5]], closed=True, color=color)
-    flame = plt.Polygon([[x - 0.06, 0], [x + 0.06, 0], [x, -0.1]], closed=True, color="#f2a541")
+def _rocket(ax: Axes, x: float, color: str) -> tuple[Polygon, Polygon]:
+    body = Polygon([[x - 0.09, 0], [x + 0.09, 0], [x + 0.09, 0.5], [x, 0.72],
+                    [x - 0.09, 0.5]], closed=True, color=color)
+    flame = Polygon([[x - 0.06, 0], [x + 0.06, 0], [x, -0.1]], closed=True, color="#f2a541")
     ax.add_patch(body)
     ax.add_patch(flame)
     return body, flame
 
 
-def animate(data, path, fps=30, dpi=100, stills_dir=None):
-    plt = style()
-    from matplotlib.collections import LineCollection
+@dataclass
+class _Scene:
+    """The animation's changing artists, set up per stage."""
+
+    stage: str | None = None
+    hist: dict[Axes, LineCollection] = field(default_factory=dict)
+    cur: dict[Axes, Line2D] = field(default_factory=dict)
+    rockets: list[tuple[Polygon, Polygon]] = field(default_factory=list)
+    labels: list[Text] = field(default_factory=list)
+    gauges: list[Text] = field(default_factory=list)
+    heads: list[Line2D] = field(default_factory=list)
+    k: Line2D | None = None
+    phases: list[Artist] = field(default_factory=list)
+
+
+def animate(
+    data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
+) -> Path:
+    import matplotlib.pyplot as plt
+
+    style()
 
     fig = plt.figure(figsize=(12.8, 7.2), dpi=dpi)
     gs = fig.add_gridspec(3, 2, width_ratios=[1.2, 1], left=0.07, right=0.97, top=0.80,
@@ -216,13 +277,13 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
     title, caption = header(fig)
     status = ax_h.text(0.02, 0.98, "", transform=ax_h.transAxes, va="top", fontsize=11)
     keep = {status}
-    state = {"stage": None}
+    state = _Scene()
     tmax = 0.215
     hscale = 1e3                              # altitude in thousandths of an Earth radius
     hmax = (data["free_x"][-1][:, 0].max() - 1) * hscale * 1.08
     qtop = 1.15 * max(data["free_x"][-1][:, 4].max(), QMAX)
 
-    def clear():
+    def clear() -> None:
         for ax in (ax_h, ax_u, ax_q, ax_k):
             for a in list(ax.lines) + list(ax.collections) + list(ax.patches) + list(ax.texts):
                 if a not in keep:
@@ -231,7 +292,7 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
             ax.set_yscale("linear")
             ax.set_visible(True)
 
-    def setup(stage):
+    def setup(stage: str) -> None:
         clear()
         for ax in (ax_h, ax_u, ax_q, ax_k):
             ax.grid(color=GRID, lw=0.8)
@@ -241,17 +302,17 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
         ax_q.set(xlim=(0, tmax), ylim=(0, qtop), ylabel="dynamic pressure q", xlabel="t")
         ax_q.axhline(QMAX, color=ORANGE if stage != "free" else MUTED, lw=1.5, ls="--")
         ax_q.text(tmax * 0.98, QMAX + 1.2, "q_max = 10", ha="right", color=INK2, fontsize=9)
-        state["hist"] = {}
-        state["cur"] = {}
+        state.hist = {}
+        state.cur = {}
         if stage == "motion":
             ax_h.set(xlim=(-0.6, 1.6), ylim=(-0.15 * hmax, hmax * 1.12), xticks=[],
                      xlabel="", ylabel="altitude h − 1  (×10⁻³)")
             ax_h.grid(False)
             ax_h.axhline(0, color=INK2, lw=1.5)
-            state["rockets"] = [_rocket(ax_h, plt, x, c) for x, c in ((0.0, BLUE), (1.0, ORANGE))]
-            state["labels"] = [ax_h.text(x, -0.1 * hmax, name, ha="center", color=c, fontsize=11)
+            state.rockets = [_rocket(ax_h, x, c) for x, c in ((0.0, BLUE), (1.0, ORANGE))]
+            state.labels = [ax_h.text(x, -0.1 * hmax, name, ha="center", color=c, fontsize=11)
                                for x, c, name in ((0.0, BLUE, "q ≤ 10"), (1.0, ORANGE, "no limit"))]
-            state["gauges"] = [ax_h.text(x + 0.18, 0, "", fontsize=9.5, color=c, va="center")
+            state.gauges = [ax_h.text(x + 0.18, 0, "", fontsize=9.5, color=c, va="center")
                                for x, c in ((0.0, BLUE), (1.0, ORANGE))]
             for key, c in (("run_q", BLUE), ("run_free", ORANGE)):
                 h_top = (data[key][:, 0].max() - 1) * hscale
@@ -260,7 +321,7 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
             for key, c in (("run_q", BLUE), ("run_free", ORANGE)):
                 ax_u.plot(clock, data[key][:, 3], color=c, lw=2)
                 ax_q.plot(clock, data[key][:, 4], color=c, lw=2)
-            state["heads"] = [ax.axvline(0, color=INK2, lw=1) for ax in (ax_u, ax_q)]
+            state.heads = [ax.axvline(0, color=INK2, lw=1) for ax in (ax_u, ax_q)]
             ax_k.set_visible(False)
         else:
             ax_h.set(xlim=(0, tmax), ylim=(0, hmax), xlabel="t",
@@ -268,70 +329,71 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
             for ax in (ax_h, ax_u, ax_q):
                 c = LineCollection([], colors=MUTED, linewidths=1, alpha=0.55)
                 ax.add_collection(c)
-                state["hist"][ax] = c
-                state["cur"][ax] = ax.plot([], [], color=BLUE, lw=2.2)[0]
+                state.hist[ax] = c
+                state.cur[ax] = ax.plot([], [], color=BLUE, lw=2.2)[0]
             if stage == "q":
                 ref = data["free_x"][-1]
                 grid = np.linspace(0, 1, ref.shape[0]) * data["free_tf"][-1]
                 for ax, col in ((ax_h, 0), (ax_u, 3), (ax_q, 4)):
                     y = (ref[:, 0] - 1) * hscale if col == 0 else ref[:, col]
                     ax.plot(grid, y, color=ORANGE, lw=1.3, alpha=0.8)
-            R = data[f"{stage}_R"]
-            fin = R[np.isfinite(R) & (R > 0)]
-            ax_k.set(yscale="log", xlim=(-0.5, len(R) - 0.5),
+            res = data[f"{stage}_R"]
+            fin = res[np.isfinite(res) & (res > 0)]
+            ax_k.set(yscale="log", xlim=(-0.5, len(res) - 0.5),
                      ylim=(max(fin.min() * 0.3, 1e-16), fin.max() * 3),
                      xlabel="residual evaluation", ylabel="‖multi-arc residual‖")
-            state["k"], = ax_k.plot([], [], color=BLUE, lw=2, marker="o", ms=4)
-            state["phases"] = []
+            state.k, = ax_k.plot([], [], color=BLUE, lw=2, marker="o", ms=4)
+            state.phases = []
         head, body = CAPTIONS[stage]
         title.set_text(head)
         hq = data["q_x"][-1][-1, 0]
         caption.set_text(body.format(qpk=data["free_x"][-1][:, 4].max(), hq=hq,
                                      dh=data["free_x"][-1][-1, 0] - hq))
-        state["stage"] = stage
+        state.stage = stage
 
-    def show(stage, i):
-        X, TF = data[f"{stage}_x"], data[f"{stage}_tf"]
-        grid = np.linspace(0, 1, X.shape[1])
+    def show(stage: str, i: int) -> None:
+        x_mat, tfs = data[f"{stage}_x"], data[f"{stage}_tf"]
+        grid = np.linspace(0, 1, x_mat.shape[1])
         prev = range(max(0, i - 10), i)
         for ax, col in ((ax_h, 0), (ax_u, 3), (ax_q, 4)):
-            def y(x):
+            def y(x: NDArray[np.float64], col: int = col) -> NDArray[np.float64]:
                 return (x[:, 0] - 1) * hscale if col == 0 else x[:, col]
-            state["hist"][ax].set_segments([np.column_stack([grid * TF[j], y(X[j])])
+            state.hist[ax].set_segments([np.column_stack([grid * tfs[j], y(x_mat[j])])
                                             for j in prev])
-            state["cur"][ax].set_data(grid * TF[i], y(X[i]))
+            state.cur[ax].set_data(grid * tfs[i], y(x_mat[i]))
 
-    def draw(frame):
+    def draw(frame: Frame) -> Iterable[Artist]:
         stage, i = frame
         if stage == "__reset__":
-            state["stage"] = None
+            state.stage = None
             return ()
-        if stage != state["stage"]:
+        if stage != state.stage:
             setup(stage)
         if stage in ("free", "q"):
             show(stage, i)
-            R = data[f"{stage}_R"]
-            state["k"].set_data(np.arange(i + 1), R[:i + 1])
-            for a in state["phases"]:
+            res = data[f"{stage}_R"]
+            assert state.k is not None
+            state.k.set_data(np.arange(i + 1), res[:i + 1])
+            for a in state.phases:
                 a.remove()
-            state["phases"] = []
-            last = i == len(R) - 1
+            state.phases = []
+            last = i == len(res) - 1
             if last:
-                tf = data[f"{stage}_tf"][-1]
+                tf = float(data[f"{stage}_tf"][-1])
                 for j, (lo, hi, name) in enumerate(_phases(data[f"{stage}_junctions"], tf,
                                                            stage == "q")):
-                    state["phases"].append(ax_u.axvspan(lo, hi, color=BLUE,
+                    state.phases.append(ax_u.axvspan(lo, hi, color=BLUE,
                                                         alpha=0.05 + 0.05 * (j % 2), lw=0))
-                    state["phases"].append(ax_u.text((lo + hi) / 2, UMAX * 1.07, name,
+                    state.phases.append(ax_u.text((lo + hi) / 2, UMAX * 1.07, name,
                                                      ha="center", fontsize=8.5, color=INK2))
             x = data[f"{stage}_x"][i]
             done = (f"\nh(t_f) = {x[-1, 0]:.10f}   (Graichen & Petit: "
                     f"{GODDARD_REFERENCE[stage][0]})") if last else ""
-            status.set_text(f"evaluation {i}   ‖R‖ = {R[i]:.1e}{done}")
+            status.set_text(f"evaluation {i}   ‖R‖ = {res[i]:.1e}{done}")
         else:
             clock = data["clock"]
-            for (body, flame), gauge, key, x0 in zip(state["rockets"], state["gauges"],
-                                                     ("run_q", "run_free"), (0.0, 1.0)):
+            for (body, flame), gauge, key, x0 in zip(state.rockets, state.gauges,
+                                                     ("run_q", "run_free"), (0.0, 1.0), strict=True):
                 h, _, _, u, q = data[key][i]
                 y = (h - 1) * hscale
                 size = 0.09 * hmax
@@ -341,7 +403,7 @@ def animate(data, path, fps=30, dpi=100, stills_dir=None):
                 flame.set_xy([[x0 - 0.06, y], [x0 + 0.06, y], [x0, y - fl]])
                 gauge.set_position((x0 + 0.18, y + 0.6 * size))
                 gauge.set_text(f"u = {u:.2f}\nq = {q:.1f}")
-            for hd in state["heads"]:
+            for hd in state.heads:
                 hd.set_xdata([clock[i]])
             status.set_text(f"t = {clock[i]:.4f}")
         return ()

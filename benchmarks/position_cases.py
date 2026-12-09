@@ -29,32 +29,37 @@ the solver.
 
 import argparse
 import json
+import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import arm_census  # noqa: E402
+import arm_census
+
+logger = logging.getLogger(__name__)
 
 LOOSE = 10.0                       # rad beyond the end range: a bound that never binds
 REST_PCTS = (90, 80, 70)
 FRACTION, FLOOR = 0.01, 1e-3       # an overshoot binds above 1% of the move and 1e-3 rad
 
 
-def bases():
+def bases() -> list[str]:
     """The census cases whose answers may overshoot, in the census's order."""
     return ([f"goal{i}@{p}" for i in range(10) for p in (90, 80, 70)]
             + [f"rest{i}" for i in range(15)] + list(arm_census.RATE_CASES))
 
 
-def pct_of(base):
+def pct_of(base: str) -> int:
     if "@" in base:
         return int(base.split("@")[1])
     return REST_PCTS[int(base.lstrip("vrest")) % 3]
 
 
-def limits(q, pct):
+def limits(q: NDArray[np.float64], pct: int) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]:
     """``(q_min, q_max, binding)`` from a sampled answer ``q`` (samples x joints)."""
     lo, hi = np.minimum(q[0], q[-1]), np.maximum(q[0], q[-1])
     move = hi - lo
@@ -66,7 +71,7 @@ def limits(q, pct):
     return q_min, q_max, (up | down)
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(Path(__file__).with_name("position_cases.json")))
@@ -85,10 +90,13 @@ def main(argv=None):
     for base in bases():
         p = arm_census.params(base)
         h = arm_census.homotopy_for(base)
+        assert h is not None
         r = h.solve(p, arm_census.BOX, arm_census.TS)
         if not r.exact:
-            print(f"{base}: not solved, no position case ({r.message[:60]})", flush=True)
+            logger.info(f"{base}: not solved, no position case ({r.message[:60]})")
             continue
+        assert r.shooting is not None
+        assert r.solution is not None
         q = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, :6]
         pct = pct_of(base)
         q_min, q_max, binding = limits(q, pct)
@@ -98,11 +106,12 @@ def main(argv=None):
         cases[name] = {"base": base, "pct": pct, "joints": np.flatnonzero(binding).tolist(),
                        "tf_base": float(r.solution.tf),
                        "params": [*p, *q_min.tolist(), *q_max.tolist()]}
-        print(f"{name}: joints {np.flatnonzero(binding).tolist()} capped at {pct}% of "
-              f"their overshoot", flush=True)
+        logger.info(f"{name}: joints {np.flatnonzero(binding).tolist()} capped at {pct}% of "
+                    f"their overshoot")
     Path(args.out).write_text(json.dumps(cases, indent=1) + "\n")
-    print(f"wrote {len(cases)} cases to {args.out}")
+    logger.info(f"wrote {len(cases)} cases to {args.out}")
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     main()

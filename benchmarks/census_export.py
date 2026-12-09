@@ -13,35 +13,72 @@ to the page itself.
 """
 
 import json
-import os
 import re
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import NotRequired, TypeAlias, TypedDict
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.robot import (BOX_POWER, SIX_JOINT_BODY, SIX_JOINT_LINKS, body_points_numeric,
-                                        link_frames, obstacle_values)
+from auto_optimal_control.diagnostics import DiagnosticsRecord, Json
+from auto_optimal_control.homotopy import HomotopyResult
+from auto_optimal_control.robot import (
+    BOX_POWER,
+    SIX_JOINT_BODY,
+    SIX_JOINT_LINKS,
+    body_points_numeric,
+    link_frames,
+    obstacle_values,
+)
 
 N_SAMPLES = 160
 
+#: The joint torques at sampled states: ``torques(Q, W, A)``, each ``(N, 6)``.
+Torques: TypeAlias = Callable[[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]], NDArray[np.float64]]
 
-def _points(q):
+
+#: The limits a solution holds (``rate_cases.classify``): by order, the order-1 and
+#: order-2 pairs held at one instant, and whether such a pair is on one joint or two.
+Orders = TypedDict("Orders", {
+    "1": list[str], "2": list[str], "3": list[str], "together": list[list[str]],
+    "same joint": bool, "other joints": bool,
+})
+
+
+class ArmRow(TypedDict):
+    """An arm census row: the outcome, and for a rate, position or obstacle case the
+    orders of the limits the answer holds (``rate_cases.classify``)."""
+
+    name: str
+    exact: bool
+    sec: float
+    tf: float | None
+    msg: str
+    diagnostics: DiagnosticsRecord
+    orders: NotRequired[Orders]
+
+
+def _points(q: NDArray[np.float64]) -> list[list[float]]:
     """The base and every link's origin at joint angles ``q``: a list of [x, y, z]."""
     return [[0.0, 0.0, 0.0]] + [p.tolist() for _, p in link_frames(SIX_JOINT_LINKS, q)]
 
 
-def _round(a, digits=4):
+def _round(a: ArrayLike, digits: int = 4) -> list[Json]:
     return np.round(np.asarray(a, dtype=float), digits).tolist()
 
 
-def _describe(name):
+def _describe(name: str) -> dict[str, Json]:
     m = re.fullmatch(r"([a-z]+?)(\d+)(?:@(\d+))?", name)
     family, index, pct = (m.group(1), int(m.group(2)), m.group(3)) if m else (name, 0, None)
     return {"family": family, "index": index, "setting": f"{pct}%" if pct else None}
 
 
-def export_case(out_dir, name, params, row, result=None, torques=None, rates=None,
-                positions=None, obstacle=None):
+def export_case(
+    out_dir: str | Path, name: str, params: ArrayLike, row: ArmRow, result: HomotopyResult | None = None,
+    torques: Torques | None = None, rates: bool | None = None, positions: Sequence[int] | bool | None = None,
+    obstacle: str | None = None,
+) -> None:
     """Write ``<out_dir>/<name>.json``.
 
     ``params`` is the case's parameter vector ([q0, qf, jerk limits, torque limits],
@@ -59,21 +96,22 @@ def export_case(out_dir, name, params, row, result=None, torques=None, rates=Non
     q0, qf, jerk, tau = p[:6], p[6:12], p[12:18], p[18:24]
     if rates is None:
         rates = len(p) == 30
-    rates = p[24:30] if rates else None
-    off = 30 if rates is not None else 24
+    rate_limits = p[24:30] if rates else None
+    off = 30 if rate_limits is not None else 24
     pos = None
     if positions is not None and positions is not False:
         pos = (p[off:off + 6], p[off + 6:off + 12])
-    data = {"name": name, **_describe(name), "solved": bool(row.get("exact")),
-            "seconds": row.get("sec"), "tf": row.get("tf"), "message": row.get("msg"),
+    data: dict[str, Json] = {
+            "name": name, **_describe(name), "solved": row["exact"],
+            "seconds": row["sec"], "tf": row["tf"], "message": row["msg"],
             "jerk_limits": _round(jerk), "torque_limits": _round(tau),
             "start": _round(_points(q0)), "goal": _round(_points(qf))}
-    if rates is not None:
-        data["rate_limits"] = _round(rates)
+    if rate_limits is not None:
+        data["rate_limits"] = _round(rate_limits)
     if pos is not None:
-        data["position_limits"] = {"min": _round(pos[0]), "max": _round(pos[1]),
-                                   "joints": list(positions) if positions is not True
-                                   else list(range(6))}
+        joints = list(range(6)) if positions is True or positions is None or positions is False \
+            else list(positions)
+        data["position_limits"] = {"min": _round(pos[0]), "max": _round(pos[1]), "joints": joints}
     obs = None
     if obstacle is not None:
         obs = p[-4:] if obstacle == "sphere" else p[-7:]
@@ -82,33 +120,36 @@ def export_case(out_dir, name, params, row, result=None, torques=None, rates=Non
                             "body": [n for n, *_ in SIX_JOINT_BODY]}
         data["start_body"] = _round(body_points_numeric(SIX_JOINT_LINKS, q0))
         data["goal_body"] = _round(body_points_numeric(SIX_JOINT_LINKS, qf))
-    if rates is not None or pos is not None or obs is not None:
-        data["orders"] = row.get("orders")
-    if result is not None and row.get("exact"):
+    if rate_limits is not None or pos is not None or obs is not None:
+        orders = row.get("orders")
+        data["orders"] = None if orders is None else {
+            "1": orders["1"], "2": orders["2"], "3": orders["3"], "together": orders["together"],
+            "same joint": orders["same joint"], "other joints": orders["other joints"]}
+    if result is not None and result.shooting is not None and result.solution is not None and row["exact"]:
         tr = result.shooting.trajectory(result.solution.v, n_points=N_SAMPLES)
         z = np.asarray(tr["z"], dtype=float)
-        Q, W, A = z[:, :6], z[:, 6:12], z[:, 12:18]
+        q_mat, w, a = z[:, :6], z[:, 6:12], z[:, 12:18]
         data["t"] = _round(tr["t"], 5)
-        data["q"] = _round(Q)
-        data["points"] = [_round(_points(q)) for q in Q]
+        data["q"] = _round(q_mat)
+        data["points"] = [_round(_points(q)) for q in q_mat]
         if torques is not None:
-            data["tau"] = _round(torques(Q, W, A))
-        if rates is not None:
-            data["w"] = _round(W)
-        if obs is not None:
-            data["body_points"] = [_round(body_points_numeric(SIX_JOINT_LINKS, q)) for q in Q]
-            data["clearance"] = _round(obstacle_values(SIX_JOINT_LINKS, Q, obstacle, obs))
+            data["tau"] = _round(torques(q_mat, w, a))
+        if rate_limits is not None:
+            data["w"] = _round(w)
+        if obs is not None and obstacle is not None:
+            data["body_points"] = [_round(body_points_numeric(SIX_JOINT_LINKS, q)) for q in q_mat]
+            data["clearance"] = _round(obstacle_values(SIX_JOINT_LINKS, q_mat, obstacle, obs))
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     tmp = out / f".{name}.json.tmp"
     tmp.write_text(json.dumps(data, separators=(",", ":")))
-    os.replace(tmp, out / f"{name}.json")
+    tmp.replace(out / f"{name}.json")
 
 
-def write_manifest(out_dir):
-    """List every case file in ``out_dir`` in ``manifest.json``."""
+def write_manifest(out_dir: str | Path) -> int:
+    """List every case file in ``out_dir`` in ``manifest.json``; returns how many."""
     out = Path(out_dir)
-    cases = []
+    cases: list[dict[str, Json]] = []
     for f in sorted(out.glob("*.json")):
         if f.name == "manifest.json":
             continue
