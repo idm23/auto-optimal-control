@@ -39,16 +39,48 @@ jobs:
       - name: Run tests, including the literature benchmarks
         run: uv run pytest --runslow -ra
 
+  lint:
+    name: ruff and pyright
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      # Every extra and group, so that pyright resolves every import: torch for learn,
+      # CasADi for direct, matplotlib and the docs tools for the figures and notebooks.
+      - name: Install project with every extra
+        run: uv sync --locked --all-extras --all-groups
+
+      - name: Ruff
+        run: uv run ruff check .
+
+      # global and nonlocal are forbidden in every repo (ruff has no rule for nonlocal).
+      - name: No global or nonlocal
+        run: |
+          if git grep -nE '(^|")[[:space:]]*(global|nonlocal)[[:space:]]+[A-Za-z_]' -- '*.py' '*.pyx' '*.pxd' '*.pyi' '*.ipynb'; then
+            echo "global and nonlocal are not allowed: return the value, or keep the state in an object"
+            exit 1
+          fi
+
+      - name: Pyright
+        run: uv run pyright
+
   # Single, stable status check to require in branch protection.
   all-tests:
     name: all-tests
     if: always()
-    needs: test
+    needs: [test, lint]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every matrix job to pass
+      - name: Require every job to pass
         run: |
-          if [ "${{ needs.test.result }}" != "success" ]; then
-            echo "Test matrix result: ${{ needs.test.result }}"
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.lint.result }}" != "success" ]; then
+            echo "Test matrix: ${{ needs.test.result }}, lint: ${{ needs.lint.result }}"
             exit 1
           fi
