@@ -34,6 +34,7 @@ import fast_numerical_integration
 import numpy as np
 import sympy as sp
 from fast_numerical_integration.integrators import EventFunction, solve_hybrid
+from fast_numerical_integration.results import DenseSolveSuccess
 from hybrid_variational_compiler import Outlined
 from numpy.typing import ArrayLike, NDArray
 
@@ -723,23 +724,27 @@ class Kernels:
                                method=method, dense_output=True, rtol=rtol, atol=atol,
                                max_resets=max_switches, **detection)
             t_end = sol.t[-1]
-            status = mod.STATUS_VIOLATED if violated else sol.status
+            fni_status = int(sol.stop) if isinstance(sol, DenseSolveSuccess) else int(sol.reason)
+            status = mod.STATUS_VIOLATED if violated else fni_status
         if t_eval is None:
             t_eval = np.linspace(t0, t_end, n_points)
         t_eval = np.asarray(t_eval, dtype=float)
         if sol is None:
             t_eval = np.array([t0])
             z_mat = z[None, :].copy()
-        else:
+        elif isinstance(sol, DenseSolveSuccess):
             lo, hi = sorted((t0, t_end))
             t_eval = t_eval[(t_eval >= lo) & (t_eval <= hi)]
             z_mat = sol.sol(t_eval).T.reshape(len(t_eval), mod.N_Z)
+        else:                            # a failed integration has no interpolant: its steps
+            t_eval = np.asarray(sol.t, dtype=float)
+            z_mat = np.asarray(sol.y, dtype=float).T.reshape(len(t_eval), mod.N_Z)
         u = mod.control_batch(t_eval, z_mat, p).reshape(len(t_eval), mod.N_CONTROLS)
         ham = mod.hamiltonian_batch(t_eval, z_mat, p)
         g_mat = mod.constraint_batch(t_eval, z_mat, p).reshape(len(t_eval), mod.N_CONSTRAINTS)
-        times = np.zeros(0) if sol is None else np.asarray(sol.t_resets, dtype=float)
+        times = np.zeros(0) if sol is None else np.asarray(sol.resets.t, dtype=float)
         index = (np.zeros(0, dtype=np.intp) if sol is None
-                 else np.asarray(sol.reset_events, dtype=np.intp))
+                 else np.asarray(sol.resets.events, dtype=np.intp))
         keep = (index < nsw + nc) & ~np.array(   # drop the kinks and the no-op resets
             [(ti, ki) in unchanged for ti, ki in zip(times, index, strict=True)], dtype=bool).reshape(-1)
         times, index = times[keep], index[keep]
