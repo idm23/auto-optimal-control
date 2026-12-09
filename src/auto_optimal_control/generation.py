@@ -26,23 +26,67 @@ Only order-1 limits are supported, and arcs must lie strictly inside the
 motion (a sample whose limit is violated at either end is rejected).
 """
 
+import contextlib
+import logging
 import time
+from collections.abc import Collection, Container, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, overload
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
+from auto_optimal_control.build import running_cost
 from auto_optimal_control.homotopy import OFF
-from auto_optimal_control.shooting import MultiArcShooting, ShootingError
+from auto_optimal_control.shooting import MultiArcShooting, Segment, ShootingError, Tolerances
+
+if TYPE_CHECKING:
+    from numpy.random import Generator
+
+    from auto_optimal_control.build import Kernels
+    from auto_optimal_control.homotopy import Homotopy
+
+logger = logging.getLogger(__name__)
 
 _FAILURES = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
 
 
-class Rejected(Exception):
+class CappedOptions(Tolerances):
+    """The integration options of a boundary arc's propagation: the tolerances and an
+    evaluation cap."""
+
+    max_nfev: int
+
+
+class RejectedError(Exception):
     """A draw that does not give a valid extremal; ``reason`` says why."""
 
-    def __init__(self, reason, detail=""):
+    def __init__(self, reason: str, detail: str = "") -> None:
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
+
+
+class Checks(TypedDict):
+    """What :meth:`ExtremalGenerator.check` finds of an extremal."""
+
+    violation: float
+    multiplier_min: float
+    pi_min: float
+    bound_violation: float
+    hamiltonian: float
+
+
+class ExtremalChecks(TypedDict, total=False):
+    """An extremal's :class:`Checks` (none when it was stored without them), the limit
+    it was anchored on (None if that arc closed) and why it was truncated."""
+
+    violation: float
+    multiplier_min: float
+    pi_min: float
+    bound_violation: float
+    hamiltonian: float
+    anchored: str | None
+    truncated: str | bool
 
 
 @dataclass
@@ -57,22 +101,40 @@ class Extremal:
     ``checks`` what :meth:`ExtremalGenerator.check` found.
     """
 
-    x0: np.ndarray
-    lam0: np.ndarray
+    x0: NDArray[np.float64]
+    lam0: NDArray[np.float64]
     t0: float
     tf: float
-    xf: np.ndarray
-    lamf: np.ndarray
-    arcs: tuple
-    values: tuple
+    xf: NDArray[np.float64]
+    lamf: NDArray[np.float64]
+    arcs: tuple[tuple[str, int], ...]
+    values: tuple[tuple[float, ...], ...]
     cost: float
     junction_residual: float
-    checks: dict = field(default_factory=dict)
+    checks: ExtremalChecks = field(default_factory=lambda: ExtremalChecks())
 
     @property
-    def structure(self):
+    def structure(self) -> tuple[tuple[str, int], ...]:
         """The arcs as a hashable tuple of ``(event, constraint)``."""
         return tuple((e, int(c)) for e, c in self.arcs)
+
+
+#: An arc of a generated structure: ``(limit, t_in, t_out, pi)`` (``t_out`` NaN while open).
+Arc = tuple[int, float, float, float]
+
+
+class GeneratorOptions(TypedDict, total=False):
+    """The keyword options of :class:`ExtremalGenerator` (its constructor's)."""
+
+    rtol: float
+    atol: float
+    n_points: int
+    tol: float
+    max_rounds: int | None
+    max_newton: int
+    truncate: bool
+    vary_start: str
+    start_scale: float
 
 
 class ExtremalGenerator:
@@ -92,12 +154,24 @@ class ExtremalGenerator:
         The junction conditions are met to this (absolute) level.
     """
 
-    def __init__(self, kernels, params, *, rtol=1e-12, atol=1e-12, n_points=1201, tol=1e-10,
-                 max_rounds=None, max_newton=60, truncate=True, vary_start="none",
-                 start_scale=1e-2):
+    def __init__(
+        self,
+        kernels: "Kernels",
+        params: ArrayLike,
+        *,
+        rtol: float = 1e-12,
+        atol: float = 1e-12,
+        n_points: int = 1201,
+        tol: float = 1e-10,
+        max_rounds: int | None = None,
+        max_newton: int = 60,
+        truncate: bool = True,
+        vary_start: str = "none",
+        start_scale: float = 1e-2,
+    ) -> None:
         self.kernels = k = kernels
         self.params = np.asarray(params, dtype=float)
-        self.options = dict(rtol=rtol, atol=atol)
+        self.options: Tolerances = {"rtol": rtol, "atol": atol}
         # Right-hand-side evaluations allowed per integration: past this a stiff or
         # stalled integration fails instead of running on (the shooting has its own).
         self.max_nfev = 200000
@@ -144,22 +218,26 @@ class ExtremalGenerator:
         self.extend = 3.0
 
     @property
-    def _capped(self):
+    def _capped(self) -> "CappedOptions":
         return {**self.options, "max_nfev": self.max_nfev}
 
-    def _out_of_time(self):
+    def _out_of_time(self) -> None:
         if time.perf_counter() > self._deadline:
-            raise Rejected("out of time", f"{self.max_seconds} s")
+            raise RejectedError("out of time", f"{self.max_seconds} s")
 
     @classmethod
-    def from_homotopy(cls, homotopy, params, **kwargs):
+    def from_homotopy(
+        cls, homotopy: "Homotopy", params: Sequence[float], **kwargs: Unpack[GeneratorOptions],
+    ) -> "ExtremalGenerator":
         """The generator of the problem ``homotopy`` solves (its policy applied)."""
         homotopy.params = np.asarray(params, dtype=float)
         return cls(homotopy.exact_kernels, homotopy.exact_params(), **kwargs)
 
     # -- the shooting of one structure -----------------------------------------
 
-    def _shooting(self, x0, arcs):
+    def _shooting(
+        self, x0: NDArray[np.float64], arcs: Sequence[Arc],
+    ) -> tuple[MultiArcShooting, list[int]]:
         """``MultiArcShooting`` for arcs ``[(c, t_in, t_out, pi), ...]`` and the order of their events."""
         events = []
         for i, (c, t_in, t_out, _) in enumerate(arcs):
@@ -176,52 +254,76 @@ class ExtremalGenerator:
         shoot.max_nfev = 200000
         return shoot, order
 
-    def _pack(self, shoot, order, lam0, arcs, tf):
+    def _pack(
+        self,
+        shoot: MultiArcShooting,
+        order: Sequence[int],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+    ) -> NDArray[np.float64]:
         base = shoot.pack(lam0, None, tf if self.free_time else None)
         values = [(arcs[i][1], arcs[i][2], [arcs[i][3]]) for i in order]
         return shoot.pack_arcs(base, values)
 
-    def _rows(self, shoot, order, x0, lam0, arcs, tf, jac=True, start=()):
+    def _rows(
+        self,
+        shoot: MultiArcShooting,
+        order: Sequence[int],
+        x0: NDArray[np.float64],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+        jac: bool = True,
+        start: Sequence[int] = (),
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64], list[Segment]]:
         """Junction rows (and ``H(t0)``), and their Jacobian in ``(lam0, per arc t_in, t_out, pi)``,
         then in the start states ``start`` (exact: the STM carries their columns)."""
         k, n = self.kernels, self.kernels.N_STATES
         v = self._pack(shoot, order, lam0, arcs, tf)
         shoot.start_columns = tuple(int(i) for i in start) if jac else ()
         try:
-            R, J, segs = shoot._evaluate(v, jac=jac)
+            res, jac_full, segs = shoot._evaluate(v, jac=jac)
         finally:
             shoot.start_columns = ()
         nb = len(shoot._rows)
-        rows = list(R[nb:])
+        rows = list(res[nb:])
         z0 = np.concatenate([x0, lam0])
         cols = shoot.n_free + np.arange(n)
         jac_rows = None
-        if jac:
+        m = len(arcs)
+        if jac_full is not None:
             # Columns: lam0, then the arcs in the caller's order.
-            m = len(arcs)
-            Jw = np.zeros((len(R) - nb, n + 3 * m))
-            Jw[:, :n] = J[nb:, cols]
+            jw = np.zeros((len(res) - nb, n + 3 * m))
+            jw[:, :n] = jac_full[nb:, cols]
             for pos, i in enumerate(order):
-                Jw[:, self._arc_columns(n, i, arcs[i])] = J[nb:, shoot._arc_slices[pos]]
-            jac_rows = np.hstack([Jw, J[nb:, shoot.n_unknowns:]])
+                jw[:, self._arc_columns(n, i, arcs[i])] = jac_full[nb:, shoot._arc_slices[pos]]
+            jac_rows = np.hstack([jw, jac_full[nb:, shoot.n_unknowns:]])
         if self.free_time:
             rows.append(k.hamiltonian(self.t0, z0, self.params))
-            if jac:
-                _, Hz = k.hamiltonian_gradient(self.t0, z0, self.params)
+            if jac_rows is not None:
+                _, h_z = k.hamiltonian_gradient(self.t0, z0, self.params)
                 extra = np.zeros(jac_rows.shape[1])
-                extra[:n] = Hz[n:]
+                extra[:n] = h_z[n:]
                 if len(start):
-                    extra[n + 3 * m:] = np.asarray(Hz)[list(start)]
+                    extra[n + 3 * m:] = np.asarray(h_z)[list(start)]
                 jac_rows = np.vstack([jac_rows, extra])
         return np.asarray(rows, dtype=float), jac_rows, v, segs
 
     @staticmethod
-    def _arc_columns(n, i, arc):
+    def _arc_columns(n: int, i: int, arc: tuple[int, float, float, float]) -> list[int]:
         """Columns of arc ``i`` among ``(lam0, per arc t_in, t_out, pi)``; no ``t_out`` if open."""
         base = n + 3 * i
         return [base, base + 2] if np.isnan(arc[2]) else [base, base + 1, base + 2]
 
-    def _settle_exits(self, x, lam, arcs, tf, skip=()):
+    def _settle_exits(
+        self,
+        x: NDArray[np.float64],
+        lam: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+        skip: Container[int] = (),
+    ) -> tuple[list[Arc], set[int]]:
         """Each arc's exit at the first zero of its ``mu``, found along the arc.
 
         An exit is an event, not an unknown: riding until the multiplier
@@ -232,26 +334,28 @@ class ExtremalGenerator:
         k, p = self.kernels, self.params
         span = tf - self.t0
         arcs = list(arcs)
-        settled = set()
+        settled: set[int] = set()
         for i in sorted(range(len(arcs)), key=lambda j: arcs[j][1]):
             if i in skip:
                 continue
             c, t_in, t_out, pi = arcs[i]
             others = [a[1] for j, a in enumerate(arcs) if j != i and a[1] > t_in] \
                 + [a[2] for j, a in enumerate(arcs) if j != i and not np.isnan(a[2]) and a[2] > t_in]
-            horizon = min(others + [tf])
+            horizon = min([*others, tf])
             if not np.isnan(t_out) and t_out > horizon:
                 continue                      # another event inside the arc: Newton keeps t_out
             probe = list(arcs)
             # Only the arc's first moment: its start state after the jump.
             probe[i] = (c, t_in, min(t_in + 1e-6 * span, horizon), pi)
             shoot, order = self._shooting(x, probe)
-            _, _, v, segs = self._rows(shoot, order, x, lam, probe, tf, jac=False)
-            seg = next(sg for sg in segs if sg[0] == "boundary" and abs(sg[2] - t_in) < 1e-14 * max(1, abs(t_in)) + 1e-15)
+            _, _, _v, segs = self._rows(shoot, order, x, lam, probe, tf, jac=False)
+            seg = next(sg for sg in segs
+                       if sg[0] == "boundary" and abs(sg[2] - t_in) < 1e-14 * max(1, abs(t_in)) + 1e-15)
             aid, za = seg[1], seg[4]
+            assert aid is not None, "a boundary segment names its arc"
             where = list(k.arc_constraints(aid)).index(c)
 
-            def mu_at(t, z):
+            def mu_at(t: float, z: NDArray[np.float64], aid: int = aid, where: int = where) -> float:
                 return float(np.atleast_1d(k.boundary_multiplier(aid, t, z, p))[where])
 
             n_grid = 48
@@ -263,9 +367,10 @@ class ExtremalGenerator:
                 self._out_of_time()
                 try:
                     r = k.propagate_boundary(aid, t_prev, z, tg, p, **self._capped)
-                    m = mu_at(tg, r["z"]) if r["status"] == 0 else np.nan
+                    z_next = r["z"] if r["status"] == 0 else None
                 except RuntimeError:
-                    m = np.nan
+                    z_next = None
+                m = mu_at(tg, z_next) if z_next is not None else np.nan
                 if not np.isfinite(m):
                     # The arc cannot be ridden this far (its control would leave its
                     # bounds): how far it can, by bisection, so a short arc survives.
@@ -303,7 +408,8 @@ class ExtremalGenerator:
                             break
                     exit_at = 0.5 * (lo + hi)
                     break
-                z, t_prev = r["z"], tg
+                assert z_next is not None, "mu is finite only where the arc was ridden"
+                z, t_prev = z_next, tg
             if exit_at is None and not riding:
                 # Riding fails before mu reaches zero: leave the exit to Newton, from there.
                 # An arc that cannot be ridden at all dies (the caller removes it).
@@ -320,7 +426,14 @@ class ExtremalGenerator:
             settled.add(i)
         return arcs, settled
 
-    def _project(self, x0, lam0, arcs, tf, touch=()):
+    def _project(
+        self,
+        x0: NDArray[np.float64],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+        touch: Collection[int] = (),
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], list[tuple[int, float, float, float]], float]:
         """Minimum-norm Newton onto the entry conditions, with the exits settled as events.
 
         The unknowns are ``lam0``, each arc's ``(t_in, pi)`` (and ``t_out``
@@ -337,10 +450,14 @@ class ExtremalGenerator:
         nv = len(vary)
         m = len(arcs)
 
-        def unknowns(x, lam, arcs_):
+        def unknowns(
+            x: NDArray[np.float64], lam: NDArray[np.float64], arcs_: Sequence[Arc],
+        ) -> NDArray[np.float64]:
             return np.concatenate([lam] + [[a[1], a[2], a[3]] for a in arcs_] + [x[vary]])
 
-        def split(w, arcs_):
+        def split(
+            w: NDArray[np.float64], arcs_: Sequence[Arc],
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64], list[Arc]]:
             lam = w[:n]
             out = [(c, w[n + 3 * i], w[n + 3 * i + 1], w[n + 3 * i + 2])
                    for i, (c, *_) in enumerate(arcs_)]
@@ -348,17 +465,23 @@ class ExtremalGenerator:
             x[vary] = w[len(w) - nv:]
             return x, lam, out
 
-        def check(arcs_):
+        def check(arcs_: Sequence[Arc]) -> None:
             for c, t_in, t_out, _ in arcs_:
                 end = tf if np.isnan(t_out) else t_out
                 if not (self.t0 < t_in < end <= tf) or (end == tf and not np.isnan(t_out)):
                     raise ShootingError(f"an arc left the motion or closed: limit {c}, "
                                         f"t_in {t_in:.6g}, t_out {t_out:.6g}, t0 {self.t0:.6g}, tf {tf:.6g}")
 
-        def rows_at(x, lam, arcs_, jac, start=()):
+        def rows_at(
+            x: NDArray[np.float64],
+            lam: NDArray[np.float64],
+            arcs_: Sequence[Arc],
+            jac: bool,
+            start: Sequence[int] = (),
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, dict[int, int]]:
             check(arcs_)
             shoot, order = self._shooting(x, arcs_)
-            r, J, _, _ = self._rows(shoot, order, x, lam, arcs_, tf, jac=jac, start=start)
+            r, jac_full, _, _ = self._rows(shoot, order, x, lam, arcs_, tf, jac=jac, start=start)
             # Which row is each arc's exit row (events: an entry has q + 1 rows, an exit one).
             exit_row, row = {}, 0
             for ev, pos in shoot.events:
@@ -367,17 +490,20 @@ class ExtremalGenerator:
                     row += 1
                 else:
                     row += shoot.arcs[pos][2] + 1
-            return r, J, exit_row
+            return r, jac_full, exit_row
 
         eps = 1e-7 * span
 
-        def evaluate(x, lam, arcs_):
+        def evaluate(
+            x: NDArray[np.float64], lam: NDArray[np.float64], arcs_: Sequence[Arc],
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64], list[int], list[Arc]]:
             arcs_ = [(a[0], a[1], a[1] + eps, 0.0) if i in touch else a for i, a in enumerate(arcs_)]
             arcs_, settled = self._settle_exits(x, lam, arcs_, tf, skip=touch)
             # The start's columns are the STM's (the shooting holds x0 fixed, but its
             # Jacobian carries them). The exits are held; the Schur step below moves
             # them with the start.
-            r, J, exit_row = rows_at(x, lam, arcs_, True, start=vary if nv else ())
+            r, jac_full, exit_row = rows_at(x, lam, arcs_, True, start=vary if nv else ())
+            assert jac_full is not None, "rows_at with jac=True"
             # Eliminate the settled exits: their rows hold (mu = 0), and t_out moves with
             # the other unknowns through them.
             el = sorted(i for i in settled if i in exit_row)
@@ -385,27 +511,27 @@ class ExtremalGenerator:
             e_cols = [n + 3 * i + 1 for i in el]
             # A contact's exit follows its entry, and its jump stays zero.
             for i in touch:
-                J[:, n + 3 * i] += J[:, n + 3 * i + 1]
+                jac_full[:, n + 3 * i] += jac_full[:, n + 3 * i + 1]
             touch_rows = [exit_row[i] for i in touch if i in exit_row]
             keep_rows = [j for j in range(len(r)) if j not in e_rows and j not in touch_rows]
             dropped = set(e_cols) | {n + 3 * i + 1 for i in settled if np.isnan(arcs_[i][2])} \
                 | {n + 3 * i + d for i in touch for d in (1, 2)}
-            free = [j for j in range(J.shape[1]) if j not in dropped]
+            free = [j for j in range(jac_full.shape[1]) if j not in dropped]
             if e_rows:
-                Jmt = J[np.ix_(e_rows, e_cols)]
-                Jmf = J[np.ix_(e_rows, free)]
-                Jkt = J[np.ix_(keep_rows, e_cols)]
-                Jred = J[np.ix_(keep_rows, free)] - Jkt @ np.linalg.lstsq(Jmt, Jmf, rcond=None)[0]
+                jmt = jac_full[np.ix_(e_rows, e_cols)]
+                jmf = jac_full[np.ix_(e_rows, free)]
+                jkt = jac_full[np.ix_(keep_rows, e_cols)]
+                jred = jac_full[np.ix_(keep_rows, free)] - jkt @ np.linalg.lstsq(jmt, jmf, rcond=None)[0]
             else:
-                Jred = J[np.ix_(keep_rows, free)]
-            return r[keep_rows], Jred, free, arcs_
+                jred = jac_full[np.ix_(keep_rows, free)]
+            return r[keep_rows], jred, free, arcs_
 
         scales = np.concatenate([np.full(n, s_lam)] + [[span, span, s_lam] for _ in range(m)]
                                 + [self.start_scale * np.ones(nv)])
         try:
-            r, J, free, arcs = evaluate(x0, lam0, arcs)
+            r, jac_full, free, arcs = evaluate(x0, lam0, arcs)
         except _FAILURES as exc:
-            raise Rejected("propagation failed", str(exc)) from exc
+            raise RejectedError("propagation failed", str(exc)) from exc
         err = float(np.max(np.abs(r), initial=0.0))
         w = unknowns(x0, lam0, arcs)
         # Levenberg-Marquardt in the scaled unknowns: with a small damping it is the
@@ -417,60 +543,63 @@ class ExtremalGenerator:
                 break
             self._out_of_time()
             sc = scales[free]
-            A = np.where(np.isfinite(J), J, 0.0) * sc
+            a_mat = np.where(np.isfinite(jac_full), jac_full, 0.0) * sc
             merit = float(r @ r)
-            improved = False
+            accepted = None
             for _ in range(16):
                 if damping < 1e-9:
-                    y = np.linalg.lstsq(A, -r, rcond=None)[0]
+                    y = np.linalg.lstsq(a_mat, -r, rcond=None)[0]
                 else:
-                    aug = np.vstack([A, np.sqrt(damping) * np.eye(A.shape[1])])
-                    y = np.linalg.lstsq(aug, np.concatenate([-r, np.zeros(A.shape[1])]),
+                    aug = np.vstack([a_mat, np.sqrt(damping) * np.eye(a_mat.shape[1])])
+                    y = np.linalg.lstsq(aug, np.concatenate([-r, np.zeros(a_mat.shape[1])]),
                                         rcond=None)[0]
                 wt = w.copy()
                 wt[free] += sc * y
                 x_t, lam_t, arcs_t = split(wt, arcs)
                 try:
-                    rt, Jt, free_t, arcs_t = evaluate(x_t, lam_t, arcs_t)
+                    rt, jt, free_t, arcs_t = evaluate(x_t, lam_t, arcs_t)
                 except _FAILURES:
                     damping = max(damping * 10, 1e-6)
                     continue
                 if float(rt @ rt) < merit:
-                    improved = True
+                    accepted = (rt, jt, free_t, arcs_t, x_t, lam_t)
                     damping = max(damping / 10, 1e-12)
                     break
                 damping = max(damping * 10, 1e-6)
             if self.debug:
-                print(f"    LM err {err:.2e} -> {float(np.max(np.abs(rt))) if improved else float('nan'):.2e}"
-                      f" damping {damping:.0e} rows {np.round(r, 6)}")
-            if not improved:
-                raise Rejected("projection stalled", f"junction residual {err:.1e}")
-            r, J, free, arcs = rt, Jt, free_t, arcs_t
-            x0, lam0 = x_t, lam_t
+                after = float(np.max(np.abs(accepted[0]))) if accepted is not None else float("nan")
+                logger.info(f"    LM err {err:.2e} -> {after:.2e} damping {damping:.0e} rows {np.round(r, 6)}")
+            if accepted is None:
+                raise RejectedError("projection stalled", f"junction residual {err:.1e}")
+            r, jac_full, free, arcs, x0, lam0 = accepted
             w = unknowns(x0, lam0, arcs)
             err = float(np.max(np.abs(r), initial=0.0))
         if err >= self.tol:
-            raise Rejected("projection stalled", f"junction residual {err:.1e}")
+            raise RejectedError("projection stalled", f"junction residual {err:.1e}")
         return x0, lam0, arcs, err
 
     # -- violations ------------------------------------------------------------
 
-    def _state_at(self, shoot, seg, t):
+    def _state_at(self, shoot: MultiArcShooting, seg: Segment, t: float) -> NDArray[np.float64]:
         k, p = self.kernels, self.params
-        kind, aid, ta, tb, za, flags, _ = seg
+        kind, aid, ta, _tb, za, flags, _ = seg
         if t <= ta:
             return za
         if kind is None:
-            arc = shoot._free_arc(ta, za, flags)
+            held = flags or {}
+            arc = shoot._free_arc(ta, za, held)
             r = k.propagate(ta, za, t, p, constraint_events=False, arc=arc,
-                            frozen=sorted(flags), **self._capped)
+                            frozen=sorted(held), **self._capped)
         else:
+            assert aid is not None, "a boundary segment names its arc"
             r = k.propagate_boundary(aid, ta, za, t, p, **self._capped)
         if r["status"] != 0:
             raise ShootingError(f"propagation failed with status {r['status']}")
         return r["z"]
 
-    def _violations(self, shoot, v, segs):
+    def _violations(
+        self, shoot: MultiArcShooting, v: NDArray[np.float64], segs: Sequence[Segment],
+    ) -> tuple[int, np.float64, float, float, np.float64] | None:
         """``(c, t_start, t_end, peak)`` of the earliest violated limit off its arcs, or None."""
         k = self.kernels
         tr = shoot.trajectory(v, self.n_points)
@@ -495,7 +624,7 @@ class ExtremalGenerator:
                     a, b = t[max(lo - 1, 0)], t[min(hi + 1, len(t) - 1)]
                     found.append((a, c, a, b, peak, tp))
             if off[0] and g[0, c] > tol_g[c]:
-                raise Rejected("violated at the start", k.CONSTRAINT_NAMES[c])
+                raise RejectedError("violated at the start", k.CONSTRAINT_NAMES[c])
             if off[-1] and g[-1, c] > tol_g[c]:
                 # Still violated at the end: the motion ends on an arc of c.
                 lo = len(t) - 1
@@ -508,13 +637,19 @@ class ExtremalGenerator:
         _, c, a, b, peak, tp = found[0]
         return c, a, b, peak, tp
 
-    def _negative_multiplier(self, shoot, v, arcs, order):
+    def _negative_multiplier(
+        self,
+        shoot: MultiArcShooting,
+        v: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        order: Sequence[int],
+    ) -> tuple[int, np.float64] | None:
         """``(arc index, t)``: the first arc whose ``mu`` falls below zero, and where it
         crosses zero (the arc must end there), or None."""
         k, p = self.kernels, self.params
         tr = shoot.trajectory(v, self.n_points)
         worst = None
-        for pos, i in enumerate(order):
+        for _pos, i in enumerate(order):
             c = arcs[i][0]
             on = np.flatnonzero(tr["active"][:, c])
             if not len(on):
@@ -540,17 +675,26 @@ class ExtremalGenerator:
                 worst = (i, t_zero)
         return worst
 
-    def _refine_peak(self, shoot, segs, c, ta, tb, g_mid, t_mid):
+    def _refine_peak(
+        self,
+        shoot: MultiArcShooting,
+        segs: Sequence[Segment],
+        c: int,
+        ta: float,
+        tb: float,
+        g_mid: float,
+        t_mid: float,
+    ) -> tuple[float, np.float64]:
         """The largest ``g_c`` on ``[ta, tb]`` by golden section on exact states."""
         k, p = self.kernels, self.params
 
-        def seg_of(tt):
+        def seg_of(tt: float) -> Segment:
             for s in segs:
                 if s[2] <= tt <= s[3]:
                     return s
             return segs[-1]
 
-        def g_at(tt):
+        def g_at(tt: float) -> float:
             s = seg_of(tt)
             return float(k.constraint(tt, self._state_at(shoot, s, tt), p)[c])
 
@@ -574,30 +718,30 @@ class ExtremalGenerator:
 
     # -- generation ------------------------------------------------------------
 
-    def on_level_set(self, x0, lam0):
+    def on_level_set(self, x0: NDArray[np.float64], lam0: NDArray[np.float64]) -> NDArray[np.float64]:
         """``lam0`` scaled along its ray so that ``H(t0) = 0`` (free final time).
 
         Along ``s lam0`` the Hamiltonian ``min_u L + s lam0 . f`` is concave
         in ``s`` and starts at ``min_u L``, so there is at most one positive
-        root; :class:`Rejected` when there is none."""
+        root; :class:`RejectedError` when there is none."""
         k, p = self.kernels, self.params
         lam0 = np.asarray(lam0, dtype=float)
         if not self.free_time:
             return lam0
 
-        def H(s):
+        def ham(s: float) -> float:
             return k.hamiltonian(self.t0, np.concatenate([x0, s * lam0]), p)
 
         lo, hi = 0.0, 1.0
-        if H(lo) <= 0:
-            raise Rejected("no level set", "H(0) <= 0")
-        while H(hi) > 0:
+        if ham(lo) <= 0:
+            raise RejectedError("no level set", "H(0) <= 0")
+        while ham(hi) > 0:
             hi *= 2
             if hi > 1e8:
-                raise Rejected("no level set", "H stays positive along the ray")
+                raise RejectedError("no level set", "H stays positive along the ray")
         for _ in range(200):
             mid = 0.5 * (lo + hi)
-            if H(mid) > 0:
+            if ham(mid) > 0:
                 lo = mid
             else:
                 hi = mid
@@ -605,12 +749,15 @@ class ExtremalGenerator:
                 break
         return hi * lam0
 
-    def generate(self, x0, lam0, tf=None, rng=None):
+    def generate(
+        self, x0: NDArray[np.float64], lam0: NDArray[np.float64], tf: float | None = None,
+        rng: "int | Generator | None" = None,
+    ) -> Extremal:
         """The exact extremal from ``x0`` nearest the costates ``lam0``, over ``[t0, tf]``.
 
         ``tf`` is required when the final time is free (it is then the end of
         the motion generated) and must be omitted otherwise. Raises
-        :class:`Rejected` when the draw gives no valid extremal.
+        :class:`RejectedError` when the draw gives no valid extremal.
         """
         n = self.kernels.N_STATES
         x0 = np.asarray(x0, dtype=float).reshape(n)
@@ -621,6 +768,8 @@ class ExtremalGenerator:
         else:
             if tf is not None:
                 raise ValueError("the final time is fixed by the problem")
+            if self.fixed_tf is None:
+                raise ValueError("the problem fixes no final time: give tf")
             tf = self.fixed_tf
         self._rng = np.random.default_rng(rng)
         self._deadline = (time.perf_counter() + self.max_seconds if self.max_seconds
@@ -628,7 +777,13 @@ class ExtremalGenerator:
         lam0 = self.on_level_set(x0, lam0)
         return self._grow(x0, lam0, [], tf)
 
-    def _grow(self, x0, lam0, arcs, tf):
+    def _grow(
+        self,
+        x0: NDArray[np.float64],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+    ) -> Extremal:
         """From ``(x0, lam0)`` and the arcs ``(c, t_in, t_out, pi)`` so far, the
         extremal with every violated limit made an arc (or truncated before it)."""
         k = self.kernels
@@ -639,7 +794,7 @@ class ExtremalGenerator:
             self._out_of_time()
             try:
                 x0, lam0, arcs, err = self._project(x0, lam0, arcs, tf)
-            except Rejected:
+            except RejectedError:
                 if valid is None or not self.truncate:
                     raise
                 return self._truncated(*valid, why="projection")
@@ -654,7 +809,7 @@ class ExtremalGenerator:
                 broken = self._negative_multiplier(shoot, v, arcs, order)
             except _FAILURES as exc:
                 if valid is None or not self.truncate:
-                    raise Rejected("propagation failed", str(exc)) from exc
+                    raise RejectedError("propagation failed", str(exc)) from exc
                 return self._truncated(*valid, why="propagation failed")
             if broken is not None:
                 # mu crosses zero inside the arc: it ends there (the free arc after is checked next).
@@ -669,7 +824,7 @@ class ExtremalGenerator:
                 hit = self._violations(shoot, v, segs)
             except _FAILURES as exc:
                 if valid is None or not self.truncate:
-                    raise Rejected("propagation failed", str(exc)) from exc
+                    raise RejectedError("propagation failed", str(exc)) from exc
                 return self._truncated(*valid, why="propagation failed")
             if hit is None:
                 return self._finish(x0, lam0, arcs, tf, err)
@@ -678,7 +833,7 @@ class ExtremalGenerator:
             if k.CONSTRAINT_NAMES[c] in self.unsupported:
                 if self.truncate:
                     return self._truncated(*valid, why="unsupported limit")
-                raise Rejected("unsupported limit", k.CONSTRAINT_NAMES[c])
+                raise RejectedError("unsupported limit", k.CONSTRAINT_NAMES[c])
             if c in self._offsets and self.regular:
                 if np.isnan(b):
                     # Still rising at the end: its peak, where the arc is born, lies
@@ -689,16 +844,17 @@ class ExtremalGenerator:
                         continue
                     if self.truncate:
                         return self._truncated(*valid, why="rising at the end")
-                    raise Rejected("violated at the end", k.CONSTRAINT_NAMES[c])
+                    raise RejectedError("violated at the end", k.CONSTRAINT_NAMES[c])
                 try:
                     x0, lam0, arcs = self._birth(x0, lam0, arcs, tf, c, peak, tp, rng=self._rng)
-                except Rejected as exc:
+                except RejectedError as exc:
                     if self.truncate:
                         return self._truncated(*valid, why="birth: " + exc.reason)
                     raise
                 continue
             near = 1e-3 * span
-            reach = lambda arc: tf if np.isnan(arc[2]) else arc[2]
+            def reach(arc: Arc, tf: float = tf) -> float:
+                return tf if np.isnan(arc[2]) else arc[2]
             same = [i for i, arc in enumerate(arcs)
                     if arc[0] == c and arc[1] - near <= (tf if np.isnan(b) else b)
                     and reach(arc) + near >= a]
@@ -717,11 +873,11 @@ class ExtremalGenerator:
             arcs.sort(key=lambda arc: arc[1])
         if valid is not None and self.truncate:
             return self._truncated(*valid, why="too many rounds")
-        raise Rejected("too many rounds", f"{len(arcs)} arcs")
+        raise RejectedError("too many rounds", f"{len(arcs)} arcs")
 
     # -- anchored at a junction ----------------------------------------------------
 
-    def _entry_rows(self, c, t, z, gap=False):
+    def _entry_rows(self, c: int, t: float, z: NDArray[np.float64], gap: bool = False) -> NDArray[np.float64]:
         """The conditions for ``(t, z)`` to be an entry onto limit ``c``: ``g = 0``,
         the arrival (tangential, or ``H`` continuous when a control may jump) and
         ``H = 0`` when the final time is free.
@@ -743,49 +899,49 @@ class ExtremalGenerator:
             rows.append(float(k.hamiltonian(t, z, p)))
         return np.array(rows)
 
-    def _limit_gradient(self, c, t, z):
+    def _limit_gradient(self, c: int, t: float, z: NDArray[np.float64]) -> NDArray[np.float64]:
         """``dg_c/dx`` at ``(t, z)``, exact (the tangency kernel's first row)."""
         k = self.kernels
         return np.asarray(k.tangency_first(c, t, z, self.params)[1], dtype=float)[0]
 
-    def _rate_gradient(self, c, t, z):
+    def _rate_gradient(self, c: int, t: float, z: NDArray[np.float64]) -> NDArray[np.float64]:
         """``d/dz`` of ``dg_c/dt = g_x . f`` along the free flow at ``(t, z)``, exact:
         ``g_x A_x + (g_xx f)`` on the states, ``g_x A_lambda`` on the costates."""
         k, p = self.kernels, self.params
         n = k.N_STATES
-        _, Nx, Nxx, _ = k.tangency_gradient(c, t, z, p)
+        _, n_x, n_xx, _ = k.tangency_gradient(c, t, z, p)
         if k.N_MODES:
             arc = k.initial_arc(t, z, p)
-            F, A = k.rhs_arc(t, z, p, arc), k.jacobian(t, z, p, arc=arc)
+            f, a = k.rhs_arc(t, z, p, arc), k.jacobian(t, z, p, arc=arc)
         else:
-            F, A = k.rhs(t, z, p), k.jacobian(t, z, p)
-        gx = np.asarray(Nx, dtype=float)[0]
-        out = gx @ np.asarray(A, dtype=float)[:n]
-        out[:n] += np.asarray(Nxx, dtype=float)[0] @ np.asarray(F, dtype=float)[:n]
+            f, a = k.rhs(t, z, p), k.jacobian(t, z, p)
+        gx = np.asarray(n_x, dtype=float)[0]
+        out = gx @ np.asarray(a, dtype=float)[:n]
+        out[:n] += np.asarray(n_xx, dtype=float)[0] @ np.asarray(f, dtype=float)[:n]
         return out
 
-    def _entry_jacobian(self, c, t, z, gap=False):
+    def _entry_jacobian(self, c: int, t: float, z: NDArray[np.float64], gap: bool = False) -> NDArray[np.float64]:
         """``d/dz`` of :meth:`_entry_rows`, exact from the generated gradients."""
         k, p = self.kernels, self.params
         n = k.N_STATES
         g = np.zeros(2 * n)
         g[:n] = self._limit_gradient(c, t, z)
         rows = [g]
-        Hz = np.asarray(k.hamiltonian_gradient(t, z, p)[1], dtype=float)
+        h_z = np.asarray(k.hamiltonian_gradient(t, z, p)[1], dtype=float)
         if self.regular and gap:
             d = float(k.boundary_hamiltonian(c, t, z, p) - k.hamiltonian(t, z, p))
-            Hbz = np.asarray(k.hamiltonian_gradient(t, z, p, boundary=c)[1], dtype=float)
-            rows.append(Hbz - Hz if d > 0.0 else np.zeros(2 * n))
+            hbz = np.asarray(k.hamiltonian_gradient(t, z, p, boundary=c)[1], dtype=float)
+            rows.append(hbz - h_z if d > 0.0 else np.zeros(2 * n))
         elif self.regular:
             rows.append(self._rate_gradient(c, t, z))
         else:
-            rows.append(Hz - np.asarray(k.hamiltonian_gradient(t, z, p, boundary=c)[1],
-                                        dtype=float))
+            rows.append(h_z - np.asarray(k.hamiltonian_gradient(t, z, p, boundary=c)[1],
+                                         dtype=float))
         if self.free_time:
-            rows.append(Hz)
+            rows.append(h_z)
         return np.array(rows)
 
-    def _construct_anchor(self, c, t, z, iterations=60):
+    def _construct_anchor(self, c: int, t: float, z: NDArray[np.float64], iterations: int = 60) -> NDArray[np.float64]:
         """An entry onto limit ``c`` built in steps, for a continuous control law.
 
         The state is moved onto the limit; the control that rides it there (at
@@ -802,13 +958,13 @@ class ExtremalGenerator:
         g_draw = np.asarray(k.constraint(t, np.r_[x, lam], p), dtype=float)
         hold = np.minimum(g_draw, -0.05 * np.abs(g_draw))
 
-        def all_rows(xx):
+        def all_rows(xx: NDArray[np.float64]) -> NDArray[np.float64]:
             g = np.asarray(k.constraint(t, np.r_[xx, lam], p), dtype=float)
             r = g - hold
             r[c] = g[c]
             return r
 
-        def gradients(xx):
+        def gradients(xx: NDArray[np.float64]) -> NDArray[np.float64]:
             """The rows' exact gradients in the movable states."""
             zz = np.r_[xx, lam]
             return np.array([self._limit_gradient(cc, t, zz)
@@ -817,30 +973,30 @@ class ExtremalGenerator:
         # A limit moved by the same combination of states as c (its opposite, for a
         # torque) cannot be held: drop the rows whose gradient is parallel to c's.
         r0 = all_rows(x)
-        G = gradients(x)
-        gc = G[c] / max(float(np.linalg.norm(G[c])), 1e-300)
+        g_mat = gradients(x)
+        gc = g_mat[c] / max(float(np.linalg.norm(g_mat[c])), 1e-300)
         keep = [j for j in range(len(r0)) if j == c or
-                abs(float(G[j] @ gc)) < 0.999 * max(float(np.linalg.norm(G[j])), 1e-300)]
+                abs(float(g_mat[j] @ gc)) < 0.999 * max(float(np.linalg.norm(g_mat[j])), 1e-300)]
 
-        def state_rows(xx):
+        def state_rows(xx: NDArray[np.float64]) -> NDArray[np.float64]:
             return all_rows(xx)[keep]
 
         r = state_rows(x)
         for _ in range(iterations):
             if np.max(np.abs(r)) < self.tol:
                 break
-            J = gradients(x)[keep]
-            step = np.linalg.lstsq(J, -r, rcond=None)[0]
+            jac = gradients(x)[keep]
+            step = np.linalg.lstsq(jac, -r, rcond=None)[0]
             x[movable] += step
             r = state_rows(x)
         else:
-            raise Rejected("no anchor", "the state does not reach the limit")
+            raise RejectedError("no anchor", "the state does not reach the limit")
         # 2. The riding control there is the target; it must be inside its bounds. Large
         # costates push it to them, so the draw is shrunk along its ray until it is not,
         # and until the free control is inside too: where it is saturated it does not
         # move with the costates, and step 3 could not steer it (step 3 then restores
         # H = 0).
-        def inside(u, lo, hi):
+        def inside(u: NDArray[np.float64], lo: NDArray[np.float64], hi: NDArray[np.float64]) -> np.bool_:
             margin = 1e-3 * np.maximum(hi - lo, 1e-12)
             return np.all(u > lo + margin) and np.all(u < hi - margin)
 
@@ -856,11 +1012,11 @@ class ExtremalGenerator:
                 lam = shrink * lam
                 break
         else:
-            raise Rejected("no anchor", "riding there needs a control at its bound")
+            raise RejectedError("no anchor", "riding there needs a control at its bound")
 
         # 3. Costates whose free control is the target, on H = 0.
-        def rows(l, bend=None):
-            zl = np.r_[x, l]
+        def rows(lam_c: NDArray[np.float64], bend: float | None = None) -> NDArray[np.float64]:
+            zl = np.r_[x, lam_c]
             r = np.asarray(k.control(t, zl, p), dtype=float) - target
             if self.free_time:
                 r = np.r_[r, k.hamiltonian(t, zl, p)]
@@ -868,24 +1024,24 @@ class ExtremalGenerator:
                 r = np.r_[r, (self._curvature(c, t, zl) - bend) / bend_scale]
             return r
 
-        def jacobian(l, bend=None):
+        def jacobian(lam_c: NDArray[np.float64], bend: float | None = None) -> NDArray[np.float64]:
             """The rows' exact gradients in the costates: du*/dlambda, dH/dlambda and
             d(d2g/dt2)/dlambda, from the generated kernels."""
-            zl = np.r_[x, l]
-            J = np.asarray(k.control_gradient(t, zl, p), dtype=float)[:, n:]
+            zl = np.r_[x, lam_c]
+            jac = np.asarray(k.control_gradient(t, zl, p), dtype=float)[:, n:]
             if self.free_time:
-                J = np.vstack([J, np.asarray(k.hamiltonian_gradient(t, zl, p)[1])[n:]])
+                jac = np.vstack([jac, np.asarray(k.hamiltonian_gradient(t, zl, p)[1])[n:]])
             if bend is not None:
-                J = np.vstack([J, self._curvature(c, t, zl, grad=True)[1][n:] / bend_scale])
-            return J
+                jac = np.vstack([jac, self._curvature(c, t, zl, grad=True)[1][n:] / bend_scale])
+            return jac
 
-        def solve(lam, bend=None):
+        def solve(lam: NDArray[np.float64], bend: float | None = None) -> NDArray[np.float64]:
             r = rows(lam, bend)
             for _ in range(iterations):
                 if np.max(np.abs(r)) < self.tol:
                     return lam
-                J = jacobian(lam, bend)
-                step = np.linalg.lstsq(J, -r, rcond=None)[0]
+                jac = jacobian(lam, bend)
+                step = np.linalg.lstsq(jac, -r, rcond=None)[0]
                 for _ in range(20):
                     rt = rows(lam + step, bend)
                     if rt @ rt < r @ r:
@@ -894,7 +1050,7 @@ class ExtremalGenerator:
                     step = step / 2
                 else:
                     break
-            raise Rejected("no anchor", "no costates give that control on H = 0")
+            raise RejectedError("no anchor", "no costates give that control on H = 0")
 
         bend_scale = 1.0
         lam = solve(lam)
@@ -908,21 +1064,33 @@ class ExtremalGenerator:
             lam = solve(lam, -bend_scale)
         return np.r_[x, lam]
 
-    def _curvature(self, c, t, z, grad=False):
+    @overload
+    def _curvature(self, c: int, t: float, z: NDArray[np.float64], grad: Literal[False] = False) -> float: ...
+
+    @overload
+    def _curvature(
+        self, c: int, t: float, z: NDArray[np.float64], grad: Literal[True],
+    ) -> tuple[float, NDArray[np.float64]]: ...
+
+    def _curvature(
+        self, c: int, t: float, z: NDArray[np.float64], grad: bool = False,
+    ) -> float | tuple[float, NDArray[np.float64]]:
         """``d2g/dt2`` of limit ``c`` along the free flow at ``(t, z)``, exact (the generated
-        kernel: the free flow applied twice); with ``grad`` also its z-gradient. Rejected
+        kernel: the free flow applied twice); with ``grad`` also its z-gradient. RejectedError
         where the kernel was not generated (a large problem)."""
         try:
             a, az = self.kernels.constraint_acceleration(c, t, z, self.params)
         except RuntimeError as exc:
-            raise Rejected("no anchor", f"no exact curvature for this problem: {exc}") from exc
-        return (a, np.asarray(az, dtype=float)) if grad else a
+            raise RejectedError("no anchor", f"no exact curvature for this problem: {exc}") from exc
+        return (float(a), np.asarray(az, dtype=float)) if grad else float(a)
 
-    def anchor(self, c, z, t=None, iterations=200):
+    def anchor(
+        self, c: int, z: NDArray[np.float64], t: float | None = None, iterations: int = 200,
+    ) -> NDArray[np.float64]:
         """``z = (x, lam)`` moved (minimum norm) onto the entry conditions of limit ``c``.
 
         These conditions involve one point only, so they need no integration.
-        Raises :class:`Rejected` if they cannot be met, if another limit is
+        Raises :class:`RejectedError` if they cannot be met, if another limit is
         broken there, or if the free motion would not arrive from inside."""
         k, p = self.kernels, self.params
         t = self.t0 if t is None else float(t)
@@ -930,16 +1098,14 @@ class ExtremalGenerator:
         n = k.N_STATES
         built = False
         if self.regular:
-            try:
+            with contextlib.suppress(RejectedError):      # else project the draw itself
                 z, built = self._construct_anchor(c, t, z), True
-            except Rejected:
-                pass                      # fall back to projecting the draw itself
         # One scale for the states and one for the costates: per-component scales make
         # small components (often the ones the limit depends on) too dear to move.
         scale = np.r_[np.full(n, max(float(np.sqrt(np.mean(z[:n] ** 2))), 1e-3)),
                       np.full(n, max(float(np.sqrt(np.mean(z[n:] ** 2))), 1e-3))]
 
-        def rows(zz, gap):
+        def rows(zz: NDArray[np.float64], gap: bool) -> NDArray[np.float64] | None:
             try:
                 r = self._entry_rows(c, t, zz, gap)
             except _FAILURES:
@@ -951,15 +1117,15 @@ class ExtremalGenerator:
         for gap, tol in phases:
             r = rows(z, gap)
             if r is None:
-                raise Rejected("no anchor", "the limit cannot be ridden at the draw")
+                raise RejectedError("no anchor", "the limit cannot be ridden at the draw")
             damping = 1e-6
             for _ in range(iterations):
                 if np.max(np.abs(r)) < tol:
                     break
-                J = self._entry_jacobian(c, t, z, gap)
-                A = J * scale
+                jac = self._entry_jacobian(c, t, z, gap)
+                a = jac * scale
                 for _ in range(20):
-                    aug = np.vstack([A, np.sqrt(damping) * np.eye(len(z))])
+                    aug = np.vstack([a, np.sqrt(damping) * np.eye(len(z))])
                     y = np.linalg.lstsq(aug, np.r_[-r, np.zeros(len(z))], rcond=None)[0]
                     zt = z + scale * y
                     rt = rows(zt, gap)
@@ -968,13 +1134,13 @@ class ExtremalGenerator:
                         break
                     damping *= 10
                 else:
-                    raise Rejected("no anchor", f"entry residual {np.max(np.abs(r)):.1e}")
+                    raise RejectedError("no anchor", f"entry residual {np.max(np.abs(r)):.1e}")
             else:
-                raise Rejected("no anchor", f"entry residual {np.max(np.abs(r)):.1e}")
+                raise RejectedError("no anchor", f"entry residual {np.max(np.abs(r)):.1e}")
         g = k.constraint(t, z, p)
         others = [j for j in range(k.N_CONSTRAINTS) if j != c]
         if others and np.max(g[others]) > -1e-9:
-            raise Rejected("anchor breaks another limit")
+            raise RejectedError("anchor breaks another limit")
         # The free motion must reach the limit from inside: just before, g < 0. At g = 0
         # that is dg/dt > 0, or dg/dt = 0 with d2g/dt2 < 0 (a peak), exact; where the
         # curvature is not generated (a large problem), a short integration back.
@@ -982,7 +1148,7 @@ class ExtremalGenerator:
         scale = max(1.0, float(np.abs(z).max()))
         if abs(rate) > 1e-9 * scale:
             if rate < 0:
-                raise Rejected("anchor not reached from inside")
+                raise RejectedError("anchor not reached from inside")
             return z
         try:
             curvature = float(k.constraint_acceleration(c, t, z, p)[0])
@@ -990,13 +1156,15 @@ class ExtremalGenerator:
             h = 1e-4
             r = k.propagate(t, z, t - h, p, constraint_events=False, **self._capped)
             if r["status"] != 0 or k.constraint(t - h, r["z"], p)[c] >= 0:
-                raise Rejected("anchor not reached from inside")
+                raise RejectedError("anchor not reached from inside") from None
             return z
         if not curvature < 0:
-            raise Rejected("anchor not reached from inside")
+            raise RejectedError("anchor not reached from inside")
         return z
 
-    def _start_at(self, c, za, before, fixed, iterations=60):
+    def _start_at(
+        self, c: int, za: NDArray[np.float64], before: float, fixed: Mapping[int, float], iterations: int = 60,
+    ) -> NDArray[np.float64]:
         """The entry onto limit ``c`` nearest ``za`` whose motion starts on ``fixed``.
 
         ``fixed`` maps state indices to values at ``before`` ahead of the entry
@@ -1008,48 +1176,56 @@ class ExtremalGenerator:
         target = np.array([fixed[i] for i in idx], dtype=float)
         t_a = self.t0 + float(before)
 
-        def rows(z, jac):
+        def rows(z: NDArray[np.float64], jac: bool) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
             e = self._entry_rows(c, self.t0, z)
             r = k.propagate(t_a, z, self.t0, p, stm=jac, constraint_events=False, **self._capped)
             if r["status"] != 0:
                 raise ShootingError(f"propagation failed with status {r['status']}")
-            R = np.r_[e, r["z"][idx] - target]
+            res = np.r_[e, r["z"][idx] - target]
             if not jac:
-                return R, None
-            J = self._entry_jacobian(c, self.t0, z)
-            return R, np.vstack([J, np.asarray(r["stm"])[idx]])
+                return res, None
+            jac_full = self._entry_jacobian(c, self.t0, z)
+            return res, np.vstack([jac_full, np.asarray(r["stm"])[idx]])
 
         z = za.copy()
         scale = np.r_[np.full(n, max(float(np.sqrt(np.mean(z[:n] ** 2))), 1e-3)),
                       np.full(n, max(float(np.sqrt(np.mean(z[n:] ** 2))), 1e-3))]
-        R, J = rows(z, True)
+        res, jac_full = rows(z, True)
         damping = 1e-8
         for _ in range(iterations):
             self._out_of_time()
-            if np.max(np.abs(R)) < self.tol:
+            if np.max(np.abs(res)) < self.tol:
                 break
-            A = J * scale
+            a = jac_full * scale
             for _ in range(20):
-                aug = np.vstack([A, np.sqrt(damping) * np.eye(2 * n)])
-                y = np.linalg.lstsq(aug, np.r_[-R, np.zeros(2 * n)], rcond=None)[0]
+                aug = np.vstack([a, np.sqrt(damping) * np.eye(2 * n)])
+                y = np.linalg.lstsq(aug, np.r_[-res, np.zeros(2 * n)], rcond=None)[0]
                 try:
-                    Rt, _ = rows(z + scale * y, False)
+                    r_t, _ = rows(z + scale * y, False)
                 except _FAILURES:
                     damping *= 10
                     continue
-                if Rt @ Rt < R @ R:
+                if r_t @ r_t < res @ res:
                     z = z + scale * y
-                    R, J = rows(z, True)
+                    res, jac_full = rows(z, True)
                     damping = max(damping / 10, 1e-12)
                     break
                 damping *= 10
             else:
-                raise Rejected("no start", f"residual {np.max(np.abs(R)):.1e}")
+                raise RejectedError("no start", f"residual {np.max(np.abs(res)):.1e}")
         else:
-            raise Rejected("no start", f"residual {np.max(np.abs(R)):.1e}")
+            raise RejectedError("no start", f"residual {np.max(np.abs(res)):.1e}")
         return z
 
-    def generate_anchored(self, c, z, before, after, rng=None, start=None):
+    def generate_anchored(
+        self,
+        c: int,
+        z: NDArray[np.float64],
+        before: float,
+        after: float,
+        rng: "int | Generator | None" = None,
+        start: Mapping[int, float] | None = None,
+    ) -> Extremal:
         """An extremal through an entry onto limit ``c`` at ``z = (x, lam)`` (anchored first).
 
         From the anchor the free equations integrate backward for ``before``,
@@ -1070,15 +1246,17 @@ class ExtremalGenerator:
         try:
             return self._generate_anchored(c, z, before, after, start)
         except _FAILURES as exc:      # an integration that fails or runs past max_nfev
-            raise Rejected("propagation failed", str(exc)) from exc
+            raise RejectedError("propagation failed", str(exc)) from exc
 
-    def _generate_anchored(self, c, z, before, after, start=None):
+    def _generate_anchored(
+        self, c: int, z: NDArray[np.float64], before: float, after: float, start: Mapping[int, float] | None = None,
+    ) -> Extremal:
         k, p, n = self.kernels, self.params, self.kernels.N_STATES
         za = self.anchor(c, z)
         if start:
             za = self._start_at(c, za, before, start)
             if self._curvature(c, self.t0, za) >= 0:
-                raise Rejected("anchor not reached from inside")
+                raise RejectedError("anchor not reached from inside")
         t_a = self.t0 + float(before)
         # Backward to the start. Events are not used: integrating backward a limit is
         # crossed the other way. Instead the stretch is sampled, and the motion starts
@@ -1087,7 +1265,7 @@ class ExtremalGenerator:
         r = k.propagate(t_a, za, t_a - eps, p, constraint_events=False, **self._capped)
         rb = k.propagate(t_a - eps, r["z"], self.t0, p, constraint_events=False, **self._capped)
         if rb["status"] != 0:
-            raise Rejected("propagation failed", f"status {rb['status']}")
+            raise RejectedError("propagation failed", f"status {rb['status']}")
         ts = np.linspace(self.t0, t_a - eps, 400)
         tr = k.trajectory(self.t0, rb["z"], t_a - eps, p, t_eval=ts, constraint_events=False,
                           **self.options)
@@ -1095,7 +1273,7 @@ class ExtremalGenerator:
         broken = np.flatnonzero((tr["g"] > tol_g).any(axis=1))
         t_start = self.t0
         if len(broken):
-            lo, hi = ts[broken[-1]], ts[min(broken[-1] + 1, len(ts) - 1)]
+            lo, hi = float(ts[broken[-1]]), float(ts[min(broken[-1] + 1, len(ts) - 1)])
             for _ in range(50):                      # the last crossing, by bisection
                 mid = 0.5 * (lo + hi)
                 zm = k.propagate(t_a - eps, r["z"], mid, p, constraint_events=False,
@@ -1106,9 +1284,9 @@ class ExtremalGenerator:
                     hi = mid
             t_start = hi + 1e-3 * (t_a - hi)
             if start:
-                raise Rejected("violated before the anchor", "the start is fixed")
+                raise RejectedError("violated before the anchor", "the start is fixed")
             if t_a - t_start < 1e-3 * before:
-                raise Rejected("violated just before the anchor")
+                raise RejectedError("violated just before the anchor")
             rb = k.propagate(t_a - eps, r["z"], t_start, p, constraint_events=False, **self._capped)
         # Shift time so the motion starts at t0 (the problem does not depend on time).
         shift = t_start - self.t0
@@ -1125,12 +1303,22 @@ class ExtremalGenerator:
         arcs = [a for a in arcs if np.isnan(a[2]) or a[2] - a[1] > 1e-8 * span]
         ext = self._grow(x0, lam0, arcs, tf)
         # The anchored arc, if it survived the rest of the motion (later limits can close it).
-        kept = [val for (kind, cc), val in zip([a for a in ext.arcs if a[0] == "enter"], ext.values)
+        kept = [val for (kind, cc), val in zip([a for a in ext.arcs if a[0] == "enter"], ext.values, strict=True)
                 if cc == c and abs(val[0] - t_in) < 1e-6 * span]
         ext.checks["anchored"] = k.CONSTRAINT_NAMES[c] if kept else None
         return ext
 
-    def _birth(self, x0, lam0, arcs, tf, c, peak, tp, rng=None):
+    def _birth(
+        self,
+        x0: NDArray[np.float64],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+        c: int,
+        peak: float,
+        tp: float,
+        rng: "int | Generator | None" = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], list[Arc]]:
         """Arcs with a new one of limit ``c``, whose free trajectory peaks above it at ``tp``.
 
         First the peak is brought down to the limit: with the limit raised to
@@ -1144,7 +1332,7 @@ class ExtremalGenerator:
         i_off = self._offsets[c]
         base = self.params.copy()
         o0 = float(peak) * (1 - 1e-4)
-        arcs = sorted(arcs + [(c, tp, tp + 1e-7 * span, 0.0)], key=lambda a: a[1])
+        arcs = sorted([*arcs, (c, tp, tp + 1e-07 * span, 0.0)], key=lambda a: a[1])
         j = next(i for i, a in enumerate(arcs) if a[0] == c and a[1] == tp)
         s, ds = 0.0, 0.05
         x_s, lam_s, arcs_s = x0, lam0, arcs
@@ -1156,7 +1344,7 @@ class ExtremalGenerator:
                 self.params[i_off] = base[i_off] + (1 - f) * o0
                 try:
                     x_t, lam_t, arcs_t, _ = self._project(x_s, lam_s, arcs_s, tf, touch={j})
-                except Rejected:
+                except RejectedError:
                     if s == 0.0 or ds < 1e-5:
                         raise
                     ds /= 2
@@ -1167,10 +1355,10 @@ class ExtremalGenerator:
                 s = f if f > 0 else 1e-12
                 ds = min(ds * 1.5, 0.5)
             else:
-                raise Rejected("birth too slow", f"offset fraction {s:.3f}")
+                raise RejectedError("birth too slow", f"offset fraction {s:.3f}")
         finally:
             self.params = base
-        rng = np.random.default_rng() if rng is None else rng
+        rng = np.random.default_rng(rng)          # a Generator passes through
         target = rng.uniform(*self.arc_fraction) * span
         pi = self._jump_for_length(x_s, lam_s, arcs_s, tf, j, target)
         cc, t_in, _, _ = arcs_s[j]
@@ -1178,12 +1366,20 @@ class ExtremalGenerator:
         arcs_s, _ = self._settle_exits(x_s, lam_s, arcs_s, tf)
         return x_s, lam_s, arcs_s
 
-    def _jump_for_length(self, x, lam, arcs, tf, j, target):
+    def _jump_for_length(
+        self,
+        x: NDArray[np.float64],
+        lam: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+        j: int,
+        target: float,
+    ) -> float:
         """The jump ``pi`` of arc ``j`` that makes it last about ``target``, by bisection."""
         span = tf - self.t0
         c, t_in, _, _ = arcs[j]
 
-        def length(pi):
+        def length(pi: float) -> float | None:
             trial = list(arcs)
             trial[j] = (c, t_in, t_in + 1e-6 * span, pi)
             try:
@@ -1193,22 +1389,22 @@ class ExtremalGenerator:
             if j not in settled:
                 return None                     # the arc cannot be ridden that long
             t_out = out[j][2]
-            return (tf - t_in) if np.isnan(t_out) else t_out - t_in
+            return float((tf - t_in) if np.isnan(t_out) else t_out - t_in)
 
         scale = max(1e-12, float(np.max(np.abs(lam))))
         lo, hi = 0.0, 1e-3 * scale
-        L = length(hi)
+        ell = length(hi)
         for _ in range(60):
-            if L is None or L >= target:
+            if ell is None or target <= ell:
                 break
             lo, hi = hi, 2 * hi
-            L = length(hi)
-        if L is None:
+            ell = length(hi)
+        if ell is None:
             hi = lo if lo > 0 else hi
         for _ in range(40):
             mid = 0.5 * (lo + hi)
-            Lm = length(mid)
-            if Lm is None or Lm > target:
+            lm = length(mid)
+            if lm is None or lm > target:
                 hi = mid
             else:
                 lo = mid
@@ -1216,14 +1412,22 @@ class ExtremalGenerator:
                 break
         return lo if lo > 0 else hi
 
-    def _truncated(self, x0, lam0, arcs, err, t_violation, why=""):
+    def _truncated(
+        self,
+        x0: NDArray[np.float64],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        err: float,
+        t_violation: float,
+        why: str = "",
+    ) -> Extremal:
         """The valid extremal ``(lam0, arcs)`` ended just before its first violation.
 
         Nothing before ``t_violation`` changes, so its junction conditions still
         hold; an arc still ridden there stays open at the new end."""
         span = t_violation - self.t0
         if span <= 1e-6:
-            raise Rejected("violated at the start")
+            raise RejectedError("violated at the start")
         tf = t_violation - 1e-6 * span
         kept = []
         for c, t_in, t_out, pi in arcs:
@@ -1231,39 +1435,47 @@ class ExtremalGenerator:
                 continue
             kept.append((c, t_in, np.nan if np.isnan(t_out) or t_out >= tf else t_out, pi))
         if not self.free_time:
-            raise Rejected("cannot truncate", "the final time is fixed")
+            raise RejectedError("cannot truncate", "the final time is fixed")
         ext = self._finish(x0, lam0, kept, tf, err)
         ext.checks["truncated"] = why or True
         return ext
 
-    def _finish(self, x0, lam0, arcs, tf, err):
+    def _finish(
+        self,
+        x0: NDArray[np.float64],
+        lam0: NDArray[np.float64],
+        arcs: Sequence[Arc],
+        tf: float,
+        err: float,
+    ) -> Extremal:
         n = self.kernels.N_STATES
         shoot, order = self._shooting(x0, arcs)
         v = self._pack(shoot, order, lam0, arcs, tf)
         _, _, segs = shoot._evaluate(v, jac=False, record=True)
         zf = segs[-1][-1]["z"]
-        cost = float(sum(r["cost"] for *_, r in segs))
+        cost = running_cost(r for *_, r in segs)
         entries = tuple((kind, int(c)) for kind, c in shoot.entries)
         values = tuple((arcs[i][1], arcs[i][2], arcs[i][3]) for i in order)
         ext = Extremal(x0=x0.copy(), lam0=np.asarray(lam0, float).copy(), t0=self.t0, tf=tf,
                        xf=zf[:n].copy(), lamf=zf[n:].copy(), arcs=entries, values=values,
                        cost=cost, junction_residual=err)
-        ext.checks = self.check(ext)
-        if ext.checks["multiplier_min"] < -1e-8 or ext.checks["bound_violation"] > 1e-8:
-            raise Rejected("multiplier or bound", str(ext.checks))
+        checks = self.check(ext)
+        ext.checks = ExtremalChecks(**checks)
+        if checks["multiplier_min"] < -1e-8 or checks["bound_violation"] > 1e-8:
+            raise RejectedError("multiplier or bound", str(checks))
         return ext
 
     # -- checks ----------------------------------------------------------------
 
-    def shooting_of(self, ext):
+    def shooting_of(self, ext: Extremal) -> tuple[MultiArcShooting, NDArray[np.float64]]:
         """``(MultiArcShooting, v)`` of an extremal, on this generator's problem."""
         arcs = [(c, a, b, pi) for (c, (a, b, pi)) in
-                zip([c for e, c in ext.arcs if e == "enter"], ext.values)]
+                zip([c for e, c in ext.arcs if e == "enter"], ext.values, strict=True)]
         shoot, order = self._shooting(ext.x0, sorted(arcs, key=lambda a: a[1]))
         arcs_sorted = sorted(arcs, key=lambda a: a[1])
         return shoot, self._pack(shoot, order, ext.lam0, arcs_sorted, ext.tf)
 
-    def check(self, ext, n_points=None):
+    def check(self, ext: Extremal, n_points: int | None = None) -> Checks:
         """What a solution must satisfy beyond its junction rows.
 
         ``violation``: the largest ``g`` off its arcs; ``multiplier_min``: the
@@ -1277,16 +1489,18 @@ class ExtremalGenerator:
         pis = [float(np.min(pi)) for pi in d["boundary_pi"]]
         tr = shoot.trajectory(v, n_points or 401)
         k, p = self.kernels, self.params
-        H = []
-        for ti, zi, aid in zip(tr["t"], tr["z"], tr["arc"]):
-            H.append(k.hamiltonian(ti, zi, p) if aid < 0 else k.boundary_hamiltonian(aid, ti, zi, p))
+        h = []
+        for ti, zi, aid in zip(tr["t"], tr["z"], tr["arc"], strict=True):
+            h.append(k.hamiltonian(ti, zi, p) if aid < 0 else k.boundary_hamiltonian(aid, ti, zi, p))
         return {"violation": float(np.max(d["free_arc_violation"], initial=0.0)),
                 "multiplier_min": float(min(mus, default=0.0)),
                 "pi_min": float(min(pis, default=0.0)),
                 "bound_violation": float(max(d["boundary_bound_violation"], default=0.0)),
-                "hamiltonian": float(np.ptp(H)) if H else 0.0}
+                "hamiltonian": float(np.ptp(h)) if h else 0.0}
 
-    def conjugate_points(self, ext, n_times=12):
+    def conjugate_points(
+        self, ext: Extremal, n_times: int = 12,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Signs of ``det dx(t)/d(lam0, t)`` along the free arc after the last junction.
 
         Along an extremal family the map from the costates (on ``H = 0``,
@@ -1304,7 +1518,7 @@ class ExtremalGenerator:
             # switch moves: the determinant is zero there, and the test needs another form.
             raise NotImplementedError("conjugate points are checked when H is regular")
         enters = [c for e, c in ext.arcs if e == "enter"]
-        arcs = sorted([(c, a, b, pi) for c, (a, b, pi) in zip(enters, ext.values)],
+        arcs = sorted([(c, a, b, pi) for c, (a, b, pi) in zip(enters, ext.values, strict=True)],
                       key=lambda a: a[1])
         if any(np.isnan(a[2]) for a in arcs):
             return np.zeros(0), np.zeros(0)      # it ends on an arc: no free arc after it
@@ -1313,28 +1527,26 @@ class ExtremalGenerator:
         signs = []
         for t in times:
             shoot, order = self._shooting(ext.x0, arcs)
-            R, Jrows, v, _ = self._rows(shoot, order, ext.x0, ext.lam0, arcs, t)
-            _, J = shoot.residual_jacobian(v)
+            _res, jrows, v, _ = self._rows(shoot, order, ext.x0, ext.lam0, arcs, t)
+            assert jrows is not None, "the rows' Jacobian, with jac=True"
+            _, jac = shoot.residual_jacobian(v)
             # dx(t)/dv: the terminal state rows of the residual are x(tf) - x_f.
             cols = shoot.n_free + np.arange(n)
-            Dx = np.zeros((n, n + 3 * len(arcs)))
-            Dx[:, :n] = J[:n, cols]
+            dx = np.zeros((n, n + 3 * len(arcs)))
+            dx[:, :n] = jac[:n, cols]
             for pos, i in enumerate(order):
-                Dx[:, self._arc_columns(n, i, arcs[i])] = J[:n, shoot._arc_slices[pos]]
-            if Jrows.shape[0]:
-                null = _null_space(Jrows)
-            else:
-                null = np.eye(Jrows.shape[1])
-            M = Dx @ null
+                dx[:, self._arc_columns(n, i, arcs[i])] = jac[:n, shoot._arc_slices[pos]]
+            null = _null_space(jrows) if jrows.shape[0] else np.eye(jrows.shape[1])
+            m = dx @ null
             if self.free_time:
                 zt = shoot._evaluate(v, jac=False)[2][-1][-1]
-                M = np.hstack([M, zt["dz_dt1"][:n, None]])
-            sign, _ = np.linalg.slogdet(M) if M.shape[0] == M.shape[1] else (np.nan, 0)
+                m = np.hstack([m, zt["dz_dt1"][:n, None]])
+            sign, _ = np.linalg.slogdet(m) if m.shape[0] == m.shape[1] else (np.nan, 0)
             signs.append(sign)
         return times, np.array(signs)
 
 
-def _null_space(A, rtol=1e-10):
-    u, s, vt = np.linalg.svd(A)
+def _null_space(a: NDArray[np.float64], rtol: float = 1e-10) -> NDArray[np.float64]:
+    _u, s, vt = np.linalg.svd(a)
     rank = int(np.sum(s > rtol * max(s[0], 1e-300))) if len(s) else 0
     return vt[rank:].T

@@ -24,10 +24,21 @@ a ``spacecraft`` of a given ``mass``) divide by its mass; their model holds the 
 mass, and the perturbation scales them by the transfer's mass state, ``1 / m``.
 """
 
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
 import numpy as np
 import sympy as sp
 from analytical_astro_prop.elements import equinoctial_frame, symbolic_equinoctial_to_cartesian
 from analytical_astro_prop.propagation import STATES, Propagator
+from numpy.typing import ArrayLike
+
+if TYPE_CHECKING:
+    from analytical_astro_prop.constants import CanonicalUnits
+    from analytical_astro_prop.propagation import Force, Model
+    from analytical_astro_prop.timescales import Epoch
+    from hybrid_variational_compiler.graph import Graph
+    from hybrid_variational_compiler.symbolic import Outlined
 
 # The input that stands for the transfer's time while the forces' own time input,
 # also named "t" (seconds since the epoch), is replaced.
@@ -38,27 +49,30 @@ class _Recorded:
     """A force model whose acceleration's steps are kept as the propagator records
     them; it is the model otherwise."""
 
-    def __init__(self, force):
-        self.force, self.steps = force, None
+    def __init__(self, force: "Force") -> None:
+        self.force = force
+        #: The acceleration's steps, once recorded.
+        self.steps: list[int] = []
 
-    def on_graph(self, model):
+    def on_graph(self, model: "Model") -> list[int]:
         self.steps = list(self.force.on_graph(model))
         return self.steps
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> object:
         return getattr(self.force, name)
 
 
-def per_mass(force):
+def per_mass(force: "Force") -> bool:
     """Whether the force model's acceleration is a force divided by the spacecraft's
     mass (it has a ``spacecraft`` with a ``mass``)."""
     return getattr(getattr(force, "spacecraft", None), "mass", None) is not None
 
 
-def segments(propagator, t0, t1):
+def segments(propagator: Propagator, t0: float, t1: float) -> list[tuple[float, float]]:
     """The propagator's segments ``(t_a, t_b)`` (seconds since its epoch) covering
     ``[t0, t1]``, in order."""
-    out, t = [], float(t0)
+    out: list[tuple[float, float]] = []
+    t = float(t0)
     while True:
         a, b = propagator.segment(t)
         out.append((a, b))
@@ -67,7 +81,14 @@ def segments(propagator, t0, t1):
         t = b
 
 
-def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
+def perturbation(
+    forces: "Sequence[Force]",
+    epoch: "Epoch | None",
+    horizon: float,
+    units: "CanonicalUnits",
+    rotation: ArrayLike | None = None,
+    name: str = "forces",
+) -> "ForcePerturbation":
     """The forces' acceleration as a perturbation of a low-thrust transfer.
 
     ``forces`` are force models of ``analytical_astro_prop`` (in km and s, in the GCRF),
@@ -94,9 +115,13 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
     if surface:
         total = [g.zero] * 3
         for steps in surface:
-            total = [g.add(a, b) for a, b in zip(total, steps)]
-        accel = [*(g.sub(a, b) for a, b in zip(accel, total)), *total]
-    guards = [int(e.guard) for e in model.events]
+            total = [g.add(a, b) for a, b in zip(total, steps, strict=True)]
+        accel = [*(g.sub(a, b) for a, b in zip(accel, total, strict=True)), *total]
+    guards: list[int] = []
+    for e in model.events:
+        if not isinstance(e.guard, int):
+            raise TypeError(f"the guard of {e.name!r} is not a step id")
+        guards.append(e.guard)
     n = len(accel)
     # the data per segment, as functions of the time over the horizon
     mapping, segs = {}, []
@@ -105,7 +130,7 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
         values = np.array([model.values(a, b) for a, b in segs])
         for j, pname in enumerate(model.params):
             step = g.const(values[-1, j])
-            for (_, b), row in zip(reversed(segs[:-1]), reversed(values[:-1])):
+            for (_, b), row in zip(reversed(segs[:-1]), reversed(values[:-1]), strict=True):
                 # the earlier segment's value where t < b
                 step = g.select(g.sub(model.t, g.const(b)), step, g.const(row[j]))
             mapping[pname] = step
@@ -113,43 +138,73 @@ def perturbation(forces, epoch, horizon, units, rotation=None, name="forces"):
         accel, guards = accel[:n], accel[n:]
     # the state from the elements, in km and km/s in the GCRF, and the time in seconds
     el = sp.symbols("p f g h k L", real=True)
+    p_, f_, g_, h_, k_, l_ = el
     t = sp.Symbol(_TIME, real=True)
-    pos, vel = symbolic_equinoctial_to_cartesian(*el, 1)
-    Q = sp.Matrix(np.eye(3) if rotation is None else np.asarray(rotation, float))
-    pos, vel = Q.T * pos * units.length, Q.T * vel * units.speed
+    pos, vel = symbolic_equinoctial_to_cartesian(p_, f_, g_, h_, k_, l_, 1)
+    q = sp.Matrix(np.eye(3) if rotation is None else np.asarray(rotation, float))
+    pos, vel = q.T * pos * units.length, q.T * vel * units.speed
     steps = {"t": g.from_sympy(t * units.time)}
-    steps.update({s: g.from_sympy(e) for s, e in zip(STATES, [*pos, *vel])})
+    steps.update({s: g.from_sympy(e) for s, e in zip(STATES, [*pos, *vel], strict=True)})
     accel = g.substitute(accel + guards, steps)
     accel, guards = accel[:n], accel[n:]
     # its radial, transverse and normal components, canonical
     fh, gh, wh = equinoctial_frame(el[3], el[4])
-    L = el[5]
-    basis = [sp.cos(L) * fh + sp.sin(L) * gh, -sp.sin(L) * fh + sp.cos(L) * gh, wh]
-    def components(vector):
+    ell = el[5]
+    basis = [sp.cos(ell) * fh + sp.sin(ell) * gh, -sp.sin(ell) * fh + sp.cos(ell) * gh, wh]
+    def components(vector: Sequence[int]) -> list[int]:
         out = []
         for e in basis:
-            e = Q.T * e / units.acceleration
+            e = q.T * e / units.acceleration
             acc = g.zero
-            for c, a in zip(e, vector):
+            for c, a in zip(e, vector, strict=True):
                 acc = g.add(acc, g.mul(g.from_sympy(c), a))
             out.append(acc)
         return out
     rtn = components(accel[:3])
     rtn_surface = components(accel[3:]) if surface else []
 
-    def at(time, elements, m=1):
-        symbols = {_TIME: time, **{s.name: x for s, x in zip(el, elements)}}
-        out = [g.outlined(i, symbols) for i in rtn]
-        if rtn_surface:
-            out = [a + g.outlined(i, symbols) / m for a, i in zip(out, rtn_surface)]
+    ends = [float(b / units.time) for _, b in segs[:-1]]
+    return ForcePerturbation(g, el, rtn, rtn_surface, guards, ends, prop, name)
+
+
+class ForcePerturbation:
+    """The forces' acceleration as a perturbation of a low-thrust transfer (made by
+    :func:`perturbation`): called as ``accel(t, elements, m=1)``, it gives the radial,
+    transverse and normal components as steps of ``graph`` (``steps``, outlined).
+    ``mass_dependent`` when some force is on the spacecraft's surface."""
+
+    def __init__(
+        self,
+        graph: "Graph",
+        elements: tuple[sp.Symbol, ...],
+        rtn: Sequence[int],
+        rtn_surface: Sequence[int],
+        guards: Sequence[int],
+        ends: Sequence[float],
+        propagator: Propagator,
+        name: str,
+    ) -> None:
+        self.graph, self.propagator, self.name = graph, propagator, name
+        self._elements, self._rtn, self._rtn_surface = elements, list(rtn), list(rtn_surface)
+        self._guards, self._ends = list(guards), list(ends)
+        self.steps = self._rtn + self._rtn_surface
+        self.mass_dependent = bool(self._rtn_surface)
+
+    def _symbols(self, time: sp.Symbol, elements: Sequence[sp.Symbol]) -> dict[str, sp.Symbol]:
+        return {_TIME: time, **{s.name: x for s, x in zip(self._elements, elements, strict=True)}}
+
+    def __call__(
+        self, time: sp.Symbol, elements: Sequence[sp.Symbol], m: int | sp.Symbol = 1,
+    ) -> "list[sp.Expr | Outlined]":
+        symbols = self._symbols(time, elements)
+        out: list[sp.Expr | Outlined] = [self.graph.outlined(i, symbols) for i in self._rtn]
+        if self._rtn_surface:
+            out = [a + self.graph.outlined(i, symbols) / m for a, i in zip(out, self._rtn_surface, strict=True)]
         return out
 
-    def kinks(time, elements):
+    def kinks(self, time: sp.Symbol, elements: Sequence[sp.Symbol]) -> "list[sp.Expr | Outlined]":
         """The guards of the perturbation's kinks and jumps: the segments' ends inside
         the horizon (in the transfer's time), then the forces' own events."""
-        symbols = {_TIME: time, **{s.name: x for s, x in zip(el, elements)}}
-        ends = [time - sp.Float(b / units.time) for _, b in segs[:-1]]
-        return ends + [g.outlined(i, symbols) for i in guards]
-    at.kinks, at.mass_dependent = kinks, bool(surface)
-    at.graph, at.steps, at.propagator, at.name = g, rtn + rtn_surface, prop, name
-    return at
+        symbols = self._symbols(time, elements)
+        ends: list[sp.Expr | Outlined] = [time - sp.Float(b) for b in self._ends]
+        return ends + [self.graph.outlined(i, symbols) for i in self._guards]

@@ -38,13 +38,40 @@ a smoothed problem, given the structure.
 :mod:`auto_optimal_control.homotopy` finds the structure itself.
 """
 
-from dataclasses import dataclass
-
 import time
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Literal,
+    NoReturn,
+    NotRequired,
+    Self,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    Unpack,
+    overload,
+)
 
 import numpy as np
+from numpy.random import Generator
+from numpy.typing import ArrayLike, NDArray
 
+from auto_optimal_control.expressions import substitute
+
+if TYPE_CHECKING:
+    import sympy as sp
+    from fast_numerical_integration.integrators import MethodName, OdeSystem, RhsFunction
+    from scipy.optimize import OptimizeResult
+
+    from auto_optimal_control.build import Kernels, Trajectory
+    from auto_optimal_control.closed_form import IntegratorChains
+    from auto_optimal_control.kernel_types import Propagation
 
 MAX_NFEV = 1000000                 # right-hand-side evaluations per propagation
 
@@ -54,12 +81,12 @@ MAX_NFEV = 1000000                 # right-hand-side evaluations per propagation
 _CHAINS = {}
 
 
-def _chains_of(kernels):
+def _chains_of(kernels: "Kernels") -> "IntegratorChains | None":
     """The closed-form free arcs of ``kernels``' problem, or ``None`` where its
     certificate fails (cached per kernels)."""
     key = id(kernels)
     if key not in _CHAINS:
-        from .closed_form import IntegratorChains
+        from auto_optimal_control.closed_form import IntegratorChains
         system = getattr(kernels, "system", None)
         chains = IntegratorChains.certify(system)[0] if system is not None else None
         if chains is not None:
@@ -78,21 +105,162 @@ class ShootingError(FloatingPointError):
     holdable set), ``"free_failed"``, ``"singular_failed"``, ``"bad_final_time"``,
     ``"violated"`` or ``"other"``."""
 
-    def __init__(self, message="", failure="other"):
+    def __init__(self, message: str = "", failure: str = "other") -> None:
         super().__init__(message)
         self.failure = failure
 
 
-class EdgeReached(ShootingError):
+class EdgeReachedError(ShootingError):
     """A boundary arc's riding stopped being feasible at ``t_edge`` in ``[ta, tb]``:
     past it no admissible control holds the limits (the edge of the holdable set)."""
 
-    def __init__(self, message, t_edge, ta, tb):
+    def __init__(self, message: str, t_edge: float, ta: float, tb: float) -> None:
         super().__init__(message, "riding_failed")
         self.t_edge, self.ta, self.tb = t_edge, ta, tb
 
 
-def sample_segment(dynamics, ta, tb, za, m, sampler=None, **options):
+#: What :meth:`SingleShooting.memoized` keeps: a trajectory, or samples per segment.
+M = TypeVar("M", "ArcTrajectory", "list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]")
+#: What a memoized evaluation depends on (see :meth:`SingleShooting.memo_key`).
+MemoKey: TypeAlias = tuple[Hashable, ...]
+#: Draws a random guess (or costates) from a generator.
+Sampler: TypeAlias = Callable[[Generator], NDArray[np.float64]]
+#: An arc of a :class:`MultiArcShooting` structure as given: ``(kind, limit)`` (the
+#: limit's index or name), ``(kind, control, before, after[, "joined"])`` for a singular
+#: arc, ``(kind, control)`` for a switch.
+ArcEntry: TypeAlias = "tuple[str, *tuple[str | int, ...]]"
+#: One arc's values: ``(t_in, t_out, pi)`` on a boundary arc, ``(t_c, nu)`` at a touch,
+#: ``(t_in, t_out)`` on a singular arc.
+ArcValues: TypeAlias = tuple[float | NDArray[np.float64], ...]
+#: One arc's values as :meth:`MultiArcShooting.unpack_arcs` gives them: :data:`ArcValues`,
+#: or the lone time of a switch or a joined singular arc's exit.
+UnpackedArc: TypeAlias = float | ArcValues
+#: An :data:`ArcEntry` that names its limit or control (as a solve reports its structure).
+NamedEntry: TypeAlias = "tuple[str, *tuple[str, ...]]"
+
+
+class ArcTrajectory(TypedDict):
+    """An extremal sampled on every arc by :meth:`MultiArcShooting.trajectory`.
+
+    ``t``, ``z``, ``u``, ``g`` (every path constraint); ``arc``: on boundary arcs the
+    kernels' arc id (the constraint, or ``N_CONSTRAINTS + k`` for set ``k`` of limits
+    ridden at once), else -1; ``active`` (len, NC): the limits ridden at each sample;
+    ``singular``: the switching function on singular arcs, else -1; ``held`` (len, NSW):
+    on free arcs, the bound (1 upper, 0 lower) each control with a singular arc holds,
+    else -1; ``junctions``: the arc boundaries."""
+
+    t: NDArray[np.float64]
+    z: NDArray[np.float64]
+    u: NDArray[np.float64]
+    g: NDArray[np.float64]
+    arc: NDArray[np.int64]
+    active: NDArray[np.bool_]
+    singular: NDArray[np.int64]
+    held: NDArray[np.int64]
+    junctions: NDArray[np.float64]
+
+
+#: One arc of an evaluation, as ``_evaluate`` records it: ``(kind, arc, t_start, t_end,
+#: z_start, flags, propagation)``; ``kind`` None for a free arc (``flags`` its held
+#: controls), ``"boundary"`` or ``"singular"``.
+Segment: TypeAlias = (
+    "tuple[str | None, int | None, float, float, NDArray[np.float64], dict[int, int] | None, Propagation]")
+
+
+class Tolerances(TypedDict):
+    """An integration's tolerances, as every integrator here takes them."""
+
+    rtol: float
+    atol: float
+
+
+class Integrator(Tolerances):
+    """An integration's method and tolerances."""
+
+    method: "MethodName"
+
+
+class ArcDiagnostics(TypedDict):
+    """:meth:`MultiArcShooting.diagnostics`: per limit, per arc and per switching function."""
+
+    free_arc_violation: NDArray[np.float64]
+    boundary_bound_violation: list[float]
+    touch_nu: list[float]
+    boundary_pi: list[NDArray[np.float64]]
+    boundary_mu: list[tuple[float, float]]
+    boundary_mu_rise: list[float]
+    boundary_u: list[tuple[NDArray[np.float64], NDArray[np.float64]]]
+    singular_u: list[tuple[NDArray[np.float64], NDArray[np.float64]]]
+    singular_legendre: list[tuple[float, float]]
+    singular_bound_violation: list[float]
+    held_sign_violation: dict[int, float]
+
+
+class StmOptions(TypedDict, total=False):
+    """A propagation's options for its derivatives: the STM's own tolerance and whether
+    it carries the parameter sensitivities."""
+
+    stm_rtol: float | None
+    param_sensitivity: bool
+
+
+class HeldOptions(TypedDict, total=False):
+    """A boundary arc's options beyond :class:`StmOptions`: the tangent integrator's
+    tolerance and the held set's interior checks."""
+
+    tangent_rtol: float
+    held_interior: int
+
+
+class MultiArcOptions(TypedDict, total=False):
+    """The keyword options of :class:`MultiArcShooting` (its constructor's)."""
+
+    x0: ArrayLike | None
+    method: "MethodName"
+    rtol: float
+    atol: float
+    max_nfev: int
+    junctions: str
+    open_end: bool
+    nodes: int
+    order1_touches: bool | None
+
+
+class IntegrationOptions(Integrator):
+    """What a shooting passes to every integration it makes: the method and its
+    tolerances, and for :class:`SingleShooting` (not :class:`MultiArcShooting`, whose
+    arcs fix the switches) how switches are found."""
+
+    max_switches: NotRequired[int]
+    terminate: NotRequired[bool]
+    n_interior: NotRequired[int]
+    constraint_events: NotRequired[bool]
+
+
+def arc_values(val: UnpackedArc) -> ArcValues:
+    """One limit's or singular arc's values from :meth:`MultiArcShooting.unpack_arcs`
+    (a switch's lone time has none)."""
+    if not isinstance(val, tuple):
+        raise TypeError(f"a lone time {val!r} (a switch or a joined exit) has no arc values")
+    return val
+
+
+def _fixed_final_time(final_time: "sp.Expr | None") -> "sp.Expr":
+    """A problem's final time where it is fixed (the kernels say whether it is)."""
+    if final_time is None:
+        raise ValueError("the final time is fixed but not given")
+    return final_time
+
+
+def sample_segment(
+    dynamics: "OdeSystem | RhsFunction",
+    ta: float,
+    tb: float,
+    za: ArrayLike,
+    m: int,
+    sampler: Callable[[NDArray[np.float64]], tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
+    **options: Unpack[Integrator],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """``(t, z)``: the flow of ``dynamics`` from ``(ta, za)`` sampled at ``m`` times from
     ``ta`` to ``tb`` (either direction). A segment narrower than ``m`` distinct floats (two
     junctions at one instant, to rounding) is sampled at its two ends, and at zero
@@ -123,20 +291,27 @@ class ShootingSolution:
     a penalized solution violates its limits slightly.
     """
 
-    v: np.ndarray
-    x0: np.ndarray
-    lam0: np.ndarray
-    nu: np.ndarray
+    v: NDArray[np.float64]
+    x0: NDArray[np.float64]
+    lam0: NDArray[np.float64]
+    nu: NDArray[np.float64]
     t0: float
     tf: float
     residual_norm: float
     success: bool
     nfev: int
-    result: object = None
+    result: "OptimizeResult | None" = None
     max_violation: float = 0.0
+    #: The chord's (:meth:`SingleShooting.solve_chord`): its first contraction, whether the
+    #: step was too long for Newton, whether a fresh Jacobian failed to contract
+    #: (hopeless), and the last Jacobian factored.
+    contraction: float | None = None
+    too_far: bool = False
+    hopeless: bool = False
+    jacobian: NDArray[np.float64] | None = None
 
     @property
-    def z0(self):
+    def z0(self) -> NDArray[np.float64]:
         return np.concatenate([self.x0, self.lam0])
 
 
@@ -158,8 +333,19 @@ class SingleShooting:
         :class:`ShootingError`.
     """
 
-    def __init__(self, kernels, params=(), *, x0=None, method="DOP853", rtol=1e-12, atol=1e-12,
-                 max_switches=10000, terminate=False, n_interior=4):
+    def __init__(
+        self,
+        kernels: "Kernels",
+        params: ArrayLike = (),
+        *,
+        x0: ArrayLike | None = None,
+        method: "MethodName" = "DOP853",
+        rtol: float = 1e-12,
+        atol: float = 1e-12,
+        max_switches: int = 10000,
+        terminate: bool = False,
+        n_interior: int = 4,
+    ) -> None:
         self.kernels = k = kernels
         self.failures = {}                 # failed evaluations by class (ShootingError.failure)
         self.params = np.asarray(params, dtype=float).reshape(-1)
@@ -167,11 +353,12 @@ class SingleShooting:
             raise ValueError(f"expected {k.N_PARAMS} parameters {k.param_names}, "
                              f"got {len(self.params)}")
         problem = k.system.problem
-        values = dict(zip(k.system.params, self.params))
+        values = dict(zip(k.system.params, self.params, strict=True))
         # A solve builds hundreds of these, and subs is slow even on a constant.
-        at = lambda e: float(e) if e.is_number else float(e.subs(values))
+        def at(e: "sp.Expr") -> float:
+            return float(e) if e.is_number else float(substitute(e, values))
         self.t0 = at(problem.initial_time)
-        self.fixed_tf = None if k.FREE_FINAL_TIME else at(problem.final_time)
+        self.fixed_tf = None if k.FREE_FINAL_TIME else at(_fixed_final_time(problem.final_time))
 
         self._x0_given = x0 is not None
         n = k.N_STATES
@@ -184,11 +371,16 @@ class SingleShooting:
         if np.isnan(x).any():
             raise ValueError("x0 is NaN at a fixed initial state")
         self.x0 = x
-        self.options = dict(method=method, rtol=rtol, atol=atol, max_switches=max_switches,
-                            terminate=terminate, n_interior=n_interior)
+        self.options: IntegrationOptions = {
+            "method": method, "rtol": rtol, "atol": atol, "max_switches": max_switches,
+            "terminate": terminate, "n_interior": n_interior,
+        }
 
         self.n_free = len(self.free_states)
         self.n_unknowns = self.n_free + n + k.N_MULTIPLIERS + int(k.FREE_FINAL_TIME)
+        #: The unknowns before any arc's (all of them here: a single shooting is a
+        #: multi-arc one with no arcs).
+        self.n_base = self.n_unknowns
         # Residual rows kept: lambda_i(t0) = 0 for free initial states, then
         # every terminal row (constraints, transversality, H(tf)).
         self._rows = np.concatenate([self.free_states, np.arange(n, k.N_RESIDUALS)])
@@ -200,7 +392,7 @@ class SingleShooting:
     # Tolerance of the state transition matrix, when it may be looser than the state's
     # (None: the same). Steps fall by half or more, but a Jacobian this rough cannot bring
     # the residual below about this level times the unknowns' size.
-    jacobian_rtol = None
+    jacobian_rtol: float | None = None
     #: Rule R75: riding arcs' STMs from FNI's decoupled tangent propagator at this
     #: tolerance (None: the variational equations integrated with the state).
     tangent_rtol = None
@@ -214,13 +406,39 @@ class SingleShooting:
     # saturation corner carries the error of its step, so they reach only about 1e-9.
     fast_residuals = False
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (f"<SingleShooting {self.kernels.module.__name__}: {self.n_unknowns} unknowns, "
                 f"params={self.params.tolist()}>")
 
     # -- unknowns -----------------------------------------------------------
 
-    def pack(self, lam0, nu=None, tf=None, x0_free=None):
+    @property
+    def integrator(self) -> Integrator:
+        """The method and tolerances of :attr:`options`, as an arc's integration takes them
+        (a held arc finds no switches)."""
+        o = self.options
+        return {"method": o["method"], "rtol": o["rtol"], "atol": o["atol"]}
+
+    def pack_arcs(
+        self, base: ArrayLike, arc_values: Sequence[ArrayLike],
+    ) -> NDArray[np.float64]:
+        """``v`` from the base unknowns: there are no arcs (as for
+        :meth:`MultiArcShooting.pack_arcs` with none)."""
+        if len(arc_values):
+            raise ValueError("a single shooting has no arcs to take values for")
+        return np.asarray(base, dtype=float).reshape(-1)[:self.n_base].copy()
+
+    def unpack_arcs(self, v: ArrayLike) -> list[UnpackedArc]:
+        """No arcs: an empty list (as :meth:`MultiArcShooting.unpack_arcs`)."""
+        return []
+
+    def pack(
+        self,
+        lam0: ArrayLike,
+        nu: ArrayLike | None = None,
+        tf: float | None = None,
+        x0_free: ArrayLike | None = None,
+    ) -> NDArray[np.float64]:
         """Assemble ``v``. ``nu`` defaults to zeros; ``tf`` is required iff it is free."""
         k = self.kernels
         lam0 = np.asarray(lam0, dtype=float).reshape(-1)
@@ -241,7 +459,9 @@ class SingleShooting:
             raise ValueError("the final time is fixed by the problem")
         return np.concatenate(parts)
 
-    def unpack(self, v):
+    def unpack(
+        self, v: ArrayLike,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], float]:
         """``(x0, lam0, nu, tf)`` from ``v``; ``x0`` is the full initial state."""
         k = self.kernels
         v = np.asarray(v, dtype=float).reshape(-1)
@@ -252,12 +472,14 @@ class SingleShooting:
         x0[self.free_states] = v[:m]
         lam0 = v[m:m + n]
         nu = v[m + n:m + n + k.N_MULTIPLIERS]
-        tf = v[m + n + k.N_MULTIPLIERS] if k.FREE_FINAL_TIME else self.fixed_tf
-        return x0, lam0, nu, float(tf)
+        if k.FREE_FINAL_TIME:
+            return x0, lam0, nu, float(v[m + n + k.N_MULTIPLIERS])
+        assert self.fixed_tf is not None, "a fixed final time is set with the parameters"
+        return x0, lam0, nu, self.fixed_tf
 
     # -- the system ---------------------------------------------------------
 
-    def _propagate(self, z0, tf, stm):
+    def _propagate(self, z0: NDArray[np.float64], tf: float, stm: bool) -> "Propagation":
         self._check_deadline()
         if not tf > self.t0:
             raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
@@ -268,7 +490,7 @@ class SingleShooting:
             # chains, so its flow and STM are the closed form, not an integration.
             return chains.propagate(self.t0, z0, tf, self.params, stm=stm)
         # A bound on the work: coincident saturation corners can otherwise never finish.
-        tolerance = {"stm_rtol": self.jacobian_rtol} if stm else {}
+        tolerance: StmOptions = {"stm_rtol": self.jacobian_rtol} if stm else {}
         r = self.kernels.propagate(self.t0, z0, tf, self.params, stm=stm, **tolerance,
                                    max_nfev=self.max_nfev, **self.options)
         if r["status"] == self.kernels.STATUS_VIOLATED:
@@ -277,7 +499,7 @@ class SingleShooting:
             raise ShootingError(f"propagation failed with status {r['status']}", "free_failed")
         return r
 
-    def _closed_chains(self):
+    def _closed_chains(self) -> "IntegratorChains | None":
         """R23's closed form for this single arc, or None: off, not certified, or the
         integration must stop at a violation (``terminate``)."""
         if "_chains" not in self.__dict__:
@@ -286,31 +508,33 @@ class SingleShooting:
                             and not self.options.get("terminate") else None)
         return self._chains
 
-    def residual(self, v):
+    def residual(self, v: ArrayLike) -> NDArray[np.float64]:
         """``R(v)``. Raises :class:`ShootingError` if propagation fails."""
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         zf = self._propagate(z0, tf, stm=False)["z"]
         return self.kernels.residual(z0, zf, nu, tf, self.params)[self._rows]
 
-    def residual_jacobian(self, v):
+    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """``(R(v), dR/dv)``, with the exact Jacobian."""
         k = self.kernels
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         r = self._propagate(z0, tf, stm=True)
         zf = r["z"]
-        R = k.residual(z0, zf, nu, tf, self.params)[self._rows]
-        J = k.residual_jacobian(z0, zf, nu, tf, self.params)
-        Rz0, Rzf = J["z0"][self._rows], J["zf"][self._rows]
-        cols = [(Rz0 + Rzf @ r["stm"])[:, self._zcols], J["nu"][self._rows]]
+        res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
+        jac = k.residual_jacobian(z0, zf, nu, tf, self.params)
+        r_z0, r_zf = jac["z0"][self._rows], jac["zf"][self._rows]
+        phi = r["stm"]
+        assert phi is not None, "propagated with stm=True"
+        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jac["nu"][self._rows]]
         if k.FREE_FINAL_TIME:
-            cols.append((J["tf"][self._rows] + Rzf @ r["dz_dt1"])[:, None])
-        return R, np.hstack(cols)
+            cols.append((jac["tf"][self._rows] + r_zf @ r["dz_dt1"])[:, None])
+        return res, np.hstack(cols)
 
     __call__ = residual_jacobian
 
-    def with_params(self, params):
+    def with_params(self, params: ArrayLike) -> Self:
         """A copy at other parameters, with what they set computed again: the initial
         time, a fixed final time and the fixed initial state (unless it was given)."""
         import copy
@@ -318,17 +542,20 @@ class SingleShooting:
         k = self.kernels
         out.params = np.asarray(params, dtype=float).reshape(-1)
         problem = k.system.problem
-        values = dict(zip(k.system.params, out.params))
-        at = lambda e: float(e) if e.is_number else float(e.subs(values))   # noqa: E731
+        values = dict(zip(k.system.params, out.params, strict=True))
+        def at(e: "sp.Expr") -> float:
+            return float(e) if e.is_number else float(substitute(e, values))
         out.t0 = at(problem.initial_time)
-        out.fixed_tf = None if k.FREE_FINAL_TIME else at(problem.final_time)
+        out.fixed_tf = None if k.FREE_FINAL_TIME else at(_fixed_final_time(problem.final_time))
         if not self._x0_given:
             x = k.initial_state(out.params)
             x[self.free_states] = 0.0
             out.x0 = x
         return out
 
-    def parameter_jacobian(self, v):
+    def parameter_jacobian(
+        self, v: ArrayLike,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
         """``(R(v), dR/dv, dR/dp)``, both derivatives exact: the parameters' columns from
         the generated sensitivities (``Psi' = A Psi + dF/dp``, with the switches'
         saltation in ``dS/dp``), the boundary kernel's ``dR/dp``, and the symbolic start
@@ -344,14 +571,14 @@ class SingleShooting:
                         max_nfev=self.max_nfev, **self.options)
         if r["status"] != 0:
             raise ShootingError(f"propagation failed with status {r['status']}", "free_failed")
-        zf, Phi, Psi = r["z"], np.asarray(r["stm"]), np.asarray(r["dz_dp"])
-        R = k.residual(z0, zf, nu, tf, self.params)[self._rows]
-        Jb = k.residual_jacobian(z0, zf, nu, tf, self.params)
-        Rz0, Rzf = Jb["z0"][self._rows], Jb["zf"][self._rows]
-        cols = [(Rz0 + Rzf @ Phi)[:, self._zcols], Jb["nu"][self._rows]]
+        zf, phi, psi = r["z"], np.asarray(r["stm"]), np.asarray(r["dz_dp"])
+        res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
+        jb = k.residual_jacobian(z0, zf, nu, tf, self.params)
+        r_z0, r_zf = jb["z0"][self._rows], jb["zf"][self._rows]
+        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jb["nu"][self._rows]]
         if k.FREE_FINAL_TIME:
-            cols.append((Jb["tf"][self._rows] + Rzf @ r["dz_dt1"])[:, None])
-        J = np.hstack(cols)
+            cols.append((jb["tf"][self._rows] + r_zf @ r["dz_dt1"])[:, None])
+        jac = np.hstack(cols)
         n = k.N_STATES
         dx0, dt0, dtf = k.start_gradients(self.params)
         dz0 = np.zeros((2 * n, len(self.params)))
@@ -359,14 +586,16 @@ class SingleShooting:
         if not self._x0_given:               # a given start does not move with them
             dz0[fixed] = dx0[fixed]
         # The flow from (t0, z0) to tf: z0 and both ends move with the parameters.
-        F0 = np.asarray(k.rhs(self.t0, z0, self.params), dtype=float)
-        dzf = Phi @ dz0 + Psi - np.outer(Phi @ F0, dt0)
+        f0 = np.asarray(k.rhs(self.t0, z0, self.params), dtype=float)
+        dzf = phi @ dz0 + psi - np.outer(phi @ f0, dt0)
         if not k.FREE_FINAL_TIME:
             dzf += np.outer(np.asarray(r["dz_dt1"], dtype=float), dtf)
-        Rp = Jb["p"][self._rows] + Rz0 @ dz0 + Rzf @ dzf
-        return R, J, Rp
+        r_p = jb["p"][self._rows] + r_z0 @ dz0 + r_zf @ dzf
+        return res, jac, r_p
 
-    def guess_multipliers(self, lam0, tf=None, x0_free=None):
+    def guess_multipliers(
+        self, lam0: ArrayLike, tf: float | None = None, x0_free: ArrayLike | None = None,
+    ) -> NDArray[np.float64]:
         """Least-squares ``nu`` for a costate guess.
 
         The transversality residuals are linear in ``nu``. This propagates the
@@ -380,36 +609,36 @@ class SingleShooting:
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         zf = self._propagate(z0, tf, stm=False)["z"]
-        R = k.residual(z0, zf, nu, tf, self.params)[self._transversality]
-        A = k.residual_jacobian(z0, zf, nu, tf, self.params)["nu"][self._transversality]
-        nu = np.linalg.lstsq(A, -R, rcond=None)[0]
+        res = k.residual(z0, zf, nu, tf, self.params)[self._transversality]
+        a = k.residual_jacobian(z0, zf, nu, tf, self.params)["nu"][self._transversality]
+        nu = np.linalg.lstsq(a, -res, rcond=None)[0]
         return self.pack(lam0, nu, None if self.fixed_tf is not None else tf, x0_free)
 
     # -- solving ------------------------------------------------------------
 
     #: A dict that every instance's failed evaluations are also counted in (the
     #: solver sets it for the length of a solve; see ``Homotopy.diagnostics``).
-    sink = None
+    sink: dict[str, int] | None = None
 
     #: A ``time.perf_counter()`` value past which every propagation fails at once
     #: (``"deadline"``), so that a solve over its budget stops inside a root-finder or a
     #: continuation, not only between them (the solver sets it for the length of a
     #: solve from ``Homotopy.solve_seconds``).
-    deadline = None
+    deadline: float | None = None
 
     @staticmethod
-    def _check_deadline():
+    def _check_deadline() -> None:
         if SingleShooting.deadline is not None and time.perf_counter() > SingleShooting.deadline:
             raise ShootingError("past the solve's deadline", "deadline")
 
-    def _failed(self, exc):
+    def _failed(self, exc: Exception) -> None:
         """Count a failed evaluation by its class (see :class:`ShootingError`)."""
-        failure = getattr(exc, "failure", "other")
+        failure = exc.failure if isinstance(exc, ShootingError) else "other"
         self.failures[failure] = self.failures.get(failure, 0) + 1
         if SingleShooting.sink is not None:
             SingleShooting.sink[failure] = SingleShooting.sink.get(failure, 0) + 1
 
-    def _safe(self, v):
+    def _safe(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         try:
             return self.residual_jacobian(v)
         except (ShootingError, RuntimeError, ValueError) as exc:
@@ -418,7 +647,7 @@ class SingleShooting:
             m = len(v)
             return np.full(m, 1e6), np.eye(m)
 
-    def _try(self, v):
+    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
         """``(R, J)`` at ``v``, or ``None`` where the propagation fails.
 
         For Newton-type iterations of our own. :meth:`_safe`'s stand-in (a large
@@ -431,14 +660,20 @@ class SingleShooting:
             self._failed(exc)
             return None
 
-    def _safe_residual(self, v):
+    def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
         try:
             return self.residual(v)
         except (ShootingError, RuntimeError, ValueError) as exc:
             self._failed(exc)
             return np.full(len(v), 1e6)
 
-    def solve(self, guess, method="hybr", tol=1e-10, options=None):
+    def solve(
+        self,
+        guess: ArrayLike,
+        method: str = "hybr",
+        tol: float = 1e-10,
+        options: Mapping[str, float] | None = None,
+    ) -> ShootingSolution:
         """Solve ``R(v) = 0`` from ``guess`` with ``scipy.optimize.root``.
 
         ``method`` is ``"hybr"`` (Powell hybrid, the default) or ``"lm"``
@@ -479,15 +714,22 @@ class SingleShooting:
     chord_updates = None
     #: Rule R63 (Lemma AC 5): a fresh Newton step from the start that contracts by more
     #: than this ends the chord at once (None: never). Its backtracking could not pass.
-    theta_abort = None
+    theta_abort: float | None = None
     #: Rule R55 (Lemma AC): :meth:`solve_chord` judges a step by Newton's natural
     #: monotonicity, the simplified correction ``||J^-1 R(v + dv)||`` against
     #: ``||dv||``, instead of the residual's norm, which is not invariant under a
     #: rescaling of the equations and can grow by up to ``cond(J)`` times the contraction.
     natural_monotonicity = False
 
-    def solve_chord(self, guess, tol=1e-10, max_iterations=12, contraction=0.5,
-                    reject_theta=None, jacobian=None):
+    def solve_chord(
+        self,
+        guess: NDArray[np.float64],
+        tol: float = 1e-10,
+        max_iterations: int = 12,
+        contraction: float = 0.5,
+        reject_theta: float | None = None,
+        jacobian: NDArray[np.float64] | None = None,
+    ) -> ShootingSolution:
         """Newton with one Jacobian reused while the residual falls by ``contraction``.
 
         On a path with a good predictor a step needs one Jacobian and a few
@@ -514,28 +756,28 @@ class SingleShooting:
         if (jacobian is not None and reject_theta is None
                 and np.shape(jacobian) == (len(v), len(v))):
             try:
-                R = self.residual(v)
+                res = self.residual(v)
             except (ShootingError, RuntimeError, ValueError) as exc:
                 self._failed(exc)
                 return self._failed_start(v, nfev)
-            J, fresh = jacobian, False
+            jac, fresh = jacobian, False
         else:
             start = self._try(v)
             if start is None:
                 return self._failed_start(v, nfev)
-            R, J = start
-        err = float(np.linalg.norm(R))
-        lu = None if not np.isfinite(err) else lu_factor(J)
+            res, jac = start
+        err = float(np.linalg.norm(res))
+        lu = None if not np.isfinite(err) else lu_factor(jac)
         theta, first = None, True
         for _ in range(max_iterations):
             if err < tol or lu is None:
                 break
-            dv = lu_solve(lu, -R)
+            dv = lu_solve(lu, -res)
             if not np.all(np.isfinite(dv)):
                 break
-            Rt = self._safe_residual(v + dv)
+            r_t = self._safe_residual(v + dv)
             nfev += 1
-            trial = float(np.linalg.norm(Rt))
+            trial = float(np.linalg.norm(r_t))
             if first:
                 first = False
                 size = float(np.linalg.norm(dv))
@@ -545,108 +787,112 @@ class SingleShooting:
                     # bound on theta's order.
                     theta = trial / err
                 elif np.isfinite(trial) and size > 0:
-                    theta = float(np.linalg.norm(lu_solve(lu, -Rt))) / size
+                    theta = float(np.linalg.norm(lu_solve(lu, -r_t))) / size
                 elif size > 0:
                     theta = float("inf")
                 if reject_theta is not None and theta is not None and not theta <= reject_theta:
                     sol = self._chord_result(v, err, nfev)
-                    sol.contraction, sol.too_far, sol.jacobian = theta, True, J
+                    sol.contraction, sol.too_far, sol.jacobian = theta, True, jac
                     return sol
                 if (self.theta_abort is not None and fresh and theta is not None
                         and not theta <= self.theta_abort):
                     # Rule R63 (Lemma AC 5): no damping the chord tries (down to 1/16) can
                     # pass its monotonicity test at this contraction: the solve ends here.
                     sol = self._chord_result(v, err, nfev)
-                    sol.contraction, sol.too_far, sol.jacobian = theta, False, J
+                    sol.contraction, sol.too_far, sol.jacobian = theta, False, jac
                     sol.hopeless = True
                     return sol
-            ratio = self._natural_ratio(lu, Rt, dv) if self.natural_monotonicity else None
-            if np.isfinite(trial) and (trial < tol or (
-                    ratio < contraction if self.natural_monotonicity
-                    else trial < contraction * err)):
-                if (self.natural_monotonicity and trial >= tol and ratio > 0.25
+            ratio = self._natural_ratio(lu, r_t, dv) if self.natural_monotonicity else None
+            contracts = ratio < contraction if ratio is not None else trial < contraction * err
+            if np.isfinite(trial) and (trial < tol or contracts):
+                if (ratio is not None and trial >= tol and ratio > 0.25
                         and not self.chord_updates):
                     # Lemma AC (3): the chord contracts linearly, by about the ratio, so
                     # above 1/4 it would not reach the tolerance in its iterations: a
                     # fresh Jacobian at the accepted point, for Newton's quadratic rate.
-                    fresh_RJ = self._try(v + dv)
+                    fresh_rj = self._try(v + dv)
                     nfev += 1
-                    if fresh_RJ is None:
+                    if fresh_rj is None:
                         break
                     v, fresh = v + dv, True
-                    R, J = fresh_RJ
-                    err = float(np.linalg.norm(R))
-                    lu = lu_factor(J)
+                    res, jac = fresh_rj
+                    err = float(np.linalg.norm(res))
+                    lu = lu_factor(jac)
                     continue
                 if self.chord_updates == "broyden":
                     # Broyden's update: the secant condition J dv = dR at the cost of one
                     # rank-one correction and a small LU, where a fresh Jacobian costs a
                     # sensitivity integration (most of it on boundary arcs).
-                    J = J + np.outer((Rt - R) - J @ dv, dv) / float(dv @ dv)
-                    lu = lu_factor(J)
-                v, R, err, fresh = v + dv, Rt, trial, False
+                    jac = jac + np.outer((r_t - res) - jac @ dv, dv) / float(dv @ dv)
+                    lu = lu_factor(jac)
+                v, res, err, fresh = v + dv, r_t, trial, False
                 continue
             if fresh:
                 # Backtrack along the fresh Newton direction before giving up.
                 step, moved = 0.5, False
                 for _ in range(4):
-                    Rt = self._safe_residual(v + step * dv)
+                    r_t = self._safe_residual(v + step * dv)
                     nfev += 1
-                    trial = float(np.linalg.norm(Rt))
+                    trial = float(np.linalg.norm(r_t))
                     # Deuflhard's restricted monotonicity test, in the natural norm with
                     # R55 (the simplified correction against the full Newton correction)
                     if np.isfinite(trial) and (
-                            self._natural_ratio(lu, Rt, dv) < 1 - 0.25 * step
+                            self._natural_ratio(lu, r_t, dv) < 1 - 0.25 * step
                             if self.natural_monotonicity else trial < (1 - 0.25 * step) * err):
-                        v, R, err, moved = v + step * dv, Rt, trial, True
+                        v, res, err, moved = v + step * dv, r_t, trial, True
                         break
                     step *= 0.5
                 if not moved:
                     break
-                fresh_RJ = self._try(v)
+                fresh_rj = self._try(v)
                 nfev += 1
-                if fresh_RJ is None:
+                if fresh_rj is None:
                     break
-                R, J = fresh_RJ
-                lu = lu_factor(J)
+                res, jac = fresh_rj
+                lu = lu_factor(jac)
                 continue
-            fresh_RJ = self._try(v)
+            fresh_rj = self._try(v)
             nfev += 1
-            if fresh_RJ is None:
+            if fresh_rj is None:
                 break
-            R, J = fresh_RJ
-            lu, fresh = lu_factor(J), True
+            res, jac = fresh_rj
+            lu, fresh = lu_factor(jac), True
         sol = self._chord_result(v, err, nfev, tol)
-        sol.contraction, sol.too_far, sol.jacobian = theta, False, J
+        sol.contraction, sol.too_far, sol.jacobian = theta, False, jac
         return sol
 
     @staticmethod
-    def _natural_ratio(lu, R, dv):
+    def _natural_ratio(
+        lu: tuple[NDArray[np.float64], NDArray[np.int32 | np.int64]], r: NDArray[np.float64], dv: NDArray[np.float64],
+    ) -> float:
         """``||J^-1 R|| / ||dv||`` with ``J`` factored in ``lu`` (Lemma AC): the simplified
         Newton correction at a trial point against the correction that led there."""
         from scipy.linalg import lu_solve
-        bar = lu_solve(lu, -R)
+        bar = lu_solve(lu, -r)
         size = float(np.linalg.norm(dv))
         if not (np.all(np.isfinite(bar)) and size > 0):
             return float("inf")
         return float(np.linalg.norm(bar)) / size
 
-    def _chord_result(self, v, err, nfev, tol=0.0):
+    def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
         """:meth:`solve_chord`'s result at ``v`` (``max_violation`` is not computed)."""
         x0, lam0, nu, tf = self.unpack(v)
         return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
                                 residual_norm=err, success=err < tol, nfev=nfev, result=None,
                                 max_violation=0.0)
 
-    def _failed_start(self, v, nfev):
+    def _failed_start(self, v: NDArray[np.float64], nfev: int) -> ShootingSolution:
         """The result of an iteration whose starting point cannot be propagated. Its
         residual is :meth:`_safe`'s stand-in, as before."""
         x0, lam0, nu, tf = self.unpack(v)
         return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
-                                residual_norm=float(np.linalg.norm(np.full(len(v), 1e6))), success=False, nfev=nfev, result=None,
+                                residual_norm=float(np.linalg.norm(np.full(len(v), 1e6))), success=False, nfev=nfev,
+                                result=None,
                                 max_violation=0.0)
 
-    def solve_newton(self, guess, tol=1e-10, max_iterations=5, polish=1):
+    def solve_newton(
+        self, guess: NDArray[np.float64], tol: float = 1e-10, max_iterations: int = 5, polish: int = 1,
+    ) -> ShootingSolution:
         """Newton's method with a fresh Jacobian at every step, for a guess already
         close to a solution (a path solution handed to the exact problem).
 
@@ -662,8 +908,8 @@ class SingleShooting:
         start = self._try(v)
         if start is None:
             return self._failed_start(v, nfev)
-        R, J = start
-        err = float(np.linalg.norm(R))
+        res, jac = start
+        err = float(np.linalg.norm(res))
         extra = polish
         for _ in range(max_iterations + polish):
             if not np.isfinite(err):
@@ -673,26 +919,28 @@ class SingleShooting:
                     break
                 extra -= 1
             try:
-                dv = np.linalg.solve(J, -R)
+                dv = np.linalg.solve(jac, -res)
             except np.linalg.LinAlgError:
                 break
             if not np.all(np.isfinite(dv)):
                 break
-            trial_RJ = self._try(v + dv)
+            trial_rj = self._try(v + dv)
             nfev += 1
-            if trial_RJ is None:
+            if trial_rj is None:
                 break
-            Rt, Jt = trial_RJ
-            trial = float(np.linalg.norm(Rt))
+            r_t, jt = trial_rj
+            trial = float(np.linalg.norm(r_t))
             if not (np.isfinite(trial) and trial < err):
                 break
-            v, R, J, err = v + dv, Rt, Jt, trial
+            v, res, jac, err = v + dv, r_t, jt, trial
         x0, lam0, nu, tf = self.unpack(v)
         return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
                                 residual_norm=err, success=bool(err < tol), nfev=nfev,
                                 result=None, max_violation=0.0)
 
-    def solve_line_newton(self, guess, tol=1e-10, max_iterations=12, max_halvings=8):
+    def solve_line_newton(
+        self, guess: NDArray[np.float64], tol: float = 1e-10, max_iterations: int = 12, max_halvings: int = 8,
+    ) -> ShootingSolution:
         """Newton's method with a fresh Jacobian at every accepted iterate and a
         backtracking line search on the residual alone (Armijo's test on ``||R||``).
 
@@ -707,13 +955,13 @@ class SingleShooting:
         start = self._try(v)
         if start is None:
             return self._failed_start(v, nfev)
-        R, J = start
-        err = float(np.linalg.norm(R))
+        res, jac = start
+        err = float(np.linalg.norm(res))
         for _ in range(max_iterations):
             if not np.isfinite(err) or err < tol:
                 break
             try:
-                dv = np.linalg.lstsq(J, -R, rcond=None)[0]
+                dv = np.linalg.lstsq(jac, -res, rcond=None)[0]
             except np.linalg.LinAlgError:
                 break
             if not np.all(np.isfinite(dv)):
@@ -736,19 +984,29 @@ class SingleShooting:
             if step is None:
                 break
             v = v + lam * dv
-            R, J = step
-            err = float(np.linalg.norm(R))
+            res, jac = step
+            err = float(np.linalg.norm(res))
         x0, lam0, nu, tf = self.unpack(v)
         return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
                                 residual_norm=err, success=bool(err < tol), nfev=nfev,
                                 result=None, max_violation=0.0)
 
-    def multistart(self, sample, n_tries=50, seed=0, deadline=None, **solve_options):
+    def multistart(
+        self,
+        sample: Sampler,
+        n_tries: int = 50,
+        seed: int | Generator = 0,
+        deadline: float | None = None,
+        method: str = "hybr",
+        tol: float = 1e-10,
+        options: Mapping[str, float] | None = None,
+    ) -> tuple[ShootingSolution | None, int]:
         """Solve from random guesses ``sample(rng) -> v`` until one succeeds.
 
         ``seed`` is an int or a ``numpy.random.Generator`` (to continue one
-        stream across calls). Returns ``(solution, tries)``. The solution is
-        the first success, or else the smallest residual found. A ``sample`` that raises
+        stream across calls); ``method``, ``tol`` and ``options`` go to :meth:`solve`.
+        Returns ``(solution, tries)``. The solution is the first success, or else the
+        smallest residual found (None if no draw gave a guess). A ``sample`` that raises
         :class:`ShootingError` (for example in :meth:`guess_multipliers`)
         skips that draw. No draw starts after ``deadline`` (a
         ``time.perf_counter()`` value), when one is given.
@@ -763,19 +1021,19 @@ class SingleShooting:
                 guess = sample(rng)
             except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
                 continue
-            sol = self.solve(guess, **solve_options)
+            sol = self.solve(guess, method=method, tol=tol, options=options)
             if best is None or sol.residual_norm < best.residual_norm:
                 best = sol
             if sol.success:
                 break
         return best, tries
 
-    def _max_violation(self, v):
+    def _max_violation(self, v: NDArray[np.float64]) -> float:
         if not self.kernels.N_CONSTRAINTS:
             return 0.0
         return float(np.max(self.constraint_violation(v)))
 
-    def constraint_violation(self, v, n_points=2001):
+    def constraint_violation(self, v: NDArray[np.float64], n_points: int = 2001) -> NDArray[np.float64]:
         """Per path constraint, the largest ``max(0, g)`` along the extremal at ``v``.
 
         Samples the dense output at ``n_points`` times, plus the midpoints of
@@ -785,7 +1043,8 @@ class SingleShooting:
         if not k.N_CONSTRAINTS:
             return np.zeros(0)
         x0, lam0, _, tf = self.unpack(v)
-        opts = {key: val for key, val in self.options.items() if key != "terminate"}
+        opts = IntegrationOptions(**self.options)
+        opts.pop("terminate", None)
         tr = k.trajectory(self.t0, np.concatenate([x0, lam0]), tf, self.params,
                           n_points=n_points, **opts)
         ts = np.concatenate([[self.t0], tr["constraint_times"], [tf]])
@@ -795,15 +1054,44 @@ class SingleShooting:
         g = np.vstack([tr["g"], extra])
         return np.maximum(g.max(axis=0), 0.0)
 
-    def trajectory(self, v, **kwargs):
-        """The extremal at ``v``, sampled; see ``Kernels.trajectory``. It integrates with
-        this shooting's options (method, tolerances, switch handling) unless ``kwargs``
-        say otherwise: at the kernels' looser defaults a bang-bang extremal whose
-        switching function nearly grazes zero gained a switch and missed its target
-        (a minimum-fuel orbit raise, by 0.018 in ``p``)."""
+    @overload
+    def trajectory(
+        self: "MultiArcShooting", v: NDArray[np.float64], n_points: int | None = None, *,
+        rtol: float | None = None, atol: float | None = None,
+    ) -> ArcTrajectory: ...
+
+    @overload
+    def trajectory(
+        self, v: NDArray[np.float64], n_points: int | None = None, *,
+        rtol: float | None = None, atol: float | None = None,
+    ) -> "Trajectory": ...
+
+    def trajectory(
+        self, v: NDArray[np.float64], n_points: int | None = None, *,
+        rtol: float | None = None, atol: float | None = None,
+    ) -> "Trajectory | ArcTrajectory":
+        """The extremal at ``v``, sampled at ``n_points`` times (201 by default); see
+        ``Kernels.trajectory``. It integrates with this shooting's options (method,
+        tolerances, switch handling) unless ``rtol`` or ``atol`` say otherwise: at the
+        kernels' looser defaults a bang-bang extremal whose switching function nearly
+        grazes zero gained a switch and missed its target (a minimum-fuel orbit raise, by
+        0.018 in ``p``).
+
+        A :class:`MultiArcShooting` samples every arc instead (401 points by default;
+        :meth:`MultiArcShooting._sampled`), at its own tolerances."""
+        if isinstance(self, MultiArcShooting):
+            if rtol is not None or atol is not None:
+                raise ValueError("a multi-arc trajectory is sampled at the shooting's own tolerances")
+            return self._sampled(v, 401 if n_points is None else n_points)
+        n_points = 201 if n_points is None else n_points
         x0, lam0, _, tf = self.unpack(v)
+        options = IntegrationOptions(**self.options)
+        if rtol is not None:
+            options["rtol"] = rtol
+        if atol is not None:
+            options["atol"] = atol
         return self.kernels.trajectory(self.t0, np.concatenate([x0, lam0]), tf, self.params,
-                                       **{**self.options, **kwargs})
+                                       n_points=n_points, **options)
 
 
 class MultiArcShooting(SingleShooting):
@@ -901,7 +1189,7 @@ class MultiArcShooting(SingleShooting):
     so the smoothed ``v`` is a starting point for the bang-bang one.
     """
 
-    _SIZES = {"touch": 2, "singular": 2, "singular_joined": 1, "switch": 1}
+    _SIZES: ClassVar[dict[str, int]] = {"touch": 2, "singular": 2, "singular_joined": 1, "switch": 1}
 
     #: Junction rows of order-1 arcs from the limit's rate (Lemma J): ``dg/dt = 0``
     #: under the arriving control at an entry and the departing control at an exit.
@@ -934,9 +1222,22 @@ class MultiArcShooting(SingleShooting):
     #: problem is certified for it (rule R23, Lemma T; ``closed_form.py``).
     closed_free_default = True
 
-    def __init__(self, kernels, params=(), arcs=(), *, x0=None, method="DOP853", rtol=1e-12,
-                 atol=1e-12, max_nfev=200000, junctions="auto", open_end=False, nodes=1,
-                 order1_touches=None):
+    def __init__(
+        self,
+        kernels: "Kernels",
+        params: ArrayLike = (),
+        arcs: Sequence[ArcEntry] = (),
+        *,
+        x0: ArrayLike | None = None,
+        method: "MethodName" = "DOP853",
+        rtol: float = 1e-12,
+        atol: float = 1e-12,
+        max_nfev: int = 200000,
+        junctions: str = "auto",
+        open_end: bool = False,
+        nodes: int = 1,
+        order1_touches: bool | None = None,
+    ) -> None:
         super().__init__(kernels, params, x0=x0, method=method, rtol=rtol, atol=atol,
                          n_interior=0)
         if order1_touches is None:
@@ -962,8 +1263,12 @@ class MultiArcShooting(SingleShooting):
         self._chains = _chains_of(kernels) if self.closed_free else None
         k = kernels
         self.entries = tuple(arcs)
-        self.arcs = []
-        self.events = []                 # ("in" | "out" | "touch" | "legacy", arc index)
+        #: Per arc ``(kind, limit or switching function, the limit's order)`` (order 0 for
+        #: a singular arc or a switch), and its held sides (``held_sides``: a singular arc's
+        #: bound before and after it, 1 for the upper; empty for the others).
+        self.arcs: list[tuple[str, int, int]] = []
+        self.held_sides: list[tuple[int, ...]] = []
+        self.events: list[tuple[str, int]] = []   # ("in" | "out" | "touch" | "legacy", arc index)
         open_arcs = {}                   # constraint -> index of its arc entered, not yet left
         self._started = set()            # arcs ridden from t0: no entry, no jump
         sides = {}                       # singular control -> [(before, after)] in order
@@ -983,6 +1288,7 @@ class MultiArcShooting(SingleShooting):
                 self._started.add(len(self.arcs))
                 open_arcs[c] = len(self.arcs)
                 self.arcs.append(("boundary", c, k.CONSTRAINT_ORDERS[c]))
+                self.held_sides.append(())
                 continue
             if kind in ("enter", "exit"):
                 if rest:
@@ -999,6 +1305,7 @@ class MultiArcShooting(SingleShooting):
                     open_arcs[c] = len(self.arcs)
                     self.events.append(("in", len(self.arcs)))
                     self.arcs.append(("boundary", c, k.CONSTRAINT_ORDERS[c]))
+                    self.held_sides.append(())
                 else:
                     if c not in open_arcs:
                         raise ValueError(f"{k.CONSTRAINT_NAMES[c]!r} is left without being entered")
@@ -1022,6 +1329,7 @@ class MultiArcShooting(SingleShooting):
                 else:
                     self.events.append(("touch", len(self.arcs)))
                 self.arcs.append((kind, int(c), q))
+                self.held_sides.append(())
             elif kind in ("singular", "switch"):
                 c = self._switching_index(c)
                 joined = kind == "singular" and len(rest) == 3 and rest[2] == "joined"
@@ -1042,7 +1350,8 @@ class MultiArcShooting(SingleShooting):
                 elif rest:
                     raise ValueError("a switch entry is ('switch', control)")
                 self.events.append(("legacy", len(self.arcs)))
-                self.arcs.append((kind, c, tuple(int(r == "upper") for r in rest)))
+                self.arcs.append((kind, c, 0))
+                self.held_sides.append(tuple(int(r == "upper") for r in rest))
             else:
                 raise ValueError("arc kind must be 'boundary', 'touch', 'singular', 'switch', "
                                  f"'enter' or 'exit', got {kind!r}")
@@ -1074,7 +1383,7 @@ class MultiArcShooting(SingleShooting):
                     flag = 1 - flag
             self.frozen[c] = flag
         flags = dict(self.frozen)
-        for kind, c, extra in self.arcs:
+        for (kind, c, _), extra in zip(self.arcs, self.held_sides, strict=True):
             if kind == "switch":
                 if c not in flags:
                     raise ValueError(f"switch entries are for controls with a singular arc; "
@@ -1089,7 +1398,7 @@ class MultiArcShooting(SingleShooting):
         self.n_base = self.n_unknowns
         self._arc_slices = []
         off = self.n_base
-        for i, (kind, c, q) in enumerate(self.arcs):
+        for i, (kind, _c, q) in enumerate(self.arcs):
             if kind == "boundary" and i in self._started:
                 size = 0 if i in self._open else 1   # only the exit, if it has one
             else:
@@ -1105,15 +1414,15 @@ class MultiArcShooting(SingleShooting):
         off += self.n_nodes * 2 * k.N_STATES
         self.n_unknowns = off
         self._filling = None             # a list while with_nodes reads a forward sweep
-        self.options = dict(method=method, rtol=rtol, atol=atol)
+        self.options: IntegrationOptions = {"method": method, "rtol": rtol, "atol": atol}
         self.max_nfev = int(max_nfev)
         #: A cap of its own on a boundary arc's right-hand-side evaluations (None: as
         #: ``max_nfev``). A riding that cannot hold its limits runs away with ever shorter
         #: steps, and only the cap ends it.
-        self.boundary_max_nfev = None
+        self.boundary_max_nfev: int | None = None
         #: The same with the STM (None: as ``boundary_max_nfev``). Integrating the STM is
         #: the dear part, and its steps are those of the motion.
-        self.boundary_stm_max_nfev = None
+        self.boundary_stm_max_nfev: int | None = None
         #: Events whose time row is a tie to the next event instead (rule R39): indices
         #: into :attr:`events`. Two limits that hand over at one instant (one leaves
         #: where the other enters) share their junction; the tied event's own row
@@ -1123,29 +1432,30 @@ class MultiArcShooting(SingleShooting):
         #: Fixed initial states whose derivative the Jacobian also carries, as extra
         #: columns after the unknowns' (the STM has them: no integration). Empty for
         #: a solve, whose Jacobian is square.
-        self.start_columns = ()
+        self.start_columns: tuple[int, ...] = ()
         #: The parameters' columns in the Jacobian (MultiArcShooting.parameter_jacobian):
         #: dz/dp carried after the unknowns' and the start's columns, from index
         #: ``_param_offset``; off for a solve.
         self.param_columns = False
         self._param_offset = None
 
-    def _switching_index(self, c):
+    def _switching_index(self, c: str | int) -> int:
         k = self.kernels
         if isinstance(c, str):
             names = [sw.control.name for sw in k.system.switching_functions]
             if c not in names:
                 raise ValueError(f"{c!r} is not a bang-bang control (those are {names})")
-            c = names.index(c)
-        c = int(c)
-        if not 0 <= c < k.N_SWITCHING:
-            raise ValueError(f"switching function index {c} out of range ({k.N_SWITCHING})")
-        return c
+            index = names.index(c)
+        else:
+            index = int(c)
+        if not 0 <= index < k.N_SWITCHING:
+            raise ValueError(f"switching function index {index} out of range ({k.N_SWITCHING})")
+        return index
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         k = self.kernels
 
-        def name(kind, c):
+        def name(kind: str, c: int) -> str:
             if kind in ("boundary", "touch"):
                 return k.CONSTRAINT_NAMES[c]
             return k.system.switching_functions[c].control.name
@@ -1157,15 +1467,17 @@ class MultiArcShooting(SingleShooting):
 
     # -- unknowns -----------------------------------------------------------
 
-    def pack_arcs(self, base, arc_values):
+    def pack_arcs(
+        self, base: ArrayLike, arc_values: Sequence[ArrayLike],
+    ) -> NDArray[np.float64]:
         """``v`` from :class:`SingleShooting` unknowns ``base`` and, per arc,
         ``(t_in, t_out, pi)`` for a boundary arc, ``(t_c, nu)`` for a touch,
         ``(t_in, t_out)`` for a singular arc, ``t_out`` for a joined one or
         ``t_s`` for a switch."""
         parts = [np.asarray(base, dtype=float).reshape(-1)[:self.n_base]]
-        for i, ((kind, c, q), val) in enumerate(zip(self.arcs, arc_values, strict=True)):
+        for i, ((kind, _c, q), val) in enumerate(zip(self.arcs, arc_values, strict=True)):
             if kind == "boundary":
-                t_in, t_out, pi = val
+                t_in, t_out, pi = val if isinstance(val, Sequence) else np.asarray(val, dtype=float)
                 pi = np.asarray(pi, dtype=float).reshape(-1)
                 if pi.shape != (q,):
                     raise ValueError(f"pi must have {q} entries for an order-{q} constraint")
@@ -1178,7 +1490,7 @@ class MultiArcShooting(SingleShooting):
                 parts.append(np.asarray(val, dtype=float).reshape(self._SIZES[kind]))
         return np.concatenate(parts)
 
-    def with_nodes(self, v, z_nodes=None):
+    def with_nodes(self, v: NDArray[np.float64], z_nodes: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
         """``v`` (from :meth:`pack_arcs`, or with nodes already) with the node unknowns set.
 
         ``z_nodes`` is ``(n_nodes, 2 n)``, in time order; by default each node
@@ -1197,16 +1509,16 @@ class MultiArcShooting(SingleShooting):
         full[self.n_arcs_end:] = np.asarray(z_nodes, dtype=float).reshape(-1)
         return full
 
-    def nodes_of(self, v):
+    def nodes_of(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
         """The node values ``(n_nodes, 2 n)`` in ``v``."""
         return np.asarray(v, dtype=float)[self.n_arcs_end:].reshape(self.n_nodes, -1)
 
-    def unpack_arcs(self, v):
+    def unpack_arcs(self, v: ArrayLike) -> list[UnpackedArc]:
         """Per arc, ``(t_in, t_out, pi)``, ``(t_c, nu)``, ``(t_in, t_out)``, or
         ``t_out`` (joined singular) or ``t_s`` (switch)."""
         v = np.asarray(v, dtype=float).reshape(-1)
-        out = []
-        for i, ((kind, _, _), sl) in enumerate(zip(self.arcs, self._arc_slices)):
+        out: list[UnpackedArc] = []
+        for i, ((kind, _, _), sl) in enumerate(zip(self.arcs, self._arc_slices, strict=True)):
             w = v[sl]
             if kind == "boundary" and i in self._started:
                 out.append((self.t0, np.nan if i in self._open else w[0], np.zeros(self.arcs[i][2])))
@@ -1222,7 +1534,7 @@ class MultiArcShooting(SingleShooting):
 
     # -- the system ---------------------------------------------------------
 
-    def _free_arc(self, t, z, flags):
+    def _free_arc(self, t: float, z: NDArray[np.float64], flags: Mapping[int, int]) -> NDArray[np.intc] | None:
         """The mode flags at the start of a free arc: from the signs of the
         mode functions, with the controls that have singular arcs at ``flags``."""
         k = self.kernels
@@ -1233,19 +1545,25 @@ class MultiArcShooting(SingleShooting):
             arc[c] = flag
         return arc
 
-    def _free_hamiltonian(self, t, z, flags, grad=True):
-        """``(H, dH/dt, dH/dz)`` on a free arc, with the held controls at their bounds.
+    def _free_hamiltonian(
+        self, t: float, z: NDArray[np.float64], flags: Mapping[int, int], grad: bool = True,
+    ) -> tuple[float, float, NDArray[np.float64]]:
+        """``(H, dH/dt, dH/dz)`` on a free arc, with the held controls at their bounds
+        (without ``grad``, zero derivatives: not computed).
 
         ``H`` is linear in a bang-bang control ``u`` with coefficient ``S``,
         so ``H(u_held) = H(u*) + S (u_held - u*)``, and the law ``u*`` and
         the bounds are piecewise constant in ``z``."""
         k, p = self.kernels, self.params
-        H = k.hamiltonian(t, z, p)
-        Ht, Hz = k.hamiltonian_gradient(t, z, p) if grad else (None, None)
+        ham = k.hamiltonian(t, z, p)
+        h_t, h_z = k.hamiltonian_gradient(t, z, p) if grad else (0.0, np.zeros(k.N_Z))
         if not flags:
-            return H, Ht, Hz
-        S = k.switching(t, z, p)
-        St, Sz, _ = k.switching_gradient(t, z, p) if grad else (None, None, None)
+            return ham, h_t, h_z
+        s = k.switching(t, z, p)
+        if grad:
+            st, sz, _ = k.switching_gradient(t, z, p)
+        else:
+            st, sz = np.zeros(k.N_SWITCHING), np.zeros((k.N_SWITCHING, k.N_Z))
         u = k.control(t, z, p)
         lo, hi = k.control_bounds(t, z, p)
         controls = list(k.system.controls)
@@ -1253,17 +1571,17 @@ class MultiArcShooting(SingleShooting):
             j = controls.index(k.system.switching_functions[c].control)
             du = (hi[j] if flag else lo[j]) - u[j]
             if du:
-                H = H + S[c] * du
+                ham = ham + s[c] * du
                 if grad:
-                    Ht = Ht + St[c] * du
-                    Hz = Hz + Sz[c] * du
-        return H, Ht, Hz
+                    h_t = h_t + st[c] * du
+                    h_z = h_z + sz[c] * du
+        return ham, h_t, h_z
 
     #: Rule R60 (Lemma T''): boundary arcs whose limits all bound one chain state each
     #: are integrated in closed form (needs the closed-form free arcs, R23).
     pinned_riding = False
 
-    def _pins_of(self, c):
+    def _pins_of(self, c: int) -> tuple[int, ...] | None:
         """The chains pinned by riding arc ``c`` (Lemma T''), or None if the arc is not
         of that kind or R60 is off."""
         if not self.pinned_riding or self._chains is None or not self._chains.pinned_of:
@@ -1272,10 +1590,24 @@ class MultiArcShooting(SingleShooting):
         if c not in cache:
             of = self._chains.pinned_of
             pins = [of[cc] for cc in self.kernels.arc_constraints(c)]
-            cache[c] = None if any(j is None for j in pins) else tuple(sorted(set(pins)))
+            known = [j for j in pins if j is not None]
+            cache[c] = None if len(known) != len(pins) else tuple(sorted(set(known)))
         return cache[c]
 
-    def _segment(self, kind, c, ta, dta, z, D, tb, dtb, jac, cost=False, flags=None):
+    def _segment(
+        self,
+        kind: str | None,
+        c: int | None,
+        ta: float,
+        dta: NDArray[np.float64],
+        z: NDArray[np.float64],
+        d: NDArray[np.float64],
+        tb: float,
+        dtb: NDArray[np.float64],
+        jac: bool,
+        cost: bool = False,
+        flags: Mapping[int, int] | None = None,
+    ) -> "tuple[Propagation, NDArray[np.float64]]":
         """Propagate a free (``kind is None``), boundary or singular arc; chain ``D = dz/dv``."""
         k, p = self.kernels, self.params
         if tb == ta:
@@ -1283,71 +1615,72 @@ class MultiArcShooting(SingleShooting):
             # the flow over no time is the identity, and its derivatives in the end
             # times are +-F there, the limit of the positive widths.
             if kind is None:
-                F = (self._chains.rhs(z, p) if self._chains is not None and not flags
+                f = (self._chains.rhs(z, p) if self._chains is not None and not flags
                      else k.rhs_arc(ta, z, p, self._free_arc(ta, z, flags or {})
                                     if k.N_MODES else None))
-            elif kind == "boundary":
-                F = k.boundary_rhs(c, ta, z, p)
             else:
-                F = k.singular_rhs(c, ta, z, p)
-            F = np.asarray(F, dtype=float)
-            r = {"t": ta, "z": np.array(z, dtype=float), "stm": np.eye(len(z)) if jac else None,
-                 "cost": 0.0 if cost else None, "dz_dt1": F, "nfev": 0, "status": 0,
-                 "arc0": self._free_arc(ta, z, flags or {}) if kind is None else None}
+                assert c is not None, "a boundary or singular arc names its limit or switch"
+                f = k.boundary_rhs(c, ta, z, p) if kind == "boundary" else k.singular_rhs(c, ta, z, p)
+            r: Propagation = {
+                "t": ta, "z": np.array(z, dtype=float), "stm": np.eye(len(z)) if jac else None,
+                "cost": 0.0 if cost else None, "dz_dt1": f, "nfev": 0, "status": 0, "dz_dp": None}
             if jac:
-                D = D + np.outer(F, dtb - dta)
-            return r, D
+                d = d + np.outer(f, dtb - dta)
+            return r, d
         if not tb > ta and not (self.backward_segments and tb < ta):
             raise ShootingError(f"arc times out of order: {ta} then {tb}", "negative_width")
         with_p = bool(jac and self.param_columns)
         if with_p and kind not in (None, "boundary"):
             raise ShootingError("no parameter sensitivities on a singular arc", "other")
-        tolerance = {"stm_rtol": self.jacobian_rtol} if jac else {}
+        tolerance: StmOptions = {"stm_rtol": self.jacobian_rtol} if jac else {}
         if with_p:
             tolerance["param_sensitivity"] = True
+        pins = self._pins_of(c) if kind == "boundary" and c is not None and not with_p else None
         try:
             if kind is None and self._chains is not None and not flags and not with_p:
                 r = self._chains.propagate(ta, z, tb, p, stm=jac, cost=cost)
-                Fa = self._chains.rhs(z, p)
+                fa = self._chains.rhs(z, p)
             elif kind is None:
-                arc = self._free_arc(ta, z, flags)
-                r = k.propagate(ta, z, tb, p, stm=jac, cost=cost, constraint_events=False,
-                                arc=arc, frozen=sorted(flags), max_nfev=self.max_nfev,
-                                **tolerance, **self.options)
-                Fa = k.rhs_arc(ta, z, p, r["arc0"] if k.N_MODES else None)
-            elif kind == "boundary" and self._pins_of(c) is not None and not with_p:
+                arc = self._free_arc(ta, z, flags or {})
+                free = IntegrationOptions(**self.options)
+                free["constraint_events"] = False         # the arcs are given
+                r = k.propagate(ta, z, tb, p, stm=jac, cost=cost, arc=arc, frozen=sorted(flags or {}),
+                                max_nfev=self.max_nfev, **tolerance, **free)
+                fa = k.rhs_arc(ta, z, p, r["arc0"] if k.N_MODES else None)
+            elif pins is not None and self._chains is not None:
                 # Rule R60 (Lemma T''): every limit ridden bounds one chain state, so the
                 # arc is the closed-form free flow with those chains' controls at 0.
-                pins = self._pins_of(c)
                 r = self._chains.propagate(ta, z, tb, p, stm=jac, cost=cost, pinned=pins)
-                Fa = self._chains.rhs(z, p, pins)
+                fa = self._chains.rhs(z, p, pins)
             elif kind == "boundary":
+                assert c is not None, "a boundary arc names its limit set"
                 cap = ((self.boundary_stm_max_nfev if jac else None) or self.boundary_max_nfev
                        or self.max_nfev)
-                extra = ({"tangent_rtol": self.tangent_rtol}
+                extra: HeldOptions = ({"tangent_rtol": self.tangent_rtol}
                          if jac and self.tangent_rtol is not None and not with_p else {})
                 if self.held_events and self.held_interior:
                     extra["held_interior"] = int(self.held_interior)
                 r = k.propagate_boundary(c, ta, z, tb, p, stm=jac, cost=cost, max_nfev=cap,
                                          held_events=self.held_events,
-                                         **tolerance, **extra, **self.options)
-                Fa = k.boundary_rhs(c, ta, z, p)
+                                         **tolerance, **extra, **self.integrator)
+                fa = k.boundary_rhs(c, ta, z, p)
             else:
+                assert c is not None, "a singular arc names its switch"
                 r = k.propagate_singular(c, ta, z, tb, p, stm=jac, cost=cost,
-                                         max_nfev=self.max_nfev, **self.options)
-                Fa = k.singular_rhs(c, ta, z, p)
+                                         max_nfev=self.max_nfev, **self.integrator)
+                fa = k.singular_rhs(c, ta, z, p)
         except RuntimeError as exc:
-            if kind == "boundary" and self._find_edges:
+            if kind == "boundary" and c is not None and self._find_edges:
                 edge = self._riding_edge(c, ta, z, tb)
                 if edge is not None:
-                    raise EdgeReached(f"riding failed past {edge} on [{ta}, {tb}]: {exc}",
-                                      edge, ta, tb) from exc
+                    raise EdgeReachedError(f"riding failed past {edge} on [{ta}, {tb}]: {exc}",
+                                           edge, ta, tb) from exc
             if kind == "boundary" and tb < ta and self.backward_fallback:
                 # Rule R10b: a negative-width arc is no answer, so its residual only has
                 # to be continuous for Newton to step back. Riding backward is the
                 # smooth extension (Lemma E) where riding exists; where it does not,
                 # the free law from the same state agrees with it at zero width.
-                return self._segment(None, None, ta, dta, z, D, tb, dtb, jac, cost, flags or {})
+                return self._segment(None, None, ta, dta, z, d, tb, dtb, jac, cost, flags or {})
             failure = {None: "free_failed", "boundary": "riding_failed"}.get(kind, "singular_failed")
             if tb < ta:
                 failure += " backward"
@@ -1357,14 +1690,15 @@ class MultiArcShooting(SingleShooting):
                                 {None: "free_failed", "boundary": "riding_failed"}.get(
                                     kind, "singular_failed"))
         if jac:
-            Phi = r["stm"]
-            D = Phi @ D + np.outer(r["dz_dt1"], dtb) - np.outer(Phi @ Fa, dta)
+            phi = r["stm"]
+            assert phi is not None, "an STM is asked for with jac"
+            d = phi @ d + np.outer(r["dz_dt1"], dtb) - np.outer(phi @ fa, dta)
             if with_p:
                 # Lemma RP (and Psi on a free arc): the parameters' own part of the flow.
-                D[:, self._param_offset:] += np.asarray(r["dz_dp"], dtype=float)
-        return r, D
+                d[:, self._param_offset:] += np.asarray(r["dz_dp"], dtype=float)
+        return r, d
 
-    def event_times(self, v):
+    def event_times(self, v: NDArray[np.float64]) -> list[float]:
         """The junction times of ``v`` in the order of ``self.events``."""
         v = np.asarray(v, dtype=float)
         out = []
@@ -1374,16 +1708,16 @@ class MultiArcShooting(SingleShooting):
             out.append(float(w[at]))
         return out
 
-    def in_order(self, v, tol=0.0):
+    def in_order(self, v: NDArray[np.float64], tol: float = 0.0) -> bool:
         """Whether ``v``'s junctions come in the order of the structure (with
         :attr:`backward_segments` the residual is defined either way), up to ``tol``
         of ``T``: junctions closer than that are coincident, in either order."""
-        x0, lam0, nu, tf = self.unpack(v)
+        _x0, _lam0, _nu, tf = self.unpack(v)
         times = [self.t0, *self.event_times(v), tf]
         slack = tol * (tf - self.t0)
-        return all(b >= a - slack for a, b in zip(times, times[1:]))
+        return all(b >= a - slack for a, b in pairwise(times))
 
-    def _arc_id(self, active):
+    def _arc_id(self, active: AbstractSet[int]) -> int | None:
         """The kernels' arc id for the set of constraints ``active`` (None: free)."""
         if not active:
             return None
@@ -1391,7 +1725,7 @@ class MultiArcShooting(SingleShooting):
             return next(iter(active))
         return self.kernels.boundary_set(sorted(active))
 
-    def _riding_edge(self, c, ta, z, tb, rounds=30):
+    def _riding_edge(self, c: int, ta: float, z: NDArray[np.float64], tb: float, rounds: int = 30) -> float | None:
         """The last time in ``[ta, tb]`` to which riding ``c`` from ``(ta, z)`` propagates
         (by bisection), or None if it fails at once."""
         k, p = self.kernels, self.params
@@ -1401,7 +1735,7 @@ class MultiArcShooting(SingleShooting):
             mid = 0.5 * (lo + hi)
             try:
                 k.propagate_boundary(c, ta, z, mid, p, max_nfev=self.boundary_max_nfev or self.max_nfev,
-                                     **self.options)
+                                     **self.integrator)
                 lo = mid
             except RuntimeError:
                 hi = mid
@@ -1409,7 +1743,7 @@ class MultiArcShooting(SingleShooting):
                 break
         return lo if lo > ta else None
 
-    def pull_in_exits(self, v, max_rounds=6):
+    def pull_in_exits(self, v: NDArray[np.float64], max_rounds: int = 6) -> NDArray[np.float64] | None:
         """``v`` with boundary arcs' exits moved back to where their riding stops being
         feasible, or None if nothing moved or it still does not propagate.
 
@@ -1424,10 +1758,10 @@ class MultiArcShooting(SingleShooting):
                 try:
                     self.residual(v)
                     return v if moved else None
-                except EdgeReached as e:
+                except EdgeReachedError as e:
                     span = max(1.0, abs(e.tb))
                     hit = None
-                    for i, ((kind, _, _), sl) in enumerate(zip(self.arcs, self._arc_slices)):
+                    for i, ((kind, _, _), sl) in enumerate(zip(self.arcs, self._arc_slices, strict=True)):
                         if kind != "boundary" or i in self._open:
                             continue
                         at = sl.start if i in self._started else sl.start + 1
@@ -1444,7 +1778,9 @@ class MultiArcShooting(SingleShooting):
         finally:
             self._find_edges = False
 
-    def _rate_row_here(self, kind, q, ride_id, c, t, z):
+    def _rate_row_here(
+        self, kind: str, q: int, ride_id: int | None, c: int, t: float, z: NDArray[np.float64],
+    ) -> bool:
         """Rule R7: whether a junction of order-1 limit ``c`` takes the rate row
         ``dg/dt = 0`` under the control off the arc. Lemma J makes that row necessary at
         every such junction, but under a free law clipped at a bound it is flat in the
@@ -1458,13 +1794,13 @@ class MultiArcShooting(SingleShooting):
             return False
         if self.junction_rows == "rate":
             return True
-        G = self._control_matrix()
-        if G is None:
+        g = self._control_matrix()
+        if g is None:
             return False
         # In C: a = G^T dN_c/dx moves dg/dt; every such control must hold a bound.
-        return self.kernels.rate_corner(ride_id, c, t, z, self.params, G)
+        return self.kernels.rate_corner(ride_id, c, t, z, self.params, g)
 
-    def _multiplier_row_here(self, kind, q):
+    def _multiplier_row_here(self, kind: str, q: int) -> bool:
         """Rule R7, off the corner: whether an order-1 junction takes a multiplier row
         (``mu = 0`` at an exit, ``mu = pi`` at an entry) in place of ``H`` continuity.
         Under C2 these hold at every junction where the riding control is not at the
@@ -1484,7 +1820,10 @@ class MultiArcShooting(SingleShooting):
             return False
         return q == 1 or (q == 2 and self.order2_rows)
 
-    def _control_matrix(self):
+    #: ``df/du`` at the parameters (None where it is not constant), set on first use.
+    _G: NDArray[np.float64] | None
+
+    def _control_matrix(self) -> NDArray[np.float64] | None:
         """``df/du``, constant by certificate C1, or None if it is not."""
         if not hasattr(self, "_G"):
             # The symbolic work is done once per kernels, not once per structure tried.
@@ -1492,11 +1831,11 @@ class MultiArcShooting(SingleShooting):
             if not hasattr(k, "_control_matrix_fn"):
                 import sympy as sp
                 prob = k.system.problem
-                G = sp.Matrix(prob.dynamics).jacobian(list(prob.controls))
-                if any(e.free_symbols & (set(prob.states) | set(prob.controls)) for e in G):
+                g = sp.Matrix(prob.dynamics).jacobian(list(prob.controls))
+                if any(e.free_symbols & (set(prob.states) | set(prob.controls)) for e in g):
                     k._control_matrix_fn = None
                 else:
-                    k._control_matrix_fn = (sp.lambdify(list(k.system.params), G, "numpy"), G.shape)
+                    k._control_matrix_fn = (sp.lambdify(list(k.system.params), g, "numpy"), g.shape)
             if k._control_matrix_fn is None:
                 self._G = None
             else:
@@ -1505,10 +1844,10 @@ class MultiArcShooting(SingleShooting):
                                                .reshape(shape))
         return self._G
 
-    def _regular_junction(self, kind, q, side, t, z):
+    def _regular_junction(self, kind: str, q: int, side: int | None, t: float, z: NDArray[np.float64]) -> bool:
         """Whether a boundary arc's junction drops ``H`` continuity: an order-1
         limit when ``H`` is regular (strictly convex, or convex with clipped
-        controls: no bang-bang) and the controls on the free side, ``side``,
+        controls: no bang-bang) and the controls on the free side, ``side`` (its arc id),
         are strictly inside their bounds at ``(t, z)``. There the control and
         the costates are continuous (Jacobson, Lele & Speyer 1971): the state
         arrives tangentially, so ``dg/dt = 0`` at the entry, and ``mu``
@@ -1525,78 +1864,80 @@ class MultiArcShooting(SingleShooting):
             return True
         return k.interior_controls(side, t, z, p)
 
-    def _rate_of(self, c, arc_id, t, z, flags, grad=True):
+    def _rate_of(
+        self, c: int, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int], grad: bool = True,
+    ) -> tuple[float, float, NDArray[np.float64]]:
         """``(dg_c/dt, its t-derivative, its z-gradient)`` along the free arc
         (``arc_id`` None) or a boundary arc, for a time-invariant limit. Without
-        ``grad`` (a residual alone) the derivatives are None."""
+        ``grad`` (a residual alone) the derivatives are zero (not computed)."""
         k, p = self.kernels, self.params
         n = k.N_STATES
-        if grad:
-            _, Nx, Nxx, Nxt = k.tangency_gradient(c, t, z, p)
-        else:
-            _, Nx = k.tangency_first(c, t, z, p)
-
-        def flow(tt):
-            if arc_id is None:
-                arc = self._free_arc(tt, z, flags)
-                return k.rhs_arc(tt, z, p, arc) if k.N_MODES else k.rhs(tt, z, p)
-            return k.boundary_rhs(arc_id, tt, z, p)
-
-        F = flow(t)
-        if not grad:
-            return float(Nx[0] @ F[:n]), None, None
         if arc_id is None:
-            A = (k.jacobian(t, z, p, arc=self._free_arc(t, z, flags)) if k.N_MODES
+            f = k.rhs_arc(t, z, p, self._free_arc(t, z, flags)) if k.N_MODES else k.rhs(t, z, p)
+        else:
+            f = k.boundary_rhs(arc_id, t, z, p)
+        if not grad:
+            _, n_x = k.tangency_first(c, t, z, p)
+            return float(n_x[0] @ f[:n]), 0.0, np.zeros(k.N_Z)
+        _, n_x, n_xx, n_xt = k.tangency_gradient(c, t, z, p)
+        if arc_id is None:
+            a = (k.jacobian(t, z, p, arc=self._free_arc(t, z, flags)) if k.N_MODES
                  else k.jacobian(t, z, p))
         else:
-            A = k.boundary_jacobian(arc_id, t, z, p)
-        gx = Nx[0]
-        val = float(gx @ F[:n])
-        gz = gx @ A[:n]
-        gz[:n] += Nxx[0] @ F[:n]
+            a = k.boundary_jacobian(arc_id, t, z, p)
+        gx = n_x[0]
+        val = float(gx @ f[:n])
+        gz = gx @ a[:n]
+        gz[:n] += n_xx[0] @ f[:n]
         # The t-derivative at fixed z, exact: N_xt F + N_x F_t, with F_t generated (zero
         # for an autonomous problem, as N_xt is for a time-invariant limit).
         if arc_id is None:
-            Ft = k.dfdt(t, z, p, self._free_arc(t, z, flags) if k.N_MODES else None)
+            ft = k.dfdt(t, z, p, self._free_arc(t, z, flags) if k.N_MODES else None)
         else:
-            Ft = k.boundary_dfdt(arc_id, t, z, p)
-        gt = float(np.asarray(Nxt, dtype=float)[0] @ F[:n] + gx @ np.asarray(Ft, dtype=float)[:n])
+            ft = k.boundary_dfdt(arc_id, t, z, p)
+        gt = float(np.asarray(n_xt, dtype=float)[0] @ f[:n] + gx @ np.asarray(ft, dtype=float)[:n])
         return val, gt, gz
 
-    def _multiplier_of(self, arc_id, c, t, z, grad=True):
+    def _multiplier_of(
+        self, arc_id: int, c: int, t: float, z: NDArray[np.float64], grad: bool = True,
+    ) -> tuple[float, float, NDArray[np.float64]]:
         """``(mu_c, dmu_c/dt, dmu_c/dz)`` of constraint ``c`` on arc ``arc_id``; without
-        ``grad`` the derivatives (a riding sensitivity solve) are None."""
+        ``grad`` the derivatives (a riding sensitivity solve) are zero (not computed)."""
         k, p = self.kernels, self.params
         mu = np.atleast_1d(k.boundary_multiplier(arc_id, t, z, p))
         i = list(k.arc_constraints(arc_id)).index(c)
         if not grad:
-            return float(mu[i]), None, None
-        Mt, Mz = k.boundary_multiplier_gradient(arc_id, t, z, p)
-        return float(mu[i]), float(Mt[i]), Mz[i]
+            return float(mu[i]), 0.0, np.zeros(k.N_Z)
+        mt, mz = k.boundary_multiplier_gradient(arc_id, t, z, p)
+        return float(mu[i]), float(mt[i]), mz[i]
 
-    def _rate_p(self, c, arc_id, t, z, flags):
+    def _rate_p(
+        self, c: int, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    ) -> NDArray[np.float64]:
         """``d/dp`` of ``dg_c/dt = N_x F`` at fixed ``(t, z)`` along the free arc (``arc_id``
         None) or a boundary arc: ``N_xp^T F + N_x F_p`` (NP,), from the generated kernels."""
         k, p = self.kernels, self.params
         n = k.N_STATES
-        _, Nx = k.tangency_first(c, t, z, p)
-        _, Nxp = k.tangency_pgradient(c, t, z, p)
+        _, n_x = k.tangency_first(c, t, z, p)
+        _, n_xp = k.tangency_pgradient(c, t, z, p)
         if arc_id is None:
             arc = self._free_arc(t, z, flags)
-            F = k.rhs_arc(t, z, p, arc) if k.N_MODES else k.rhs(t, z, p)
-            Fp = k.dfdp(t, z, p, arc)
+            f = k.rhs_arc(t, z, p, arc) if k.N_MODES else k.rhs(t, z, p)
+            fp = k.dfdp(t, z, p, arc)
         else:
-            F, Fp = k.boundary_rhs(arc_id, t, z, p), k.boundary_dfdp(arc_id, t, z, p)
-        F, Fp = np.asarray(F, dtype=float), np.asarray(Fp, dtype=float)
-        return Nxp[0].T @ F[:n] + np.asarray(Nx, dtype=float)[0] @ Fp[:n]
+            f, fp = k.boundary_rhs(arc_id, t, z, p), k.boundary_dfdp(arc_id, t, z, p)
+        f, fp = np.asarray(f, dtype=float), np.asarray(fp, dtype=float)
+        return n_xp[0].T @ f[:n] + np.asarray(n_x, dtype=float)[0] @ fp[:n]
 
-    def _multiplier_p(self, arc_id, c, t, z):
+    def _multiplier_p(self, arc_id: int, c: int, t: float, z: NDArray[np.float64]) -> NDArray[np.float64]:
         """``dmu_c/dp`` (NP,) on boundary arc ``arc_id`` at fixed ``(t, z)``."""
         k = self.kernels
         i = list(k.arc_constraints(arc_id)).index(c)
         return k.boundary_multiplier_pgradient(arc_id, t, z, self.params)[i]
 
-    def _hamiltonian_p(self, arc_id, t, z, flags):
+    def _hamiltonian_p(
+        self, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    ) -> NDArray[np.float64]:
         """``dH/dp`` (NP,) at fixed ``(t, z)`` on the free arc (``arc_id`` None) or a boundary
         arc, as :meth:`_set_hamiltonian` writes ``H``."""
         k = self.kernels
@@ -1607,7 +1948,9 @@ class MultiArcShooting(SingleShooting):
             return k.hamiltonian_pgradient(t, z, self.params)
         return k.hamiltonian_pgradient(t, z, self.params, boundary=arc_id)
 
-    def parameter_jacobian(self, v):
+    def parameter_jacobian(
+        self, v: ArrayLike,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
         """``(R(v), dR/dv, dR/dp)``, both exact: the parameters' columns carried through
         the evaluation with the unknowns' (Lemmas RP and PS: ``Psi`` on every segment, the
         jumps' ``N_xp``, each junction row's own parameter gradient, the boundary kernel's
@@ -1617,25 +1960,29 @@ class MultiArcShooting(SingleShooting):
         saved = self.param_columns
         self.param_columns = True
         try:
-            R, J, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
+            res, jac, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
         finally:
             self.param_columns = saved
             self._param_offset = None
         po = self.n_unknowns + len(self.start_columns)
-        return R, J[:, :self.n_unknowns], J[:, po:]
+        return res, jac[:, :self.n_unknowns], jac[:, po:]
 
-    def _set_hamiltonian(self, arc_id, t, z, flags, grad=True):
+    def _set_hamiltonian(
+        self, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int], grad: bool = True,
+    ) -> tuple[float, float, NDArray[np.float64]]:
         """``(H, dH/dt, dH/dz)`` on the free arc (``arc_id`` None) or a boundary arc;
-        without ``grad`` the derivatives are None."""
+        without ``grad`` the derivatives are zero (not computed)."""
         k, p = self.kernels, self.params
         if arc_id is None:
             return self._free_hamiltonian(t, z, flags, grad)
         if not grad:
-            return k.boundary_hamiltonian(arc_id, t, z, p), None, None
-        Ht, Hz = k.hamiltonian_gradient(t, z, p, boundary=arc_id)
-        return k.boundary_hamiltonian(arc_id, t, z, p), Ht, Hz
+            return k.boundary_hamiltonian(arc_id, t, z, p), 0.0, np.zeros(k.N_Z)
+        h_t, h_z = k.hamiltonian_gradient(t, z, p, boundary=arc_id)
+        return k.boundary_hamiltonian(arc_id, t, z, p), h_t, h_z
 
-    def _evaluate_events(self, v, jac, record=False):
+    def _evaluate_events(
+        self, v: NDArray[np.float64], jac: bool, record: bool = False,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
         """The residual over boundary arcs and touch points that may overlap.
 
         Between consecutive events the active limits are fixed and the
@@ -1650,56 +1997,66 @@ class MultiArcShooting(SingleShooting):
         # tf move with the parameters as their symbolic expressions say.
         with_p = bool(jac and self.param_columns)
         po = self.n_unknowns + len(self.start_columns)
-        NPc = k.N_PARAMS if with_p else 0
-        n, N = k.N_STATES, po + NPc
+        npc = k.N_PARAMS if with_p else 0
+        n, n_vec = k.N_STATES, po + npc
         self._param_offset = po if with_p else None
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         m = self.n_free
-        D0 = np.zeros((2 * n, N))
-        D0[self.free_states, np.arange(m)] = 1.0
-        D0[n + np.arange(n), m + np.arange(n)] = 1.0
+        d0 = np.zeros((2 * n, n_vec))
+        d0[self.free_states, np.arange(m)] = 1.0
+        d0[n + np.arange(n), m + np.arange(n)] = 1.0
         # The fixed start states differentiated too (columns after the unknowns).
-        D0[list(self.start_columns), self.n_unknowns + np.arange(len(self.start_columns))] = 1.0
+        d0[list(self.start_columns), self.n_unknowns + np.arange(len(self.start_columns))] = 1.0
+        # (no parameters' columns: their gradients are empty)
+        dx0p, t0p, tfp = k.start_gradients(p) if with_p else (np.zeros((n, 0)), np.zeros(0), np.zeros(0))
         if with_p:
-            dx0p, t0p, tfp = k.start_gradients(p)
             fixed = np.setdiff1d(np.arange(n), self.free_states)
             if not self._x0_given:           # a given start does not move with them
-                D0[fixed, po:] = dx0p[fixed]
+                d0[fixed, po:] = dx0p[fixed]
 
-        def pcol(vp):
+        def pcol(vp: NDArray[np.float64]) -> NDArray[np.float64]:
             """A row's explicit parameter part, as a full gradient row."""
-            e = np.zeros(N)
+            e = np.zeros(n_vec)
             if with_p:
                 e[po:] = vp
             return e
 
-        def unit(j):
-            e = np.zeros(N)
+        def unit(j: int) -> NDArray[np.float64]:
+            e = np.zeros(n_vec)
             e[j] = 1.0
             return e
 
         rows, grads, segments = [], [], []
         limit_rows = []                # (index in rows, c): the rows holding g_c (Lemma OF)
         starts = []                    # per segment: dz/dv at its start, dt/dv of its ends
-        dt0 = np.zeros(N)
+        dt0 = np.zeros(n_vec)
         if with_p:
             dt0[po:] = t0p
-        z, D, t, dt = z0, D0, self.t0, dt0
+        z, d, t, dt = z0, d0, self.t0, dt0
         flags = dict(self.frozen)
         active = {self.arcs[i][1] for i in self._started}
         node_index = [0]
 
-        def stretch(seg, aid, t, dt, z, D, t_end, d_end):
+        def stretch(
+            seg: str | None,
+            aid: int | None,
+            t: float,
+            dt: NDArray[np.float64],
+            z: NDArray[np.float64],
+            d: NDArray[np.float64],
+            t_end: float,
+            d_end: NDArray[np.float64],
+        ) -> "tuple[Propagation, NDArray[np.float64]]":
             """From ``(t, z)`` to ``t_end``, through the stretch's nodes."""
             ta, dta = t, dt
             for j in range(1, self.nodes):
                 frac = j / self.nodes
                 t_j, d_j = ta + frac * (t_end - ta), (1 - frac) * dta + frac * d_end
-                D_in = D
-                r, D = self._segment(seg, aid, t, dt, z, D, t_j, d_j, jac, record, flags)
+                d_in = d
+                r, d = self._segment(seg, aid, t, dt, z, d, t_j, d_j, jac, record, flags)
                 segments.append((seg, aid, t, t_j, z, dict(flags) if aid is None else None, r))
-                starts.append((D_in, dt, d_j))
+                starts.append((d_in, dt, d_j))
                 start = self.n_arcs_end + 2 * n * node_index[0]
                 node_index[0] += 1
                 if self._filling is not None:
@@ -1709,28 +2066,28 @@ class MultiArcShooting(SingleShooting):
                     z_next = v[start:start + 2 * n]
                     rows.extend(r["z"] - z_next)
                     if jac:
-                        G = D.copy()
-                        G[np.arange(2 * n), start + np.arange(2 * n)] -= 1.0
-                        grads.extend(G)
-                        D = np.zeros((2 * n, N))
-                        D[np.arange(2 * n), start + np.arange(2 * n)] = 1.0
+                        g_mat = d.copy()
+                        g_mat[np.arange(2 * n), start + np.arange(2 * n)] -= 1.0
+                        grads.extend(g_mat)
+                        d = np.zeros((2 * n, n_vec))
+                        d[np.arange(2 * n), start + np.arange(2 * n)] = 1.0
                     else:
                         grads.extend([None] * (2 * n))
                     z = z_next.copy()
                 t, dt = t_j, d_j
-            D_in = D
-            r, D = self._segment(seg, aid, t, dt, z, D, t_end, d_end, jac, record, flags)
+            d_in = d
+            r, d = self._segment(seg, aid, t, dt, z, d, t_end, d_end, jac, record, flags)
             segments.append((seg, aid, t, t_end, z, dict(flags) if aid is None else None, r))
-            starts.append((D_in, dt, d_end))
-            return r, D
+            starts.append((d_in, dt, d_end))
+            return r, d
 
-        def event_time(j):
+        def event_time(j: int) -> tuple[float, NDArray[np.float64]]:
             ev_j, i_j = self.events[j]
             sl_j = self._arc_slices[i_j]
             at_j = (0 if i_j in self._started else 1) if ev_j == "out" else 0
-            return v[sl_j][at_j], unit(sl_j.start + at_j)
+            return float(v[sl_j][at_j]), unit(sl_j.start + at_j)
 
-        def tie_row(j, t_ev, d_ev, back=False):
+        def tie_row(j: int, t_ev: float, d_ev: NDArray[np.float64], back: bool = False) -> None:
             # Rule R39: this event and the next (or, ``back``, the one before) are one
             # junction, a hair apart.
             # tie_gap (tf - t0): t0 and a fixed tf move with the parameters.
@@ -1766,7 +2123,7 @@ class MultiArcShooting(SingleShooting):
             aid = self._arc_id(active)
             seg = None if aid is None else "boundary"
             try:
-                r, D = stretch(seg, aid, t, dt, z, D, t_ev, d_ev)
+                r, d = stretch(seg, aid, t, dt, z, d, t_ev, d_ev)
             except ShootingError:
                 # Riding past the edge of the holdable set (Lemma I) has no control. Up
                 # to an exit there, R7's row is -margin under the corner control; past
@@ -1776,20 +2133,20 @@ class MultiArcShooting(SingleShooting):
                         and active == {c} and self.nodes == 1):
                     raise
                 if with_p:
-                    raise ShootingError("no parameter Jacobian past a riding edge", "other")
+                    raise ShootingError("no parameter Jacobian past a riding edge", "other") from None
                 t_e = self._riding_edge(c, t, z, t_ev)
                 if t_e is None:
                     raise
-                zero = np.zeros(N)
-                D_in = D
-                r1, D = self._segment("boundary", c, t, dt, z, D, t_e, zero, jac, record, flags)
+                zero = np.zeros(n_vec)
+                d_in = d
+                r1, d = self._segment("boundary", c, t, dt, z, d, t_e, zero, jac, record, flags)
                 segments.append(("boundary", c, t, t_e, z, None, r1))
-                starts.append((D_in, dt, zero))
-                D_in = D
-                r, D = self._segment(None, None, t_e, zero, r1["z"], D, t_ev, d_ev, jac, record,
+                starts.append((d_in, dt, zero))
+                d_in = d
+                r, d = self._segment(None, None, t_e, zero, r1["z"], d, t_ev, d_ev, jac, record,
                                      flags)
                 segments.append((None, None, t_e, t_ev, r1["z"], dict(flags), r))
-                starts.append((D_in, zero, d_ev))
+                starts.append((d_in, zero, d_ev))
             z = r["z"]
             t, dt = t_ev, d_ev
             if ev == "out":
@@ -1810,7 +2167,7 @@ class MultiArcShooting(SingleShooting):
                     # where mu_c = 0 cannot (Lemma K).
                     val, gt, gz = self._rate_of(c, after, t, z, flags, grad=jac)
                     rows.append(val)
-                    grads.append(gt * d_ev + gz @ D
+                    grads.append(gt * d_ev + gz @ d
                                  + (pcol(self._rate_p(c, after, t, z, flags)) if with_p else 0.0)
                                  if jac else None)
                 elif mult_here:
@@ -1819,33 +2176,35 @@ class MultiArcShooting(SingleShooting):
                     # moves dg/dt is interior on the arc and continuity of the control
                     # forces mu_c a_k = 0 (Lemma J). A simple root, where H continuity
                     # has a double one.
-                    val, Mt, Mz = self._multiplier_of(aid, c, t, z, grad=jac)
+                    assert aid is not None, "an exit leaves an arc"
+                    val, mt, mz = self._multiplier_of(aid, c, t, z, grad=jac)
                     rows.append(val)
-                    grads.append(Mt * d_ev + Mz @ D
+                    grads.append(mt * d_ev + mz @ d
                                  + (pcol(self._multiplier_p(aid, c, t, z)) if with_p else 0.0)
                                  if jac else None)
                 else:
-                    H1, H1t, H1z = self._set_hamiltonian(aid, t, z, flags, grad=jac)
-                    H2, H2t, H2z = self._set_hamiltonian(after, t, z, flags, grad=jac)
-                    rows.append(H1 - H2)
-                    grads.append((H1t - H2t) * d_ev + (H1z - H2z) @ D
+                    h1, h1t, h1z = self._set_hamiltonian(aid, t, z, flags, grad=jac)
+                    h2, h2t, h2z = self._set_hamiltonian(after, t, z, flags, grad=jac)
+                    rows.append(h1 - h2)
+                    grads.append((h1t - h2t) * d_ev + (h1z - h2z) @ d
                                  + (pcol(self._hamiltonian_p(aid, t, z, flags)
                                          - self._hamiltonian_p(after, t, z, flags))
                                     if with_p else 0.0) if jac else None)
                 active.discard(c)
                 continue
-            Nv = k.tangency(c, t, z, p)
+            n_v = k.tangency(c, t, z, p)
+            n_xx = n_xt = None
             if jac:
-                Nt, Nx, Nxx, Nxt = k.tangency_gradient(c, t, z, p)
+                n_t, n_x, n_xx, n_xt = k.tangency_gradient(c, t, z, p)
             else:
-                Nt, Nx = k.tangency_first(c, t, z, p)
-            if with_p:
-                Np_, Nxp_ = k.tangency_pgradient(c, t, z, p)
+                n_t, n_x = k.tangency_first(c, t, z, p)
+            n_p_, n_xp_ = (k.tangency_pgradient(c, t, z, p) if with_p
+                           else (np.zeros((len(n_v), 0)), np.zeros((len(n_v), n, 0))))
             for r_ in range(1 if kind == "touch" and q == 1 else 2 if kind == "touch" else q):
                 if r_ == 0:
                     limit_rows.append((len(rows), c))
-                rows.append(Nv[r_])
-                grads.append(Nt[r_] * d_ev + Nx[r_] @ D[:n] + (pcol(Np_[r_]) if with_p else 0.0)
+                rows.append(n_v[r_])
+                grads.append(n_t[r_] * d_ev + n_x[r_] @ d[:n] + (pcol(n_p_[r_]) if with_p else 0.0)
                              if jac else None)
             if kind == "touch" and q == 1:
                 # An order-1 touch (Lemma L): at the edge, with the control at the corner on
@@ -1853,7 +2212,7 @@ class MultiArcShooting(SingleShooting):
                 # arriving control.
                 val, gt, gz = self._rate_of(c, aid, t, z, flags, grad=jac)
                 rows.append(val)
-                grads.append(gt * d_ev + gz @ D
+                grads.append(gt * d_ev + gz @ d
                              + (pcol(self._rate_p(c, aid, t, z, flags)) if with_p else 0.0)
                              if jac else None)
             used = slice(0, 1) if kind == "touch" else slice(0, q)
@@ -1861,15 +2220,16 @@ class MultiArcShooting(SingleShooting):
             mult_cols = ([sl.start + 1] if kind == "touch"
                          else list(range(sl.stop - q, sl.stop)))
             zp = z.copy()
-            zp[n:] -= Nx[used].T @ mult
-            Dp = None
+            zp[n:] -= n_x[used].T @ mult
+            dp = d
             if jac:
-                Dp = D.copy()
+                assert n_xx is not None and n_xt is not None
+                dp = d.copy()
                 for r_, mu in enumerate(mult):
-                    Dp[n:] -= mu * (Nxx[r_] @ D[:n] + np.outer(Nxt[r_], d_ev))
+                    dp[n:] -= mu * (n_xx[r_] @ d[:n] + np.outer(n_xt[r_], d_ev))
                     if with_p:
-                        Dp[n:, po:] -= mu * Nxp_[r_]
-                Dp[n:, mult_cols] -= Nx[used].T
+                        dp[n:, po:] -= mu * n_xp_[r_]
+                dp[n:, mult_cols] -= n_x[used].T
             if kind == "boundary":
                 after = self._arc_id(active | {c})
                 rate_here = (self._rate_row_here(kind, q, after, c, t, zp)
@@ -1887,7 +2247,7 @@ class MultiArcShooting(SingleShooting):
                     # alone has a double one).
                     val, gt, gz = self._rate_of(c, aid, t, z, flags, grad=jac)
                     rows.append(val)
-                    grads.append(gt * d_ev + gz @ D
+                    grads.append(gt * d_ev + gz @ d
                                  + (pcol(self._rate_p(c, aid, t, z, flags)) if with_p else 0.0)
                                  if jac else None)
                 elif mult_here:
@@ -1895,10 +2255,11 @@ class MultiArcShooting(SingleShooting):
                     # control that moves dg/dt is interior on the arc, and continuity of
                     # the control at the junction forces (mu_c - pi) a_k = 0 (Lemma J).
                     # Order 1: pi; order 2 (R43, Lemma H2): pi_2, the second coefficient.
-                    val, Mt, Mz = self._multiplier_of(after, c, t, zp, grad=jac)
+                    assert after is not None, "an entry starts an arc"
+                    val, mt, mz = self._multiplier_of(after, c, t, zp, grad=jac)
                     rows.append(val - float(mult[q - 1]))
                     if jac:
-                        g_ = Mt * d_ev + Mz @ Dp
+                        g_ = mt * d_ev + mz @ dp
                         if with_p:
                             g_ = g_ + pcol(self._multiplier_p(after, c, t, zp))
                         g_[mult_cols[q - 1]] -= 1.0
@@ -1907,35 +2268,35 @@ class MultiArcShooting(SingleShooting):
                         grads.append(None)
                 else:
                     # H continuous at the entry: H(before, z-) = H(after, z+).
-                    H1, H1t, H1z = self._set_hamiltonian(aid, t, z, flags, grad=jac)
-                    H2, H2t, H2z = self._set_hamiltonian(after, t, zp, flags, grad=jac)
-                    rows.append(H1 - H2)
-                    grads.append((H1t - H2t) * d_ev + H1z @ D - H2z @ Dp
+                    h1, h1t, h1z = self._set_hamiltonian(aid, t, z, flags, grad=jac)
+                    h2, h2t, h2z = self._set_hamiltonian(after, t, zp, flags, grad=jac)
+                    rows.append(h1 - h2)
+                    grads.append((h1t - h2t) * d_ev + h1z @ d - h2z @ dp
                                  + (pcol(self._hamiltonian_p(aid, t, z, flags)
                                          - self._hamiltonian_p(after, t, zp, flags))
                                     if with_p else 0.0) if jac else None)
                 active.add(c)
             z = zp
             if jac:
-                D = Dp
-        d_tf = unit(m + n + k.N_MULTIPLIERS) if k.FREE_FINAL_TIME else np.zeros(N)
+                d = dp
+        d_tf = unit(m + n + k.N_MULTIPLIERS) if k.FREE_FINAL_TIME else np.zeros(n_vec)
         if with_p and not k.FREE_FINAL_TIME:
             d_tf[po:] = tfp                # a fixed final time that the parameters move
         # The last segment: free, or the limits still ridden at t_f (open_end).
         aid = self._arc_id(active)
         seg = None if aid is None else "boundary"
-        r, D = stretch(seg, aid, t, dt, z, D, tf, d_tf)
+        r, d = stretch(seg, aid, t, dt, z, d, tf, d_tf)
         zf = r["z"]
         base_rows = k.residual(z0, zf, nu, tf, p)[self._rows]
         fix = None
         if aid is not None and k.FREE_FINAL_TIME:
             # H(t_f) is the last residual row, written at the free law: on an arc
             # it is H at the riding control.
-            Hf, Hft, Hfz = self._set_hamiltonian(None, tf, zf, flags, grad=jac)
-            Hb, Hbt, Hbz = self._set_hamiltonian(aid, tf, zf, flags, grad=jac)
-            base_rows[-1] += Hb - Hf
-            fix = (Hbt - Hft, Hbz - Hfz) if jac else None
-        R = np.concatenate([base_rows, rows])
+            h_f, hft, hfz = self._set_hamiltonian(None, tf, zf, flags, grad=jac)
+            hb, hbt, hbz = self._set_hamiltonian(aid, tf, zf, flags, grad=jac)
+            base_rows[-1] += hb - h_f
+            fix = (hbt - hft, hbz - hfz) if jac else None
+        res = np.concatenate([base_rows, rows])
         self.limit_rows = [(len(base_rows) + i, c_) for i, c_ in limit_rows]
         #: Per segment of the last evaluation, ``(dz/dv at its start, dt/dv of its start,
         #: dt/dv of its end)`` (``dz/dv`` is None without the Jacobian): an integration
@@ -1946,124 +2307,144 @@ class MultiArcShooting(SingleShooting):
                 # The checks sample the extremal at the iterate Newton stopped at, whose
                 # residual was the last evaluated: they reuse its segments.
                 self._last_segments = (self.memo_key(v), segments)
-            return R, None, segments
-        Jb = k.residual_jacobian(z0, zf, nu, tf, p)
-        Jbase = Jb["z0"][self._rows] @ D0 + Jb["zf"][self._rows] @ D
+            return res, None, segments
+        jb = k.residual_jacobian(z0, zf, nu, tf, p)
+        jbase = jb["z0"][self._rows] @ d0 + jb["zf"][self._rows] @ d
         if k.N_MULTIPLIERS:
-            Jbase[:, m + n:m + n + k.N_MULTIPLIERS] += Jb["nu"][self._rows]
+            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb["nu"][self._rows]
         if k.FREE_FINAL_TIME:
-            Jbase += np.outer(Jb["tf"][self._rows], d_tf)
+            jbase += np.outer(jb["tf"][self._rows], d_tf)
         if fix is not None:
-            Jbase[-1] += fix[0] * d_tf + fix[1] @ D
+            jbase[-1] += fix[0] * d_tf + fix[1] @ d
         if with_p:
             # The boundary kernel's own dR/dp; its z0 and zf parts are in D0 and D.
-            Jbase[:, po:] += Jb["p"][self._rows]
+            jbase[:, po:] += jb["p"][self._rows]
             if fix is not None:
-                Jbase[-1] += pcol(self._hamiltonian_p(aid, tf, zf, flags)
+                jbase[-1] += pcol(self._hamiltonian_p(aid, tf, zf, flags)
                                   - self._hamiltonian_p(None, tf, zf, flags))
-        J = np.vstack([Jbase] + [g[None, :] for g in grads]) if grads else Jbase
-        return R, J, segments
+        jac_full = np.vstack([jbase] + [g[None, :] for g in grads]) if grads else jbase
+        return res, jac_full, segments
 
-    def _evaluate(self, v, jac, record=False):
+    @overload
+    def _evaluate(
+        self, v: NDArray[np.float64], jac: Literal[True], record: bool = False,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], list[Segment]]: ...
+
+    @overload
+    def _evaluate(
+        self, v: NDArray[np.float64], jac: Literal[False], record: bool = False,
+    ) -> tuple[NDArray[np.float64], None, list[Segment]]: ...
+
+    @overload
+    def _evaluate(
+        self, v: NDArray[np.float64], jac: bool, record: bool = False,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]: ...
+
+    def _evaluate(
+        self, v: NDArray[np.float64], jac: bool, record: bool = False,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
+        """``(R(v), dR/dv when jac else None, the segments)`` of one evaluation."""
         self._check_deadline()
         if not self._legacy:
             return self._evaluate_events(v, jac, record)
         if jac and self.param_columns:
             raise ShootingError("no parameter Jacobian for switches or singular arcs", "other")
         k, p = self.kernels, self.params
-        n, N = k.N_STATES, self.n_unknowns + len(self.start_columns)
+        n, n_vec = k.N_STATES, self.n_unknowns + len(self.start_columns)
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
         m = self.n_free
-        D0 = np.zeros((2 * n, N))
-        D0[self.free_states, np.arange(m)] = 1.0
-        D0[n + np.arange(n), m + np.arange(n)] = 1.0
+        d0 = np.zeros((2 * n, n_vec))
+        d0[self.free_states, np.arange(m)] = 1.0
+        d0[n + np.arange(n), m + np.arange(n)] = 1.0
         # The fixed start states differentiated too (columns after the unknowns).
-        D0[list(self.start_columns), self.n_unknowns + np.arange(len(self.start_columns))] = 1.0
+        d0[list(self.start_columns), self.n_unknowns + np.arange(len(self.start_columns))] = 1.0
 
-        def unit(j):
-            e = np.zeros(N)
+        def unit(j: int) -> NDArray[np.float64]:
+            e = np.zeros(n_vec)
             e[j] = 1.0
             return e
 
         # segments: (kind, c, t_start, t_end, z_start, frozen flags, propagation)
         rows, grads, segments = [], [], []
         limit_rows = []
-        z, D, t, dt = z0, D0, self.t0, np.zeros(N)
+        z, d, t, dt = z0, d0, self.t0, np.zeros(n_vec)
         flags = dict(self.frozen)
-        arcs = list(zip(self.arcs, self._arc_slices))
+        arcs = list(zip(self.arcs, self._arc_slices, strict=True))
         for i_arc, ((kind, c, q), sl) in enumerate(arcs):
+            sides = self.held_sides[i_arc]          # a singular arc's (before, after)
             w = v[sl]
             if kind == "singular_joined":
                 # Starts at the boundary arc's exit (t, dt, z, D as it left them).
-                Nv, Nt, Nz = k.singular_junction(c, t, z, p)
+                n_v, n_t, n_z = k.singular_junction(c, t, z, p)
                 for i in range(2):
-                    rows.append(Nv[i])
-                    grads.append(Nt[i] * dt + Nz[i] @ D if jac else None)
+                    rows.append(n_v[i])
+                    grads.append(n_t[i] * dt + n_z[i] @ d if jac else None)
                 t_out, d_out = w[0], unit(sl.start)
-                r, D = self._segment("singular", c, t, dt, z, D, t_out, d_out, jac, record)
+                r, d = self._segment("singular", c, t, dt, z, d, t_out, d_out, jac, record)
                 segments.append(("singular", c, t, t_out, z, None, r))
                 z = r["z"]
-                flags[c] = q[1]
+                flags[c] = sides[1]
                 t, dt = t_out, d_out
                 continue
             t_in, d_in = w[0], unit(sl.start)
-            r, D = self._segment(None, None, t, dt, z, D, t_in, d_in, jac, record, flags)
+            r, d = self._segment(None, None, t, dt, z, d, t_in, d_in, jac, record, flags)
             segments.append((None, None, t, t_in, z, dict(flags), r))
             z = r["z"]
             if kind == "switch":
                 # z is continuous; the jump in F enters D through dz/dt_s on
                 # both sides, since t_s is an unknown.
-                St, Sz, _ = k.switching_gradient(t_in, z, p)
+                st, sz, _ = k.switching_gradient(t_in, z, p)
                 rows.append(k.switching(t_in, z, p)[c])
-                grads.append(St[c] * d_in + Sz[c] @ D if jac else None)
+                grads.append(st[c] * d_in + sz[c] @ d if jac else None)
                 flags[c] = 1 - flags[c]
                 t, dt = t_in, d_in
                 continue
             if kind == "singular":
-                Nv, Nt, Nz = k.singular_junction(c, t_in, z, p)
+                n_v, n_t, n_z = k.singular_junction(c, t_in, z, p)
                 for i in range(2):
-                    rows.append(Nv[i])
-                    grads.append(Nt[i] * d_in + Nz[i] @ D if jac else None)
+                    rows.append(n_v[i])
+                    grads.append(n_t[i] * d_in + n_z[i] @ d if jac else None)
                 t_out, d_out = w[1], unit(sl.start + 1)
-                r, D = self._segment("singular", c, t_in, d_in, z, D, t_out, d_out, jac, record)
+                r, d = self._segment("singular", c, t_in, d_in, z, d, t_out, d_out, jac, record)
                 segments.append(("singular", c, t_in, t_out, z, None, r))
                 z = r["z"]
-                flags[c] = q[1]
+                flags[c] = sides[1]
                 t, dt = t_out, d_out
                 continue
-            Nv = k.tangency(c, t_in, z, p)
-            Nt, Nx, Nxx, Nxt = k.tangency_gradient(c, t_in, z, p)
+            n_v = k.tangency(c, t_in, z, p)
+            n_t, n_x, n_xx, n_xt = k.tangency_gradient(c, t_in, z, p)
             if kind == "touch" and q == 1:
                 raise ShootingError("an order-1 touch needs the event evaluator", "other")
             for i in range(2 if kind == "touch" else q):
                 if i == 0:
                     limit_rows.append((len(rows), c))
-                rows.append(Nv[i])
-                grads.append(Nt[i] * d_in + Nx[i] @ D[:n] if jac else None)
+                rows.append(n_v[i])
+                grads.append(n_t[i] * d_in + n_x[i] @ d[:n] if jac else None)
             # The costate jump at the entry (or the touch).
             used = slice(0, 1) if kind == "touch" else slice(0, q)
             mult = w[1:2] if kind == "touch" else w[2:]
             mult_cols = [sl.start + 1] if kind == "touch" else list(range(sl.start + 2, sl.stop))
             zp = z.copy()
-            zp[n:] -= Nx[used].T @ mult
+            zp[n:] -= n_x[used].T @ mult
+            dp = d
             if jac:
-                Dp = D.copy()
+                dp = d.copy()
                 for i, mu in enumerate(mult):
-                    Dp[n:] -= mu * (Nxx[i] @ D[:n] + np.outer(Nxt[i], d_in))
-                Dp[n:, mult_cols] -= Nx[used].T
+                    dp[n:] -= mu * (n_xx[i] @ d[:n] + np.outer(n_xt[i], d_in))
+                dp[n:, mult_cols] -= n_x[used].T
             if kind == "touch":
                 z, t, dt = zp, t_in, d_in
                 if jac:
-                    D = Dp
+                    d = dp
                 continue
             # H continuous at the entry: H(u*, z-) = H(u_b, z+).
-            Hf, Hf_t, Hf_z = self._free_hamiltonian(t_in, z, flags)
-            Hb_t, Hb_z = k.hamiltonian_gradient(t_in, zp, p, boundary=c)
-            rows.append(Hf - k.boundary_hamiltonian(c, t_in, zp, p))
-            grads.append((Hf_t - Hb_t) * d_in + Hf_z @ D - Hb_z @ Dp if jac else None)
+            h_f, hf_t, hf_z = self._free_hamiltonian(t_in, z, flags)
+            hb_t, hb_z = k.hamiltonian_gradient(t_in, zp, p, boundary=c)
+            rows.append(h_f - k.boundary_hamiltonian(c, t_in, zp, p))
+            grads.append((hf_t - hb_t) * d_in + hf_z @ d - hb_z @ dp if jac else None)
             t_out, d_out = w[1], unit(sl.start + 1)
-            r, D = self._segment("boundary", c, t_in, d_in, zp, Dp if jac else None, t_out,
+            r, d = self._segment("boundary", c, t_in, d_in, zp, dp, t_out,
                                  d_out, jac, record)
             segments.append(("boundary", c, t_in, t_out, zp, None, r))
             z = r["z"]
@@ -2071,42 +2452,46 @@ class MultiArcShooting(SingleShooting):
             if i_arc + 1 < len(arcs) and arcs[i_arc + 1][0][0] == "singular_joined":
                 continue                 # S = S' = 0 there make H continuous
             # H continuous at the exit; the costates are continuous there.
-            Hb_t, Hb_z = k.hamiltonian_gradient(t_out, z, p, boundary=c)
-            Hf, Hf_t, Hf_z = self._free_hamiltonian(t_out, z, flags)
-            rows.append(k.boundary_hamiltonian(c, t_out, z, p) - Hf)
-            grads.append((Hb_t - Hf_t) * d_out + (Hb_z - Hf_z) @ D if jac else None)
-        d_tf = unit(m + n + k.N_MULTIPLIERS) if k.FREE_FINAL_TIME else np.zeros(N)
-        r, D = self._segment(None, None, t, dt, z, D, tf, d_tf, jac, record, flags)
+            hb_t, hb_z = k.hamiltonian_gradient(t_out, z, p, boundary=c)
+            h_f, hf_t, hf_z = self._free_hamiltonian(t_out, z, flags)
+            rows.append(k.boundary_hamiltonian(c, t_out, z, p) - h_f)
+            grads.append((hb_t - hf_t) * d_out + (hb_z - hf_z) @ d if jac else None)
+        d_tf = unit(m + n + k.N_MULTIPLIERS) if k.FREE_FINAL_TIME else np.zeros(n_vec)
+        r, d = self._segment(None, None, t, dt, z, d, tf, d_tf, jac, record, flags)
         segments.append((None, None, t, tf, z, dict(flags), r))
         zf = r["z"]
 
-        R = np.concatenate([k.residual(z0, zf, nu, tf, p)[self._rows], rows])
+        res = np.concatenate([k.residual(z0, zf, nu, tf, p)[self._rows], rows])
         self.limit_rows = [(len(self._rows) + i, c_) for i, c_ in limit_rows]
         if not jac:
-            return R, None, segments
-        Jb = k.residual_jacobian(z0, zf, nu, tf, p)
-        Jbase = Jb["z0"][self._rows] @ D0 + Jb["zf"][self._rows] @ D
+            return res, None, segments
+        jb = k.residual_jacobian(z0, zf, nu, tf, p)
+        jbase = jb["z0"][self._rows] @ d0 + jb["zf"][self._rows] @ d
         if k.N_MULTIPLIERS:
-            Jbase[:, m + n:m + n + k.N_MULTIPLIERS] += Jb["nu"][self._rows]
+            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb["nu"][self._rows]
         if k.FREE_FINAL_TIME:
-            Jbase += np.outer(Jb["tf"][self._rows], d_tf)
-        J = np.vstack([Jbase] + [g[None, :] for g in grads]) if grads else Jbase
-        return R, J, segments
+            jbase += np.outer(jb["tf"][self._rows], d_tf)
+        jac_full = np.vstack([jbase] + [g[None, :] for g in grads]) if grads else jbase
+        return res, jac_full, segments
 
-    def residual(self, v):
+    def residual(self, v: ArrayLike) -> NDArray[np.float64]:
         return self._evaluate(np.asarray(v, dtype=float), jac=False)[0]
 
-    def residual_jacobian(self, v):
-        R, J, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
-        return R, J
+    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        res, jac, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
+        return res, jac
 
     __call__ = residual_jacobian
 
-    def guess_multipliers(self, *args, **kwargs):
+    def guess_multipliers(
+        self, lam0: ArrayLike, tf: float | None = None, x0_free: ArrayLike | None = None,
+    ) -> NoReturn:
         raise NotImplementedError("use MultiArcShooting.from_penalty or from_smoothed for a "
                                   "starting point")
 
-    def solve_damped(self, guess, tol=1e-10, max_steps=80, max_seconds=np.inf):
+    def solve_damped(
+        self, guess: NDArray[np.float64], tol: float = 1e-10, max_steps: int = 80, max_seconds: float = np.inf,
+    ) -> ShootingSolution:
         """Levenberg-Marquardt with the exact Jacobian and scaled columns: for node problems.
 
         A step counts only if it lowers ``||R||``; a step that fails to propagate
@@ -2117,38 +2502,41 @@ class MultiArcShooting(SingleShooting):
         failures = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
         damping, steps = 1e-6, 0
         try:
-            R, J = self.residual_jacobian(v)
-            err = float(np.linalg.norm(R))
+            res, jac = self.residual_jacobian(v)
+            err = float(np.linalg.norm(res))
         except failures:
-            R, J, err, max_steps = None, None, float("inf"), 0
+            # no step is taken: the guess is returned, failed
+            res, jac, err, max_steps = np.zeros(0), np.zeros((0, len(v))), float("inf"), 0
         if not np.isfinite(err):
             max_steps = 0
         deadline = time.perf_counter() + max_seconds
-        for steps in range(max_steps):
+        for step in range(max_steps):
+            steps = step
             if err < tol or time.perf_counter() > deadline:
                 break
-            scale = np.maximum(np.linalg.norm(J, axis=0), 1e-12)
-            A = J / scale
+            scale = np.maximum(np.linalg.norm(jac, axis=0), 1e-12)
+            a = jac / scale
             # The minimum-norm Gauss-Newton step first: it converges fast even when the
             # rows are redundant (an arc riding into an end state on its limit).
+            dv = np.zeros(len(v))
             try:
-                dv = np.linalg.lstsq(A, -R, rcond=1e-8)[0] / scale
-                Rt = self.residual(v + dv)
-                trial = float(np.linalg.norm(Rt))
+                dv = np.linalg.lstsq(a, -res, rcond=1e-8)[0] / scale
+                r_t = self.residual(v + dv)
+                trial = float(np.linalg.norm(r_t))
             except failures:
                 trial = float("inf")
             if np.isfinite(trial) and trial < 0.5 * err:
                 v = v + dv
-                R, J = self.residual_jacobian(v)
-                err = float(np.linalg.norm(R))
+                res, jac = self.residual_jacobian(v)
+                err = float(np.linalg.norm(res))
                 continue
             moved = False
             for _ in range(24):
-                aug = np.vstack([A, np.sqrt(damping) * np.eye(A.shape[1])])
-                dv = np.linalg.lstsq(aug, np.concatenate([-R, np.zeros(A.shape[1])]), rcond=None)[0] / scale
+                aug = np.vstack([a, np.sqrt(damping) * np.eye(a.shape[1])])
+                dv = np.linalg.lstsq(aug, np.concatenate([-res, np.zeros(a.shape[1])]), rcond=None)[0] / scale
                 try:
-                    Rt = self.residual(v + dv)
-                    trial = float(np.linalg.norm(Rt))
+                    r_t = self.residual(v + dv)
+                    trial = float(np.linalg.norm(r_t))
                 except failures:
                     damping *= 10
                     continue
@@ -2159,8 +2547,8 @@ class MultiArcShooting(SingleShooting):
                 damping *= 10
             if not moved:
                 break
-            R, J = self.residual_jacobian(v)
-            err = float(np.linalg.norm(R))
+            res, jac = self.residual_jacobian(v)
+            err = float(np.linalg.norm(res))
         x0, lam0, nu, tf = self.unpack(v)
         violation = 0.0
         if err < tol:
@@ -2172,7 +2560,13 @@ class MultiArcShooting(SingleShooting):
                                 residual_norm=err, success=err < tol, nfev=steps, result=None,
                                 max_violation=violation)
 
-    def solve(self, guess, method=None, tol=1e-10, options=None):
+    def solve(
+        self,
+        guess: ArrayLike,
+        method: str | None = None,
+        tol: float = 1e-10,
+        options: Mapping[str, float] | None = None,
+    ) -> ShootingSolution:
         """As :meth:`SingleShooting.solve`. ``method`` defaults to ``"hybr"``,
         or ``"lm"`` with bang-bang controls: there the control jumps at a
         junction, ``H`` continuity reads ``|S| = 0`` (a kink at the root) and
@@ -2187,10 +2581,11 @@ class MultiArcShooting(SingleShooting):
         if sol.success or not np.isfinite(sol.residual_norm) or sol.residual_norm > 1e-3:
             return sol
         v, best, steps = sol.v, sol.residual_norm, 0
-        for steps in range(1, 21):
+        for step in range(1, 21):
+            steps = step
             try:
-                R, J = self.residual_jacobian(v)
-                w = v - np.linalg.lstsq(J, R, rcond=None)[0]
+                res, jac = self.residual_jacobian(v)
+                w = v - np.linalg.lstsq(jac, res, rcond=None)[0]
                 err = float(np.linalg.norm(self.residual(w)))
             except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
                 self._failed(exc)
@@ -2216,25 +2611,35 @@ class MultiArcShooting(SingleShooting):
 
     # -- results ------------------------------------------------------------
 
-    def cost(self, v):
+    def cost(self, v: NDArray[np.float64]) -> float:
         """The running cost integrated over every arc."""
-        _, _, segs = self._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
-        return float(sum(r["cost"] for *_, r in segs))
+        from auto_optimal_control.build import running_cost
 
-    def memo_key(self, v, *extra):
+        _, _, segs = self._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
+        return running_cost(r for *_, r in segs)
+
+    def memo_key(
+        self, v: NDArray[np.float64], *extra: Hashable,
+    ) -> MemoKey:
         """What an evaluation at ``v`` depends on: ``v``, the parameters, the
         instance's scalar settings and the class switches (``*_default``)."""
         own = tuple(sorted((k, val) for k, val in vars(self).items()
                            if not k.startswith("_memo") and isinstance(val, (bool, int, float, str))))
         switches = tuple(sorted((k, val) for k, val in vars(type(self)).items()
                                 if k.endswith("_default")))
-        return (np.asarray(v, dtype=float).tobytes(), np.asarray(self.params, dtype=float).tobytes(),
-                own, switches) + extra
+        return (np.asarray(v, dtype=float).tobytes(), np.asarray(self.params, dtype=float).tobytes(), own, switches,
+                *extra)
 
-    def memoized(self, name, key, compute, size=4):
+    def memoized(
+        self,
+        name: str,
+        key: MemoKey,
+        compute: Callable[[], M],
+        size: int = 4,
+    ) -> M:
         """``compute()``, or its value from a recent call with the same ``key``. Arrays
         in the value are made read-only, so a caller cannot change it for the next."""
-        store = self.__dict__.setdefault("_memo_" + name, {})
+        store: dict[MemoKey, M] = self.__dict__.setdefault("_memo_" + name, {})
         if key in store:
             return store[key]
         out = compute()
@@ -2247,14 +2652,15 @@ class MultiArcShooting(SingleShooting):
         store[key] = out
         return out
 
-    def trajectory(self, v, n_points=401):
-        """The extremal at ``v``, sampled on every arc (see :meth:`_trajectory`).
-        Recent results are reused for the same ``v``, parameters and settings."""
+    def _sampled(self, v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
+        """The extremal at ``v``, sampled on every arc (see :meth:`_trajectory`), as
+        :meth:`trajectory` gives it. Recent results are reused for the same ``v``,
+        parameters and settings."""
         out = self.memoized("trajectory", self.memo_key(v, n_points),
                             lambda: self._trajectory(v, n_points))
-        return dict(out)
+        return ArcTrajectory(**out)
 
-    def _trajectory(self, v, n_points=401):
+    def _trajectory(self, v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
         """The extremal at ``v``, sampled on every arc.
 
         Returns a dict with ``t``, ``z``, ``u``, ``g`` (every path constraint),
@@ -2266,7 +2672,6 @@ class MultiArcShooting(SingleShooting):
         control with a singular arc holds, else -1. Plus ``junctions`` (the
         arc boundaries).
         """
-        from fast_numerical_integration.integrators import solve_ivp
 
         k, p = self.kernels, self.params
         v = np.asarray(v, dtype=float)
@@ -2276,21 +2681,24 @@ class MultiArcShooting(SingleShooting):
         else:
             _, _, segs = self._evaluate(v, jac=False)
         span = segs[-1][3] - self.t0
-        T, Z, U, A, Sg, Hd = [], [], [], [], [], []
+        ts_, zs_, us_, a, sg, h_d = [], [], [], [], [], []
         for kind, c, ta, tb, za, flags, _ in segs:
             npts = max(int(n_points * (tb - ta) / span), 2)
             te = np.linspace(ta, tb, npts)
             held = np.full(k.N_SWITCHING, -1)
-            pins = self._pins_of(c) if kind == "boundary" else None
-            if (kind is None and self._chains is not None and not flags) or pins is not None:
+            pins = self._pins_of(c) if kind == "boundary" and c is not None else None
+            flags = flags or {}
+            chains = self._chains
+            if chains is not None and ((kind is None and not flags) or pins is not None):
                 # R23 / R60 (Lemmas T, T''): the closed form at the samples.
                 ts = te
-                zs, us = self._chains.sample(ta, za, te, p, pinned=pins or ())
+                zs, us = chains.sample(ta, za, te, p, pinned=pins or ())
             elif kind is None:
                 # Bang-bang switches are located as in propagate.
-                sol = k.trajectory(ta, za, tb, p, t_eval=te, constraint_events=False,
-                                   arc=self._free_arc(ta, za, flags), frozen=sorted(flags),
-                                   **self.options)
+                free = IntegrationOptions(**self.options)
+                free["constraint_events"] = False         # the arcs are given
+                sol = k.trajectory(ta, za, tb, p, t_eval=te, arc=self._free_arc(ta, za, flags),
+                                   frozen=sorted(flags), **free)
                 ts, zs, us = sol["t"], sol["z"], sol["u"]
                 for cc, flag in flags.items():
                     held[cc] = flag
@@ -2303,50 +2711,52 @@ class MultiArcShooting(SingleShooting):
                         lo, hi = k.control_bounds_batch(ts, zs, p)
                         us[:, j] = hi[:, j] if flag else lo[:, j]
             else:
-                Dyn = k.BoundaryDynamics if kind == "boundary" else k.SingularDynamics
+                dyn = k.BoundaryDynamics if kind == "boundary" else k.SingularDynamics
                 ctl = k.boundary_control if kind == "boundary" else k.singular_control
-                opts = dict(method=self.options["method"], rtol=self.options["rtol"],
-                            atol=self.options["atol"])
+                assert c is not None, "a boundary or singular arc names its limit or switch"
+                opts = self.integrator
                 # A boundary arc's samples in one compiled call (the same steps).
-                sampler = ((lambda te: k.sample_boundary(c, ta, tb, za, te, p, **opts))
+                sampler = ((lambda te, c=c, opts=opts, ta=ta, tb=tb, za=za:
+                            k.sample_boundary(c, ta, tb, za, te, p, **opts))
                            if kind == "boundary" else None)
-                ts, zs = sample_segment(Dyn(c, p), ta, tb, za, npts, sampler=sampler, **opts)
+                ts, zs = sample_segment(dyn(c, p), ta, tb, za, npts, sampler=sampler, **opts)
                 us = (k.boundary_control_batch(c, ts, zs, p) if kind == "boundary"
-                      else [ctl(c, ti, zi, p) for ti, zi in zip(ts, zs)])
+                      else [ctl(c, ti, zi, p) for ti, zi in zip(ts, zs, strict=True)])
             npt = len(ts)
-            T.append(np.asarray(ts, dtype=float).reshape(npt))
-            Z.append(np.asarray(zs, dtype=float).reshape(npt, -1))
-            U.append(np.asarray(us, dtype=float).reshape(npt, -1) if np.size(us)
-                     else np.zeros((npt, 0)))
-            A.append(np.full(npt, c if kind == "boundary" else -1))
-            Sg.append(np.full(npt, c if kind == "singular" else -1))
-            Hd.append(np.broadcast_to(held, (npt, len(held))))
-        T, Z, U = np.concatenate(T), np.concatenate(Z), np.concatenate(U)
-        G = k.constraint_batch(T, Z, p).reshape(len(T), -1)
-        A = np.concatenate(A)
-        Sg, Hd = np.concatenate(Sg), np.concatenate(Hd)
-        active = np.zeros((len(T), k.N_CONSTRAINTS), dtype=bool)
-        for aid in set(A.tolist()) - {-1}:
-            active[np.ix_(A == aid, list(k.arc_constraints(aid)))] = True
-        return {"t": T, "z": Z, "u": U.reshape(len(T), -1), "g": G,
-                "arc": A, "active": active, "singular": Sg,
-                "held": Hd.reshape(len(T), k.N_SWITCHING),
-                "junctions": np.array([s[2] for s in segs[1:]])}
+            ts_.append(np.asarray(ts, dtype=float).reshape(npt))
+            zs_.append(np.asarray(zs, dtype=float).reshape(npt, -1))
+            us_.append(np.asarray(us, dtype=float).reshape(npt, -1) if np.size(us)
+                       else np.zeros((npt, 0)))
+            a.append(np.full(npt, c if kind == "boundary" else -1))
+            sg.append(np.full(npt, c if kind == "singular" else -1))
+            h_d.append(np.broadcast_to(held, (npt, len(held))))
+        ts_, zs_, us_ = np.concatenate(ts_), np.concatenate(zs_), np.concatenate(us_)
+        g_mat = k.constraint_batch(ts_, zs_, p).reshape(len(ts_), -1)
+        a = np.concatenate(a)
+        sg, h_d = np.concatenate(sg), np.concatenate(h_d)
+        active = np.zeros((len(ts_), k.N_CONSTRAINTS), dtype=bool)
+        for aid in set(a.tolist()) - {-1}:
+            active[np.ix_(aid == a, list(k.arc_constraints(aid)))] = True
+        return ArcTrajectory(t=ts_, z=zs_, u=us_.reshape(len(ts_), -1), g=g_mat, arc=a,
+                             active=active, singular=sg, held=h_d.reshape(len(ts_), k.N_SWITCHING),
+                             junctions=np.array([s[2] for s in segs[1:]]))
 
-    def constraint_violation(self, v, n_points=2001):
+    def constraint_violation(self, v: NDArray[np.float64], n_points: int = 2001) -> NDArray[np.float64]:
         """Per path constraint, the largest ``max(0, g)`` off its boundary
         arcs, or the largest bound violation of its boundary control on them."""
         tr = self.trajectory(v, n_points)
         return self._violations(tr)[0]
 
-    def _max_violation(self, v, n_points=2001):
+    def _max_violation(self, v: NDArray[np.float64], n_points: int = 2001) -> float:
         tr = self.trajectory(v, n_points)
         per_constraint, _ = self._violations(tr)
         worst = [float(np.max(per_constraint, initial=0.0))]
         worst += self._singular_bound_violation(tr)
         return max(worst)
 
-    def _bound_violation(self, tr, on):
+    def _bound_violation(
+        self, tr: ArcTrajectory, on: NDArray[np.bool_],
+    ) -> float:
         k, p = self.kernels, self.params
         idx = np.flatnonzero(on)
         if not len(idx):
@@ -2355,11 +2765,13 @@ class MultiArcShooting(SingleShooting):
         u = tr["u"][idx]
         return max(float(np.max(np.maximum(lo - u, u - hi), initial=0.0)), 0.0)
 
-    def _singular_bound_violation(self, tr):
+    def _singular_bound_violation(self, tr: ArcTrajectory) -> list[float]:
         return [self._bound_violation(tr, tr["singular"] == c)
                 for kind, c, _ in self.arcs if kind.startswith("singular")]
 
-    def _violations(self, tr):
+    def _violations(
+        self, tr: ArcTrajectory,
+    ) -> tuple[NDArray[np.float64], list[float]]:
         """Per constraint, the largest ``max(0, g)`` where it is not ridden (free
         arcs and other limits' arcs), raised to the bound violation of the
         controls where it is; and per boundary arc that bound violation."""
@@ -2378,7 +2790,7 @@ class MultiArcShooting(SingleShooting):
             out[c] = max(out[c], worst)
         return out, bound
 
-    def diagnostics(self, v, n_points=401):
+    def diagnostics(self, v: NDArray[np.float64], n_points: int = 401) -> ArcDiagnostics:
         """Checks of a solution beyond the residual.
 
         Returns a dict with ``free_arc_violation`` (per constraint, wherever it
@@ -2406,11 +2818,12 @@ class MultiArcShooting(SingleShooting):
             if off.any():
                 free[c] = max(float(tr["g"][off, c].max()), 0.0)
         _, bound = self._violations(tr)
-        out = {"free_arc_violation": free,
+        out: ArcDiagnostics = {"free_arc_violation": free,
                "boundary_bound_violation": bound,
-               "touch_nu": [a[1] for (kind, *_), a in zip(self.arcs, arcs) if kind == "touch"],
-               "boundary_pi": [a[2] for (kind, *_), a in zip(self.arcs, arcs)
-                               if kind == "boundary"],
+               "touch_nu": [float(arc_values(a)[1]) for (kind, *_), a in zip(self.arcs, arcs, strict=True)
+                            if kind == "touch"],
+               "boundary_pi": [np.asarray(arc_values(a)[2], dtype=float)
+                               for (kind, *_), a in zip(self.arcs, arcs, strict=True) if kind == "boundary"],
                "boundary_mu": [], "boundary_mu_rise": [], "boundary_u": [],
                "singular_u": [], "singular_legendre": [],
                "singular_bound_violation": self._singular_bound_violation(tr),
@@ -2419,10 +2832,10 @@ class MultiArcShooting(SingleShooting):
             if kind == "boundary":
                 on = tr["active"][:, c]
                 mu = []
-                for ti, zi, aid in zip(tr["t"][on], tr["z"][on], tr["arc"][on]):
-                    m_ = k.boundary_multiplier(aid, ti, zi, p)
-                    mu.append(m_ if aid < k.N_CONSTRAINTS
-                              else m_[list(k.arc_constraints(aid)).index(c)])
+                for ti, zi, aid in zip(tr["t"][on], tr["z"][on], tr["arc"][on], strict=True):
+                    m_ = np.atleast_1d(k.boundary_multiplier(aid, ti, zi, p))
+                    mu.append(float(m_[0] if aid < k.N_CONSTRAINTS
+                                    else m_[list(k.arc_constraints(aid)).index(c)]))
                 out["boundary_mu"].append((min(mu), max(mu)))
                 # mu(t) = int_t^{t_out} eta with eta >= 0 (order 1): it may not rise along an
                 # arc. The largest rise within each stretch of riding c (several arcs of c are
@@ -2438,22 +2851,30 @@ class MultiArcShooting(SingleShooting):
             elif kind.startswith("singular"):
                 on = tr["singular"] == c
                 lc = [k.singular_legendre(c, ti, zi, p)
-                      for ti, zi in zip(tr["t"][on], tr["z"][on])]
+                      for ti, zi in zip(tr["t"][on], tr["z"][on], strict=True)]
                 out["singular_legendre"].append((min(lc), max(lc)))
                 out["singular_u"].append((tr["u"][on].min(axis=0), tr["u"][on].max(axis=0)))
         for c in self.frozen:
             on = np.flatnonzero(tr["held"][:, c] >= 0)
             worst = -np.inf
             for i in on:
-                S = k.switching(tr["t"][i], tr["z"][i], p)[c]
-                worst = max(worst, S if tr["held"][i, c] == 1 else -S)
+                s = k.switching(tr["t"][i], tr["z"][i], p)[c]
+                worst = max(worst, s if tr["held"][i, c] == 1 else -s)
             out["held_sign_violation"][c] = float(worst)
         return out
 
     # -- starting points ----------------------------------------------------
 
     @classmethod
-    def from_penalty(cls, kernels, params, arcs, solution, penalty_params, **options):
+    def from_penalty(
+        cls,
+        kernels: "Kernels",
+        params: Sequence[float],
+        arcs: Sequence[ArcEntry],
+        solution: ShootingSolution,
+        penalty_params: Sequence[float],
+        **options: Unpack[MultiArcOptions],
+    ) -> tuple[Self, NDArray[np.float64]]:
         """A :class:`MultiArcShooting` and an initial guess, from a penalty solution.
 
         ``solution`` solves :class:`SingleShooting` at ``penalty_params`` (the
@@ -2475,12 +2896,13 @@ class MultiArcShooting(SingleShooting):
                              "arcs use from_smoothed")
         k = kernels
         z0 = solution.z0
-        r = k.propagate(solution.t0, z0, solution.tf, penalty_params, **{
-            key: val for key, val in options.items() if key in ("method", "rtol", "atol")})
+        # The options given, else propagate's own defaults.
+        r = k.propagate(solution.t0, z0, solution.tf, penalty_params, method=options.get("method", "DOP853"),
+                        rtol=options.get("rtol", 1e-10), atol=options.get("atol", 1e-12))
         times, index = r["constraint_times"], r["constraint_index"]
         n = k.N_STATES
 
-        def state_at(t):
+        def state_at(t: float) -> NDArray[np.float64]:
             return k.propagate(solution.t0, z0, t, penalty_params)["z"]
 
         # Per constraint, the violated intervals [entry, exit] of the penalty
@@ -2500,28 +2922,39 @@ class MultiArcShooting(SingleShooting):
             cuts = np.sort(np.argsort(gaps)[::-1][:n_arcs - 1])
             bounds = np.concatenate([[-1], cuts, [len(entries) - 1]])
             spans[c] = [(entries[bounds[i] + 1], exits[bounds[i + 1]]) for i in range(n_arcs)]
-        used = {c: 0 for c in spans}
+        used = dict.fromkeys(spans, 0)
 
         values = []
-        for kind, c, q in shoot.arcs:
+        for kind, c, _q in shoot.arcs:
             a, b = spans[c][used[c]]
             used[c] += 1
             if kind == "touch":
                 tc = 0.5 * (a + b)
-                _, Nx, _, _ = k.tangency_gradient(c, tc, state_at(tc), params)
+                _, n_x, _, _ = k.tangency_gradient(c, tc, state_at(tc), params)
                 jump = state_at(a)[n:] - state_at(b)[n:]
-                nu = np.linalg.lstsq(Nx[:1].T, jump, rcond=None)[0][0]
+                nu = np.linalg.lstsq(n_x[:1].T, jump, rcond=None)[0][0]
                 values.append((tc, nu))
                 continue
             za = state_at(a)
             back = k.propagate_boundary(c, b, state_at(b), a, params)["z"]
-            _, Nx, _, _ = k.tangency_gradient(c, a, za, params)
-            pi = np.linalg.lstsq(Nx.T, za[n:] - back[n:], rcond=None)[0]
+            _, n_x, _, _ = k.tangency_gradient(c, a, za, params)
+            pi = np.linalg.lstsq(n_x.T, za[n:] - back[n:], rcond=None)[0]
             values.append((a, b, pi))
         return shoot, shoot.pack_arcs(solution.v, values)
 
     @classmethod
-    def from_smoothed(cls, kernels, params, arcs, base, t, u, *, margin=0.02, **options):
+    def from_smoothed(
+        cls,
+        kernels: "Kernels",
+        params: Sequence[float],
+        arcs: Sequence[ArcEntry],
+        base: NDArray[np.float64],
+        t: NDArray[np.float64],
+        u: NDArray[np.float64],
+        *,
+        margin: float = 0.02,
+        **options: Unpack[MultiArcOptions],
+    ) -> tuple[Self, NDArray[np.float64]]:
         """A :class:`MultiArcShooting` and an initial guess, from a smoothed control history.
 
         ``t`` and ``u`` (len, NU) sample the control of a smoothed version of
@@ -2557,7 +2990,7 @@ class MultiArcShooting(SingleShooting):
             between = (u[:, j] > lo + margin * (hi - lo)) & (u[:, j] < hi - margin * (hi - lo))
             # Runs of samples between the bounds: [start, stop) index pairs.
             edges = np.flatnonzero(np.diff(np.concatenate([[0], between.astype(int), [0]])))
-            runs = list(zip(edges[0::2], edges[1::2]))
+            runs = list(zip(edges[0::2], edges[1::2], strict=True))
             n_sing = sum(1 for kind, cc, _ in shoot.arcs if kind == "singular" and cc == c)
             if len(runs) < n_sing:
                 raise ValueError(f"the smoothed control {sw.control} leaves its bounds "
@@ -2591,8 +3024,45 @@ class MultiArcShooting(SingleShooting):
         return shoot, shoot.pack_arcs(base, values)
 
 
-def parameter_continuation(kernels, params, name, values, v0, *, shooting_options=None,
-                           solve_options=None, **continuation_options):
+class ShootingOptions(TypedDict, total=False):
+    """The keyword options of :class:`SingleShooting` (its constructor's)."""
+
+    x0: ArrayLike | None
+    method: "MethodName"
+    rtol: float
+    atol: float
+    max_switches: int
+    terminate: bool
+    n_interior: int
+
+
+class SolveOptions(TypedDict, total=False):
+    """The keyword options of :meth:`SingleShooting.solve`."""
+
+    method: str
+    tol: float
+    options: Mapping[str, float] | None
+
+
+class ContinuationOptions(TypedDict, total=False):
+    """The keyword options of :func:`continuation`."""
+
+    min_step: float
+    shrink: float
+    max_solves: int
+
+
+def parameter_continuation(
+    kernels: "Kernels",
+    params: ArrayLike,
+    name: str | int,
+    values: NDArray[np.float64],
+    v0: NDArray[np.float64],
+    *,
+    shooting_options: ShootingOptions | None = None,
+    solve_options: SolveOptions | None = None,
+    **continuation_options: Unpack[ContinuationOptions],
+) -> list[tuple[float, ShootingSolution]]:
     """:func:`continuation` in one runtime parameter, such as a penalty weight.
 
     Builds a :class:`SingleShooting` at ``params`` with parameter ``name``
@@ -2602,18 +3072,27 @@ def parameter_continuation(kernels, params, name, values, v0, *, shooting_option
     """
     params = np.asarray(params, dtype=float).reshape(-1).copy()
     i = list(kernels.param_names).index(name) if isinstance(name, str) else int(name)
-    shooting_options = dict(shooting_options or {})
-    solve_options = dict(solve_options or {})
+    shooting = ShootingOptions(**(shooting_options or {}))
+    solving = SolveOptions(**(solve_options or {}))
 
-    def solve_at(value, guess):
+    def solve_at(value: float, guess: NDArray[np.float64]) -> ShootingSolution:
         p = params.copy()
         p[i] = value
-        return SingleShooting(kernels, p, **shooting_options).solve(guess, **solve_options)
+        return SingleShooting(kernels, p, **shooting).solve(guess, **solving)
 
     return continuation(solve_at, params[i], values, v0, **continuation_options)
 
 
-def continuation(solve_at, start, values, v0, *, min_step=1e-7, shrink=0.5, max_solves=2000):
+def continuation(
+    solve_at: Callable[[float, NDArray[np.float64]], ShootingSolution],
+    start: float,
+    values: NDArray[np.float64] | Sequence[float],
+    v0: NDArray[np.float64],
+    *,
+    min_step: float = 1e-7,
+    shrink: float = 0.5,
+    max_solves: int = 2000,
+) -> list[tuple[float, ShootingSolution]]:
     """Natural-parameter continuation from a solution ``v0`` at ``start``.
 
     ``solve_at(value, guess)`` returns a :class:`ShootingSolution` (or any

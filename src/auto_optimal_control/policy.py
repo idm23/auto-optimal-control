@@ -41,21 +41,23 @@ good motions to return:
   minimum-time problems whose components no path constraint links.
 - ``"as_stated"``: solve the problem as given (for a flag known to be
   harmless).
-- ``"strict"``: raise :class:`IllPosedProblem` instead.
+- ``"strict"``: raise :class:`IllPosedProblemError` instead.
 
 ``"auto"`` picks :class:`SecondaryCost` for a degenerate problem and nothing
 otherwise. :class:`~auto_optimal_control.homotopy.Homotopy` applies it
 automatically and records it in the result.
 """
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 import sympy as sp
 
-from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
+from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint, UnitVector, Value
 
 
-class IllPosedProblem(ValueError):
+class IllPosedProblemError(ValueError):
     """The problem's optimal motion is not unique, and the policy is ``"strict"``."""
 
 
@@ -63,7 +65,7 @@ class IllPosedProblem(ValueError):
 # Analysis
 # =============================================================================
 
-def _terms(expr):
+def _terms(expr: sp.Expr) -> tuple[sp.Expr, ...]:
     """The additive terms of ``expr``, expanded when that is cheap."""
     expr = sp.sympify(expr)
     if expr == 0:
@@ -74,22 +76,23 @@ def _terms(expr):
 
 
 class _Partition:
-    def __init__(self, items):
+    def __init__(self, items: Sequence[sp.Symbol]) -> None:
         self.parent = {s: s for s in items}
 
-    def find(self, s):
+    def find(self, s: sp.Symbol) -> sp.Symbol:
         while self.parent[s] != s:
             self.parent[s] = self.parent[self.parent[s]]
             s = self.parent[s]
         return s
 
-    def join(self, symbols):
-        symbols = [s for s in symbols if s in self.parent]
-        for a, b in zip(symbols, symbols[1:]):
+    def join(self, symbols: Iterable[sp.Basic]) -> None:
+        """One group of ``symbols`` (those outside the partition are left out)."""
+        kept = [s for s in symbols if isinstance(s, sp.Symbol) and s in self.parent]
+        for a, b in pairwise(kept):
             self.parent[self.find(a)] = self.find(b)
 
-    def groups(self, order):
-        out = {}
+    def groups(self, order: Sequence[sp.Symbol]) -> list[list[sp.Symbol]]:
+        out: dict[sp.Symbol, list[sp.Symbol]] = {}
         for s in order:
             out.setdefault(self.find(s), []).append(s)
         return list(out.values())
@@ -99,8 +102,8 @@ class _Partition:
 class Component:
     """States and controls that no dynamics, cost term or end condition connects to the rest."""
 
-    states: tuple
-    controls: tuple
+    states: tuple[sp.Symbol, ...]
+    controls: tuple[sp.Symbol, ...]
     priced: bool
 
 
@@ -116,43 +119,43 @@ class Analysis:
     free; ``reasons`` the findings in words.
     """
 
-    components: tuple
-    slack: tuple
-    linked_by: tuple
-    unbounded: tuple
+    components: tuple[Component, ...]
+    slack: tuple[Component, ...]
+    linked_by: tuple[str, ...]
+    unbounded: tuple[sp.Symbol, ...]
     time_priced: bool
     free_final_time: bool
-    reasons: list = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
 
     @property
-    def degenerate(self):
+    def degenerate(self) -> bool:
         return bool(self.reasons)
 
     @property
-    def controlled(self):
+    def controlled(self) -> tuple[Component, ...]:
         return tuple(c for c in self.components if c.controls)
 
     @property
-    def separable(self):
+    def separable(self) -> bool:
         """Several controlled components and no path constraint linking them."""
         return len(self.controlled) > 1 and not self.linked_by
 
     @property
-    def pure_minimum_time(self):
+    def pure_minimum_time(self) -> bool:
         """The cost is only the final time (no component is priced)."""
         return self.time_priced and not any(c.priced for c in self.components)
 
-    def __str__(self):
+    def __str__(self) -> str:
         if not self.degenerate:
             return "well posed: every controlled part of the problem is priced"
         return "not unique as stated:\n" + "\n".join(f"- {r}" for r in self.reasons)
 
 
-def _names(symbols):
+def _names(symbols: Sequence[sp.Symbol]) -> str:
     return ", ".join(str(s) for s in symbols)
 
 
-def _unbounded_linear(problem):
+def _unbounded_linear(problem: OptimalControlProblem) -> tuple[sp.Symbol]:
     """Controls ``H`` is affine in, with an infinite bound (or none) on some side."""
     bounded = set()
     for cs in problem.control_sets:
@@ -164,13 +167,13 @@ def _unbounded_linear(problem):
     for u in problem.controls:
         if u in bounded:
             continue
-        exprs = (problem.running_cost,) + problem.dynamics
+        exprs = (problem.running_cost, *problem.dynamics)
         if all(sp.simplify(sp.diff(e, u, 2)) == 0 for e in exprs if e.has(u)):
             out.append(u)
     return tuple(out)
 
 
-def analyze(problem):
+def analyze(problem: OptimalControlProblem) -> Analysis:
     """Find, from the statement alone, whether ``problem`` has a unique optimal motion.
 
     Returns an :class:`Analysis`; see the module docs for the rules.
@@ -178,8 +181,8 @@ def analyze(problem):
     x, u = problem.states, problem.controls
     variables = set(x) | set(u)
     part = _Partition(x + u)
-    for s, f in zip(x, problem.dynamics):
-        part.join([s] + sorted(f.free_symbols & variables, key=str))
+    for s, f in zip(x, problem.dynamics, strict=True):
+        part.join([s, *sorted(f.free_symbols & variables, key=str)])
     for c in problem.terminal_constraints:
         part.join(sorted(c.free_symbols & variables, key=str))
     for cs in problem.control_sets:
@@ -238,7 +241,7 @@ def analyze(problem):
 # Policies
 # =============================================================================
 
-def _scale(problem, u):
+def _scale(problem: OptimalControlProblem, u: sp.Symbol) -> sp.Expr:
     for cs in problem.control_sets:
         if isinstance(cs, Box) and cs.control == u:
             bounds = [abs(b) for b in (cs.lower, cs.upper) if b.is_finite and b != 0]
@@ -247,13 +250,29 @@ def _scale(problem, u):
     return sp.S.One
 
 
-def _effort(problem, controls):
+def _effort(problem: OptimalControlProblem, controls: Sequence[sp.Symbol]) -> sp.Expr:
     return sum(((u / _scale(problem, u)) ** 2 for u in controls), sp.S.Zero) / 2
 
 
-def _rebuilt(problem, *, name, running_cost, params=None, final_time="keep", states=None,
-             controls=None, dynamics=None, initial_state=None, terminal_constraints=None,
-             control_sets=None, path_constraints=None, terminal_cost=None):
+def _rebuilt(
+    problem: OptimalControlProblem,
+    *,
+    name: str,
+    running_cost: sp.Expr,
+    params: Sequence[sp.Symbol] | None = None,
+    keep_final_time: bool = True,
+    final_time: Value | None = None,
+    states: Sequence[sp.Symbol] | None = None,
+    controls: Sequence[sp.Symbol] | None = None,
+    dynamics: Sequence[Value] | None = None,
+    initial_state: Mapping[sp.Symbol, Value] | None = None,
+    terminal_constraints: Sequence[sp.Expr] | None = None,
+    control_sets: Sequence[Box | UnitVector] | None = None,
+    path_constraints: Sequence[PathConstraint] | None = None,
+    terminal_cost: sp.Expr | None = None,
+) -> OptimalControlProblem:
+    """``problem`` with the given parts in place of its own (``final_time`` replaces
+    its own unless ``keep_final_time``)."""
     return OptimalControlProblem(
         name=name, time=problem.time,
         states=problem.states if states is None else states,
@@ -265,14 +284,14 @@ def _rebuilt(problem, *, name, running_cost, params=None, final_time="keep", sta
         terminal_constraints=(problem.terminal_constraints if terminal_constraints is None
                               else terminal_constraints),
         initial_time=problem.initial_time,
-        final_time=problem.final_time if final_time == "keep" else final_time,
+        final_time=problem.final_time if keep_final_time else final_time,
         params=problem.params if params is None else params,
         control_sets=problem.control_sets if control_sets is None else control_sets,
         path_constraints=problem.path_constraints if path_constraints is None
         else path_constraints, kinks=problem.kinks, certified=problem.certified)
 
 
-def _penalized(analysis):
+def _penalized(analysis: Analysis) -> tuple[sp.Symbol, ...]:
     # Every unpriced component: which one sets the time is not known in advance.
     controls = [u for c in analysis.slack for u in c.controls]
     controls += [u for u in analysis.unbounded if u not in controls]
@@ -289,16 +308,16 @@ class SecondaryCost:
     runtime). ``controls`` overrides which controls are penalized.
     """
 
-    weight: object = 1e-2
-    controls: tuple = None
+    weight: float | sp.Expr = 1e-2
+    controls: tuple[sp.Symbol, ...] | None = None
 
-    def apply(self, problem, analysis):
+    def apply(self, problem: OptimalControlProblem, analysis: Analysis) -> OptimalControlProblem:
         controls = _penalized(analysis) if self.controls is None else tuple(self.controls)
         cost = problem.running_cost + sp.sympify(self.weight) * _effort(problem, controls)
         return _rebuilt(problem, name=(problem.name or "problem") + "_secondary",
                         running_cost=cost)
 
-    def describe(self, analysis):
+    def describe(self, analysis: Analysis) -> str:
         controls = _penalized(analysis) if self.controls is None else self.controls
         return f"secondary cost {self.weight} * int (u / s)^2 / 2 on {_names(controls)}"
 
@@ -317,7 +336,7 @@ class Lexicographic:
 
     delta: float = 1e-2
 
-    def check(self, analysis):
+    def check(self, analysis: Analysis) -> None:
         if not analysis.pure_minimum_time:
             raise ValueError("the lexicographic policy needs a pure minimum-time problem")
         if analysis.linked_by:
@@ -330,17 +349,20 @@ class Lexicographic:
         if self.delta < 0:
             raise ValueError("delta must be >= 0")
 
-    def stages(self, problem, analysis):
+    def stages(
+        self, problem: OptimalControlProblem, analysis: Analysis,
+    ) -> tuple[list[tuple[OptimalControlProblem, list[int]]], OptimalControlProblem]:
         """``(components, final)``: one minimum-time problem per controlled component, with
         its state indices, and the fixed-time effort problem (its last parameter is
         ``t_f``)."""
         self.check(analysis)
         index = {s: i for i, s in enumerate(problem.states)}
-        own = []
+        own: list[tuple[OptimalControlProblem, list[int]]] = []
         for k, c in enumerate(analysis.controlled):
             states = set(c.states)
             idx = [index[s] for s in c.states]
-            within = lambda e: (e.free_symbols & set(problem.states)) <= states
+            def within(e: sp.Expr, states: set[sp.Symbol] = states) -> bool:
+                return (e.free_symbols & set(problem.states)) <= states
             sub = _rebuilt(
                 problem, name=f"{problem.name or 'problem'}_part{k}",
                 running_cost=problem.running_cost, states=c.states, controls=c.controls,
@@ -356,11 +378,11 @@ class Lexicographic:
         tf = sp.Symbol("t_f_lex", positive=True)
         final = _rebuilt(problem, name=(problem.name or "problem") + "_lexicographic",
                          running_cost=_effort(problem, problem.controls),
-                         terminal_cost=sp.S.Zero, params=problem.params + (tf,),
-                         final_time=tf)
+                         terminal_cost=sp.S.Zero, params=(*problem.params, tf),
+                         keep_final_time=False, final_time=tf)
         return own, final
 
-    def describe(self, analysis):
+    def describe(self, analysis: Analysis) -> str:
         return (f"lexicographic: minimum time T* per component, then minimum effort at "
                 f"t_f = (1 + {self.delta}) T*")
 
@@ -368,12 +390,12 @@ class Lexicographic:
 POLICIES = ("auto", "as_stated", "strict")
 
 
-def resolve(policy, analysis):
+def resolve(policy: str | Lexicographic | SecondaryCost, analysis: Analysis) -> Lexicographic | SecondaryCost | None:
     """The policy to apply: ``None`` (solve as stated), or a policy object.
 
     ``"auto"``: :class:`SecondaryCost` when ``analysis.degenerate``, else
     ``None``. ``"as_stated"``: ``None``. ``"strict"``: ``None``, or raise
-    :class:`IllPosedProblem` when degenerate. A policy object is returned as
+    :class:`IllPosedProblemError` when degenerate. A policy object is returned as
     it is (when the problem is not degenerate too: the user asked for it).
     """
     if isinstance(policy, (SecondaryCost, Lexicographic)):
@@ -384,6 +406,6 @@ def resolve(policy, analysis):
     if policy == "as_stated" or not analysis.degenerate:
         return None
     if policy == "strict":
-        raise IllPosedProblem(f"{analysis}\nChoose a policy: SecondaryCost(weight), "
-                              "Lexicographic(delta), or 'as_stated' to solve it anyway.")
+        raise IllPosedProblemError(f"{analysis}\nChoose a policy: SecondaryCost(weight), "
+                                   "Lexicographic(delta), or 'as_stated' to solve it anyway.")
     return SecondaryCost()

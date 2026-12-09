@@ -18,70 +18,153 @@ A *snapshot* is the state of the route at a failed step, written when
 and seed and try a rule on it in seconds (:func:`replay`).
 """
 
-import os
 import pickle
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution, SingleShooting
+
+#: A value JSON can hold (read-only containers, so a ``dict[str, int]`` is one).
+Json: TypeAlias = "str | int | float | bool | Sequence[Json] | Mapping[str, Json] | None"
+#: A route of the parallel portfolio as it ended: ``(route, seconds, outcome)``.
+Route: TypeAlias = tuple[int, float, str]
+#: The counter tables of :class:`Diagnostics`.
+Counter: TypeAlias = Literal["evaluations", "steps", "rejected", "rules", "oracles"]
+COUNTERS: tuple[Counter, ...] = ("evaluations", "steps", "rejected", "rules", "oracles")
+
+
+class DiagnosticsRecord(TypedDict):
+    """:meth:`Diagnostics.as_dict`: the counters, snapshot paths and routes, as plain data."""
+
+    evaluations: dict[str, int]
+    steps: dict[str, int]
+    rejected: dict[str, int]
+    rules: dict[str, int]
+    oracles: dict[str, int]
+    snapshots: list[str]
+    routes: list[list[int | float | str]]
+
+
+class SnapshotSide(TypedDict):
+    """One side of a failed step: its structure, seed, regularization and offsets."""
+
+    arcs: list[tuple[str, int]]
+    values: Sequence[Sequence[float | NDArray[np.float64]]]
+    base: NDArray[np.float64]
+    le: float
+    off: NDArray[np.float64]
+
+
+class SnapshotPayload(TypedDict):
+    """What the route writes at a failed step (:meth:`Diagnostics.snapshot`)."""
+
+    params: NDArray[np.float64]
+    path_tol: float
+    frac: float
+    f: float
+    ds: float
+    before: SnapshotSide
+    attempt: SnapshotSide
+
+
+class Snapshot(SnapshotPayload):
+    """A snapshot as read back (:func:`load_snapshot`): the payload, the failure's
+    class and the solve's tag."""
+
+    failure: str
+    tag: str | None
 
 
 class Diagnostics:
     """Counters of one solve (see the module docstring)."""
 
-    def __init__(self):
-        self.evaluations = {}
-        self.steps = {}
-        self.rejected = {}
-        self.rules = {}
-        self.oracles = {}
-        self.snapshots = []
-        #: The parallel portfolio's routes (R15): ``[route, seconds, outcome]`` as each
-        #: ended, or was stopped when another found the answer.
-        self.routes = []
-        self._per_class = {}
+    def __init__(self) -> None:
+        self.evaluations: dict[str, int] = {}
+        self.steps: dict[str, int] = {}
+        self.rejected: dict[str, int] = {}
+        self.rules: dict[str, int] = {}
+        self.oracles: dict[str, int] = {}
+        self.snapshots: list[str] = []
+        #: The parallel portfolio's routes (R15) as each ended, or was stopped when
+        #: another found the answer.
+        self.routes: list[Route] = []
+        self._per_class: dict[str, int] = {}
+
+    def table(self, name: Counter) -> dict[str, int]:
+        """The counter table ``name``."""
+        tables = {"evaluations": self.evaluations, "steps": self.steps, "rejected": self.rejected,
+                  "rules": self.rules, "oracles": self.oracles}
+        return tables[name]
 
     @staticmethod
-    def _add(table, key, n=1):
+    def _add(table: dict[str, int], key: str, n: int = 1) -> None:
         table[key] = table.get(key, 0) + n
 
-    def step(self, outcome):
+    def step(self, outcome: str) -> None:
         self._add(self.steps, outcome)
 
-    def reject(self, reason):
+    def reject(self, reason: str) -> None:
         self._add(self.rejected, reason)
 
-    def fired(self, rule):
+    def fired(self, rule: str) -> None:
         self._add(self.rules, rule)
 
-    def oracle(self, lemma):
+    def oracle(self, lemma: str) -> None:
         self._add(self.oracles, lemma)
 
-    def snapshot(self, directory, tag, failure, payload, per_class=2):
+    def merge(self, other: DiagnosticsRecord) -> None:
+        """Add the counters of another solve's record (a route run in its own process)."""
+        for name in COUNTERS:
+            table = self.table(name)
+            for key, n in other[name].items():
+                self._add(table, key, n)
+
+    def snapshot(
+        self, directory: str | None, tag: str | None, failure: str, payload: SnapshotPayload,
+        per_class: int = 2,
+    ) -> str | None:
         """Write ``payload`` for a failure of class ``failure`` (at most ``per_class``
         per class and solve); returns the path or None."""
         if directory is None or self._per_class.get(failure, 0) >= per_class:
             return None
         self._add(self._per_class, failure)
-        os.makedirs(directory, exist_ok=True)
+        Path(directory).mkdir(parents=True, exist_ok=True)
         safe = "".join(ch if ch.isalnum() or ch in "@._" else "_" for ch in f"{tag or 'solve'}-{failure}")
-        path = os.path.join(directory, f"{safe}-{self._per_class[failure]}.pkl")
-        with open(path, "wb") as fo:
-            pickle.dump({"failure": failure, "tag": tag, **payload}, fo)
-        self.snapshots.append(path)
-        return path
+        path = Path(directory) / f"{safe}-{self._per_class[failure]}.pkl"
+        with path.open("wb") as fo:
+            pickle.dump(Snapshot(failure=failure, tag=tag, **payload), fo)
+        self.snapshots.append(str(path))
+        return str(path)
 
-    def as_dict(self):
-        return {"evaluations": dict(self.evaluations), "steps": dict(self.steps),
-                "rejected": dict(self.rejected), "rules": dict(self.rules),
-                "oracles": dict(self.oracles), "snapshots": list(self.snapshots),
-                "routes": [list(r) for r in getattr(self, "routes", [])]}
+    def as_dict(self) -> DiagnosticsRecord:
+        return DiagnosticsRecord(
+            evaluations=dict(self.evaluations), steps=dict(self.steps), rejected=dict(self.rejected),
+            rules=dict(self.rules), oracles=dict(self.oracles), snapshots=list(self.snapshots),
+            routes=[list(r) for r in self.routes])
 
 
-def load_snapshot(path):
-    with open(path, "rb") as fi:
+def as_json(record: DiagnosticsRecord) -> dict[str, Json]:
+    """``record`` as a JSON object (for a census row)."""
+    return {"evaluations": record["evaluations"], "steps": record["steps"],
+            "rejected": record["rejected"], "rules": record["rules"], "oracles": record["oracles"],
+            "snapshots": record["snapshots"], "routes": record["routes"]}
+
+
+def load_snapshot(path: str | Path) -> Snapshot:
+    """A snapshot written by :meth:`Diagnostics.snapshot`."""
+    with Path(path).open("rb") as fi:
         return pickle.load(fi)
 
 
-def rebuild(h, snap, at="attempt"):
+def rebuild(
+    h: "Homotopy", snap: Snapshot, at: Literal["attempt", "before"] = "attempt",
+) -> "tuple[MultiArcShooting | SingleShooting, NDArray[np.float64], float, NDArray[np.float64]]":
     """The shooting problem and seed of a snapshot: ``(shoot, guess, le, off)``.
 
     ``at="attempt"`` rebuilds the failed step (its structure and seed at the step's
@@ -97,10 +180,12 @@ def rebuild(h, snap, at="attempt"):
     return sh, guess, le, off
 
 
-def replay(h, snap, at="attempt"):
+def replay(
+    h: "Homotopy", snap: Snapshot, at: Literal["attempt", "before"] = "attempt",
+) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution, dict[str, int]]":
     """Solve a snapshot's step again with ``h``'s current rules: ``(shoot, sol, failures)``,
     with ``failures`` the evaluations that failed, by class."""
-    from .shooting import SingleShooting
+    from auto_optimal_control.shooting import SingleShooting
 
     h.params = np.asarray(snap["params"], dtype=float)
     side = snap[at]

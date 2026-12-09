@@ -86,29 +86,68 @@ fixed end state that already violates a limit is reported the same way, at once.
 """
 
 import itertools
+import logging
+import math
 import time
 import warnings
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeVar, Unpack
 
 import numpy as np
 import sympy as sp
+from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.build import build_kernels
-from auto_optimal_control.policy import (Lexicographic, SecondaryCost, _effort, _penalized,
-                                         analyze, resolve)
-from auto_optimal_control.pontryagin import (BARRIER_POWER, OUTLINE_ABOVE_OPS,
-                                             bang_bang_controls, derive)
+from auto_optimal_control.build import build_kernels, running_cost
+from auto_optimal_control.diagnostics import Diagnostics, DiagnosticsRecord
+from auto_optimal_control.expressions import substitute
+from auto_optimal_control.pipeline import (
+    Accept,
+    ExactContext,
+    Fold,
+    Leg,
+    LegMemory,
+    Reject,
+    Rescued,
+    Retry,
+    RouteState,
+    Settle,
+    SettleContext,
+    SolveStructure,
+    StepContext,
+    Turn,
+    default_pipelines,
+)
+from auto_optimal_control.policy import Lexicographic, SecondaryCost, _effort, _penalized, analyze, resolve
+from auto_optimal_control.pontryagin import BARRIER_POWER, OUTLINE_ABOVE_OPS, bang_bang_controls, derive
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
-from auto_optimal_control.diagnostics import Diagnostics
-from auto_optimal_control.pipeline import (PREDICT, SETTLE, SETTLE_START, STEP_ACCEPTED_CAP,
-                                           STEP_ACCEPTED_SIZE,
-                                           STEP_FAILED_RESCUE, STEP_FAILED_SIZE,
-                                           STEP_FAILED_SPLIT, Accept, Reject, Rescued, Retry,
-                                           SettleContext, StepContext, Turn, default_pipelines,
-                                           failure_pipelines, settle_pipelines, EXACT_REJECTED,
-                                           ExactContext, exact_pipelines)
-from auto_optimal_control.shooting import (MultiArcShooting, ShootingError, SingleShooting, _chains_of,
-                                           sample_segment)
+from auto_optimal_control.shooting import (
+    ArcEntry,
+    ArcTrajectory,
+    ArcValues,
+    MultiArcOptions,
+    MultiArcShooting,
+    NamedEntry,
+    Sampler,
+    ShootingError,
+    SingleShooting,
+    Tolerances,
+    _chains_of,
+    sample_segment,
+)
+
+if TYPE_CHECKING:
+    from multiprocessing.connection import Connection
+    from pathlib import Path
+
+    from numpy.random import Generator
+
+    from auto_optimal_control.build import Kernels, Trajectory
+    from auto_optimal_control.certificates import Certificates
+    from auto_optimal_control.shooting import ShootingSolution
+
+logger = logging.getLogger(__name__)
 
 # The path of the continuation is followed to 1e-6: a rough Jacobian steers Newton as well.
 PATH_JACOBIAN_RTOL = 1e-7
@@ -164,7 +203,14 @@ _FAILURES = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.lin
 # The regularized and exact problems
 # =============================================================================
 
-def _copy(problem, *, name, running_cost, params, path_constraints):
+def _copy(
+    problem: OptimalControlProblem,
+    *,
+    name: str,
+    running_cost: sp.Expr,
+    params: Sequence[sp.Symbol],
+    path_constraints: Sequence[PathConstraint],
+) -> OptimalControlProblem:
     return OptimalControlProblem(
         name=name, time=problem.time, states=problem.states, controls=problem.controls,
         dynamics=problem.dynamics, running_cost=running_cost,
@@ -174,7 +220,9 @@ def _copy(problem, *, name, running_cost, params, path_constraints):
         path_constraints=path_constraints, kinks=problem.kinks, certified=problem.certified)
 
 
-def regularize(problem, bang_bang=None):
+def regularize(
+    problem: OptimalControlProblem, bang_bang: Sequence[sp.Symbol] | None = None,
+) -> tuple[OptimalControlProblem, sp.Symbol | None, tuple[sp.Symbol, ...]]:
     """The problem with a smoothing weight, and a penalty weight and an offset per path constraint.
 
     Each bang-bang control ``u`` in ``[lo, hi]`` gets
@@ -206,13 +254,13 @@ def regularize(problem, bang_bang=None):
     rhos = tuple(sp.Symbol(RHO + c.name, nonnegative=True) for c in problem.path_constraints)
     offs = tuple(sp.Symbol(OFF + c.name, real=True) for c in problem.path_constraints)
     limits = [PathConstraint(c.expr - o, c.name, penalty=r)
-              for c, r, o in zip(problem.path_constraints, rhos, offs)]
+              for c, r, o in zip(problem.path_constraints, rhos, offs, strict=True)]
     reg = _copy(problem, name=(problem.name or "problem") + "_regularized", running_cost=cost,
                 params=params + list(rhos) + list(offs), path_constraints=limits)
     return reg, eps, rhos
 
 
-def exact(problem):
+def exact(problem: OptimalControlProblem) -> OptimalControlProblem:
     """The problem with its path-constraint penalties removed."""
     return _copy(problem, name=problem.name or "problem", running_cost=problem.running_cost,
                  params=problem.params,
@@ -220,7 +268,9 @@ def exact(problem):
                                    for c in problem.path_constraints])
 
 
-def barrier(problem, bang_bang=None):
+def barrier(
+    problem: OptimalControlProblem, bang_bang: tuple[sp.Symbol, ...] | None = None,
+) -> tuple[OptimalControlProblem, sp.Symbol | None, tuple[sp.Symbol, ...]]:
     """The problem with a smoothing weight, and a barrier weight and an offset per path constraint.
 
     As :func:`regularize`, with each limit's exterior penalty replaced by the interior
@@ -234,17 +284,111 @@ def barrier(problem, bang_bang=None):
     """
     reg, eps, rhos = regularize(problem, bang_bang)
     deltas = tuple(sp.Symbol(BAR + c.name, nonnegative=True) for c in problem.path_constraints)
-    swap = dict(zip(rhos, deltas))
+    swap = dict(zip(rhos, deltas, strict=True))
     bar = _copy(reg, name=(problem.name or "problem") + "_barrier", running_cost=reg.running_cost,
                 params=[swap.get(q, q) for q in reg.params],
                 path_constraints=[PathConstraint(c.expr, c.name, barrier=d)
-                                  for c, d in zip(reg.path_constraints, deltas)])
+                                  for c, d in zip(reg.path_constraints, deltas, strict=True)])
     return bar, eps, deltas
 
 
 # =============================================================================
 # Results
 # =============================================================================
+
+
+#: The initial costates' distribution: a box ``(low, high)``, or a function of a generator.
+Costates: TypeAlias = tuple[Sequence[float], Sequence[float]] | Sampler
+#: The final time's distribution: an interval ``(low, high)``, or a function of a generator.
+FinalTime: TypeAlias = tuple[float, float] | Sampler
+
+
+class SolveOptions(TypedDict, total=False):
+    """The keyword options of :meth:`Homotopy.solve` (see :meth:`Homotopy._solve`)."""
+
+    n_tries: int
+    seed: "int | Generator"
+    eps0: float | None
+    s_max: float
+    max_steps: int
+    n_jitter: int
+    tol: float
+
+
+class Reading(TypedDict):
+    """A regularized solution as :meth:`Homotopy._read` labels it: the samples ``t``,
+    ``z``, ``u``, the duration ``T`` from ``t0`` to ``tf``, the start ``z0``, per limit
+    its violated intervals, and per bang-bang control its bound labels (1, 0, -1)."""
+
+    t: NDArray[np.float64]
+    z: NDArray[np.float64]
+    u: NDArray[np.float64]
+    T: float
+    t0: float
+    tf: float
+    z0: NDArray[np.float64]
+    violated: list[list[tuple[float, float]]]
+    labels: dict[sp.Symbol, NDArray[np.int64]]
+
+
+#: A candidate structure's event, by time: ``(kind, limit or control, start, end, joined)``;
+#: a boundary arc or touch names its limit, a singular arc or switch its control (a switch
+#: has ``start == end``), and ``joined`` marks a singular arc that follows a boundary arc.
+Event = tuple[str, "int | sp.Symbol", float, float, bool]
+#: A candidate structure's special arcs and switches: ``(kind, limit or control, start, end)``.
+Candidate = list[tuple[str, "int | sp.Symbol", float, float]]
+#: A candidate's guess for one arc, by kind: ``[t_in, t_out, None]`` for a boundary arc,
+#: ``[t_c, None]`` for a touch (their jumps fitted later), ``(t_in, t_out)`` for a singular
+#: arc, ``t_out`` for a joined one and ``t_s`` for a switch.
+Guess = float | tuple[float, float] | list[float | None]
+#: The fixed initial or final state as a function of the parameters.
+EndFn = Callable[[Sequence[float]], Sequence[float]]
+#: A structure solved at a smoothing weight: ``(cost or weight, shooting, solution)``.
+Solved = tuple[float, MultiArcShooting | SingleShooting, "ShootingSolution"]
+#: A structure as given (its arcs and values) and its solve.
+Speculated = tuple[
+    tuple[Sequence[tuple[str, int]], Sequence[Sequence[float | NDArray[np.float64]]]],
+    MultiArcShooting | SingleShooting,
+    "ShootingSolution",
+]
+
+
+#: Either kind of shooting, kept through a method that copies one.
+ShootingT = TypeVar("ShootingT", bound=SingleShooting)
+
+
+def _arc_id(aid: int | None) -> int:
+    """A held segment's arc id (a free segment has none)."""
+    if aid is None:
+        raise ValueError("a held segment names its arc")
+    return aid
+
+
+def _control_of(named: "int | sp.Symbol") -> sp.Symbol:
+    """The control a singular arc or switch of a candidate structure names."""
+    if not isinstance(named, sp.Symbol):
+        raise TypeError(f"limit {named} where a control was expected")
+    return named
+
+#: A newborn arc and its values: ``((kind, limit), (entry, exit, jumps))`` for a boundary
+#: arc, ``((kind, limit), (time, jump))`` for a touch.
+Born = tuple[tuple[str, int], tuple[float, float] | tuple[float, float, NDArray[np.float64]]]
+#: Equations' residual ``R``, or ``(R, J)`` with their Jacobian.
+Equations = NDArray[np.float64] | tuple[NDArray[np.float64], NDArray[np.float64]]
+
+
+class BlockSystem(Protocol):
+    """One component's equations in its costates at ``t_f`` (and in ``t_f`` when
+    ``free``): ``R``, or ``(R, J)`` with the Jacobian."""
+
+    def __call__(
+        self, lam: NDArray[np.float64], tf: float, free: bool, with_jacobian: bool = True, /,
+    ) -> "Equations": ...
+
+
+#: A structure: its arcs ``(kind, limit)`` and their values.
+Structure = tuple[list[tuple[str, int]], list[ArcValues]]
+
 
 @dataclass
 class Step:
@@ -259,11 +403,33 @@ class Step:
 
     s: float
     eps: float
-    rho: np.ndarray
+    rho: NDArray[np.float64]
     residual: float
     candidates: int = 0
     accepted: bool = False
-    structure: tuple = ()
+    structure: tuple[ArcEntry, ...] = ()
+
+
+
+@dataclass
+class _PenaltyState:
+    """The penalty route's last solution: ``(le, m)`` and ``(v, sol)`` there, and the
+    one before (``(v, step)``) for the secant guess; ``deadline`` its time budget."""
+
+    le: float
+    m: NDArray[np.float64]
+    v: NDArray[np.float64]
+    sol: "ShootingSolution"
+    prev: tuple[NDArray[np.float64], float] | None = None
+    deadline: float = math.inf
+
+
+@dataclass
+class _BarrierState:
+    """The barrier route's last solution ``v`` and the one before (``(v, step)``)."""
+
+    v: NDArray[np.float64]
+    prev: tuple[NDArray[np.float64], float] | None = None
 
 
 @dataclass
@@ -283,22 +449,22 @@ class HomotopyResult:
     ``stages`` holds the minimum-time result of each component.
     """
 
-    solution: object
-    shooting: object
-    arcs: tuple
+    solution: "ShootingSolution | None"
+    shooting: MultiArcShooting | SingleShooting | None
+    arcs: "tuple[NamedEntry, ...]"
     exact: bool
     objective: float
-    params: np.ndarray
-    steps: list = field(default_factory=list)
+    params: NDArray[np.float64] | None
+    steps: list[Step] = field(default_factory=list)
     tries: int = 0
     message: str = ""
     policy: str = ""
-    stages: list = field(default_factory=list)
+    stages: list["HomotopyResult"] = field(default_factory=list)
     #: What the solve ran into (:class:`~auto_optimal_control.diagnostics.Diagnostics`).
-    diagnostics: dict = field(default_factory=dict)
+    diagnostics: DiagnosticsRecord = field(default_factory=lambda: Diagnostics().as_dict())
 
     @property
-    def success(self):
+    def success(self) -> bool:
         return self.exact
 
 
@@ -333,13 +499,25 @@ class Homotopy:
         their arcs are solved at run time (:func:`~auto_optimal_control.pontryagin.derive`).
     """
 
-    def __init__(self, problem, *, cache_dir=None, rtol=1e-12, atol=1e-12, verbose=False,
-                 policy="auto", outline_above=OUTLINE_ABOVE_OPS):
+    #: The route's integration tolerance (Rule R74), None for the shooting's own.
+    path_rtol: float | None = None
+
+    def __init__(
+        self,
+        problem: OptimalControlProblem,
+        *,
+        cache_dir: "Path | None" = None,
+        rtol: float = 1e-12,
+        atol: float = 1e-12,
+        verbose: bool = False,
+        policy: str | Lexicographic | SecondaryCost = "auto",
+        outline_above: int = OUTLINE_ABOVE_OPS,
+    ) -> None:
         self.stated = problem
         self.analysis = analyze(problem)
         self.policy = resolve(policy, self.analysis)
         self.policy_text = "" if self.policy is None else self.policy.describe(self.analysis)
-        self._stages = None
+        self._stages: list[tuple[Homotopy, list[int]]] | None = None
         if isinstance(self.policy, SecondaryCost):
             problem = self.policy.apply(problem, self.analysis)
         elif isinstance(self.policy, Lexicographic):
@@ -353,9 +531,10 @@ class Homotopy:
             warnings.warn(f"{name}: {self.analysis}\nApplied the default policy, "
                           f"{self.policy_text}. Pass policy= to choose another.", stacklevel=2)
         self.problem = problem
-        self.params = None
+        #: The problem's parameters of the current solve (none before one).
+        self.params: NDArray[np.float64] = np.zeros(0)
         self.cache_dir = cache_dir
-        self.options = dict(rtol=rtol, atol=atol)
+        self.options: Tolerances = {"rtol": rtol, "atol": atol}
         self.verbose = verbose
         self.attempt_evaluations = 60      # MINPACK evaluations per exact attempt
         self.attempt_nfev = 50000          # right-hand-side evaluations per arc
@@ -371,7 +550,7 @@ class Homotopy:
         self.active_set_seconds = 60.0     # time budget of the active-set route (see below)
         #: Wall-clock budget of a whole solve, the reversed problem (rule R4) and the
         #: parallel routes' grace included; None leaves each route its own budget.
-        self.solve_seconds = None
+        self.solve_seconds: float | None = None
         self._solve_end = None
         self.active_set_backtracks = 8     # structures the active-set route may back out of
         # Where the limit offsets start: "together" (just above every peak) or "staggered"
@@ -392,8 +571,7 @@ class Homotopy:
         self.stall_seconds = 60.0
         #: The path step's rules at each hook (``pipeline.py``): a hook's behaviour is
         #: the composition of its pipeline's rules that are on.
-        self.pipelines = {**default_pipelines(), **settle_pipelines(), **failure_pipelines(),
-                          **exact_pipelines()}
+        self.pipelines = default_pipelines()
         #: Run the portfolio's routes at once in forked processes (one core each).
         self.parallel_routes = False
         #: Rule R72 (Observation O7): with parallel routes, the first ``route_width`` start
@@ -607,7 +785,10 @@ class Homotopy:
         #: Rule R103: an exact answer whose only fault is a rising multiplier on an order-1
         #: arc is split there (the route's split candidates, offered to the exact problem).
         self.exact_splits = False
-        self._route_start = None
+        self._route_start: HomotopyResult | None = None
+        #: The contraction above which the current step's chord gives up (R37), while
+        #: a steered step is being solved.
+        self._reject_theta: float | None = None
         #: The exact solve starts with Newton steps (fresh Jacobians) from the path
         #: solution, and falls back to MINPACK only if they do not reach the tolerance.
         self.exact_newton = True
@@ -628,20 +809,20 @@ class Homotopy:
         #: (None: none), named by ``snapshot_tag``; ``check_lemmas`` runs the lemma
         #: oracles on every path solution (slow: for development).
         self.diagnostics = Diagnostics()
-        self.snapshot_dir = None
-        self.snapshot_tag = None
+        self.snapshot_dir: str | None = None
+        self.snapshot_tag: str | None = None
         self.check_lemmas = False
         #: Path solves the active-set route may make (a budget that does not depend on
         #: the machine; ``active_set_seconds`` is the wall-clock one).
         self.max_path_solves = 1500        # rule R2: neutral on the census (see the note)
         self.edge_exits = False         # rule R8: tried, no gain (see the note)
-        self._certificates = None
+        self._certificates: Certificates | None = None
         self.penalty_seconds = 300.0       # time budget of the penalty route
         #: Rule R104 (Lemma IP): the barrier route goes first, with the other routes as
         #: its fallback, within this budget.
         self.barrier_route = False
         self.barrier_seconds = 60.0
-        self.path_options = dict(rtol=rtol, atol=atol)    # along the active-set route
+        self.path_options: Tolerances = {"rtol": rtol, "atol": atol}    # along the active-set route
         self.path_evaluations = 240        # MINPACK evaluations per solve on that route
         self.path_fallback = 1e-2          # a chord step that ends below this earns MINPACK
         # Picking a new structure: with parallel > 1, each candidate and `variants` jittered
@@ -681,7 +862,7 @@ class Homotopy:
         #: Rule R24: the active-set route brings the limits in with the secondary weight
         #: this many times its value, then walks it down to its value (Lemma W); None
         #: or 1: at its value throughout.
-        self.weight_start = None
+        self.weight_start: int | None = None
         self.regularized_source = kernel_problem
         self.regularized, self.eps_symbol, self.rho_symbols = regularize(kernel_problem,
                                                                         self.bang_bang)
@@ -695,7 +876,7 @@ class Homotopy:
         self.nc = len(problem.path_constraints)
         self._kx = None
         self._kb = None
-        self._ends = None
+        self._ends: tuple[EndFn | None, EndFn | None] | None = None
         self._seed_key = self._seed = None
         t, x, p = problem.time, problem.states, problem.params
         self._terminal = sp.lambdify((t, x, p), problem.terminal_cost, "numpy")
@@ -707,18 +888,18 @@ class Homotopy:
         if MultiArcShooting.closed_free_default:
             _chains_of(self.kr)
 
-    def _say(self, *args):
+    def _say(self, *args: str) -> None:
         if self.verbose:
-            print(*args)
+            logger.info(' '.join(map(str, args)))
 
-    def _detail(self, *args):
+    def _detail(self, *args: str) -> None:
         if self.verbose and self.verbose > 1:
-            print(*args)
+            logger.info(' '.join(map(str, args)))
 
     # -- kernels and parameters ---------------------------------------------
 
     @property
-    def exact_kernels(self):
+    def exact_kernels(self) -> "Kernels":
         """Kernels of the exact problem: singular arcs derived when there are
         bang-bang controls; otherwise the regularized kernels (at ``rho = 0``
         they are the exact ones)."""
@@ -732,7 +913,7 @@ class Homotopy:
         return self._kx
 
     @property
-    def barrier_kernels(self):
+    def barrier_kernels(self) -> "Kernels":
         """Kernels of the barrier problem (:func:`barrier`), built on first use: the
         barrier route's (rule R104)."""
         if self._kb is None:
@@ -742,12 +923,14 @@ class Homotopy:
                                      cache_dir=self.cache_dir)
         return self._kb
 
-    def exact_params(self):
+    def exact_params(self) -> NDArray[np.float64]:
         if self.bang_bang:
             return self.params.copy()
         return self.regularized_params(None, np.zeros(self.nc))
 
-    def regularized_params(self, eps, rho, off=None):
+    def regularized_params(
+        self, eps: float | None, rho: NDArray[np.float64], off: NDArray[np.float64] | None = None,
+    ) -> NDArray[np.float64]:
         """The regularized problem's parameter vector at smoothing ``eps``, penalty
         weights ``rho`` and limit offsets ``off`` (default zero: the exact limits)."""
         p = list(self.params)
@@ -760,12 +943,12 @@ class Homotopy:
         off = np.zeros(self.nc) if off is None else off
         return np.array(p + list(rho) + list(off), dtype=float)
 
-    def _weight_route(self):
+    def _weight_route(self) -> bool:
         """Rule R24 applies: a numeric secondary weight and no bang-bang smoothing (with
         smoothing the route walks eps, and a weight route would repeat the first)."""
         return self.weight_symbol is not None and not self.bang_bang
 
-    def _eps_at(self, le):
+    def _eps_at(self, le: float) -> np.float64 | None:
         """The ``eps`` argument of :meth:`regularized_params` at route coordinate ``le``:
         the smoothing weight, the secondary weight while rule R24 has it away from its
         value, else None."""
@@ -775,7 +958,9 @@ class Homotopy:
             return 10.0 ** le
         return None
 
-    def _weight_moved(self, sol, le_from, le_to, tol=1e-10):
+    def _weight_moved(
+        self, sol: "ShootingSolution", le_from: float, le_to: float, tol: float = 1e-10,
+    ) -> "tuple[ShootingSolution, float] | None":
         """Rule R24: the unconstrained solution ``sol`` at secondary weight ``10^le_from``
         carried to ``10^le_to`` by Newton steps along ``log w`` (halved on failure):
         ``(sol, le_to)``, or None. Off the limits the path is smooth in ``w``."""
@@ -786,29 +971,29 @@ class Homotopy:
             nxt = le_to if abs(ds) >= abs(le_to - le) else le + ds
             shoot = self._smoothed([], self._eps_at(nxt), np.zeros(self.nc))
             try:
-                r = shoot.solve_newton(v, tol=tol, max_iterations=12)
+                attempt = shoot.solve_newton(v, tol=tol, max_iterations=12)
             except _FAILURES:
-                r = None
-            if r is None or not r.success:
+                attempt = None
+            if attempt is None or not attempt.success:
                 ds *= 0.5
                 continue
-            le, v = nxt, r.v
+            le, v, r = nxt, attempt.v, attempt
         return r, le_to
 
-    def objective(self, shooting, v):
+    def objective(self, shooting: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> float:
         """``phi(t_f, x(t_f)) + int L`` of the exact problem at ``v``."""
         if isinstance(shooting, MultiArcShooting):
             _, _, segs = shooting._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
-            running = float(sum(r["cost"] for *_, r in segs))
+            running = running_cost(r for *_, r in segs)
             tf, xf = segs[-1][3], segs[-1][-1]["z"][:shooting.kernels.N_STATES]
         else:
             x0, lam0, _, tf = shooting.unpack(v)
             r = shooting.kernels.propagate(shooting.t0, np.concatenate([x0, lam0]), tf,
                                            shooting.params, cost=True, **self.options)
-            running, xf = float(r["cost"]), r["z"][:shooting.kernels.N_STATES]
+            running, xf = running_cost([r]), r["z"][:shooting.kernels.N_STATES]
         return running + float(self._terminal(tf, list(xf), list(self.params)))
 
-    def _end_functions(self):
+    def _end_functions(self) -> tuple[EndFn | None, EndFn | None]:
         """``(start, at_end)``: the fixed initial and final states as functions of the
         parameters, each None where an end is not fixed in every state, or both None if
         some limit depends on time. Built once per problem."""
@@ -831,7 +1016,7 @@ class Homotopy:
             self._ends = (start, at_end) if ok else (None, None)
         return self._ends
 
-    def _limits_broken_at_the_ends(self):
+    def _limits_broken_at_the_ends(self) -> list[str]:
         """Path constraints the fixed initial or final state already violates.
 
         No motion can satisfy them, whatever the search does; finding that
@@ -855,7 +1040,7 @@ class Homotopy:
 
     # -- step 2: sampling -----------------------------------------------------
 
-    def _free_arc_params(self):
+    def _free_arc_params(self) -> list[int]:
         """Indices of the parameters that matter off the path constraints."""
         problem = self.problem
         exprs = [*problem.dynamics, problem.running_cost, problem.terminal_cost,
@@ -866,7 +1051,7 @@ class Homotopy:
         used = set().union(*(sp.sympify(e).free_symbols for e in exprs))
         return [i for i, s_ in enumerate(problem.params) if s_ in used]
 
-    def _separate_blocks(self, shoot):
+    def _separate_blocks(self, shoot: SingleShooting) -> list[tuple[NDArray[np.int64], NDArray[np.int64]]] | None:
         """Per controlled component, its state indices and its terminal rows, or None.
 
         Only for a free final time with no terminal cost, each component fixing its
@@ -879,7 +1064,7 @@ class Homotopy:
                 or shoot.n_free or k.N_SWITCHING):
             return None
         index = {s: i for i, s in enumerate(problem.states)}
-        terminal = [{index[s] for s in psi.free_symbols if s in index}
+        terminal = [{index[s] for s in psi.free_symbols if isinstance(s, sp.Symbol) and s in index}
                     for psi in problem.terminal_constraints]
         blocks, covered = [], set()
         for part in parts:
@@ -891,13 +1076,17 @@ class Homotopy:
             blocks.append((np.array(states), np.array(rows)))
         return blocks if len(covered) == len(index) else None
 
-    def _block_system(self, shoot, states, rows):
+    def _block_system(
+        self, shoot: SingleShooting, states: NDArray[np.int64], rows: NDArray[np.int64],
+    ) -> "BlockSystem":
         """One component's equations ``(R, J)`` in its costates, and ``t_f`` when it is free."""
         k = shoot.kernels
         n = k.N_STATES
         nu = np.zeros(k.N_MULTIPLIERS)
 
-        def system(lam, tf, free, with_jacobian=True):
+        def system(
+            lam: NDArray[np.float64], tf: float, free: bool, with_jacobian: bool = True,
+        ) -> NDArray[np.float64] | tuple[NDArray[np.float64], NDArray[np.float64]]:
             lam0 = np.zeros(n)
             lam0[states] = lam
             z0 = np.concatenate([shoot.x0, lam0])
@@ -905,22 +1094,25 @@ class Homotopy:
             zf, phi = r["z"], r["stm"]
             psi = k.residual(z0, zf, nu, tf, shoot.params)[n:][rows]
             if not with_jacobian:
-                H = np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))
-                return np.concatenate([psi, H]) if free else psi
+                ham = np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))
+                return np.concatenate([psi, ham]) if free else psi
+            assert phi is not None, "the STM is propagated with the Jacobian"
             jac = k.residual_jacobian(z0, zf, nu, tf, shoot.params)
-            Rzf = jac["zf"][n:][rows]
+            r_zf = jac["zf"][n:][rows]
             columns = n + states
-            J = Rzf @ phi[:, columns]
+            jac_full = r_zf @ phi[:, columns]
             if not free:
-                return psi, J
-            Ht, Hz = k.hamiltonian_gradient(tf, zf, shoot.params)
-            H = np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))
-            top = np.hstack([J, (Rzf @ r["dz_dt1"])[:, None]])
-            bottom = np.concatenate([Hz @ phi[:, columns], [float(Ht) + Hz @ r["dz_dt1"]]])
-            return np.concatenate([psi, H]), np.vstack([top, bottom])
+                return psi, jac_full
+            h_t, h_z = k.hamiltonian_gradient(tf, zf, shoot.params)
+            ham = np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))
+            top = np.hstack([jac_full, (r_zf @ r["dz_dt1"])[:, None]])
+            bottom = np.concatenate([h_z @ phi[:, columns], [float(h_t) + h_z @ r["dz_dt1"]]])
+            return np.concatenate([psi, ham]), np.vstack([top, bottom])
         return system
 
-    def _separate_seed(self, shoot, final_time, tol):
+    def _separate_seed(
+        self, shoot: SingleShooting, final_time: FinalTime | None, tol: float,
+    ) -> NDArray[np.float64] | None:
         """A first guess from the components solved one at a time: ``v``, or None.
 
         Random draws must land every component at once, and a nearly bang-bang
@@ -931,7 +1123,7 @@ class Homotopy:
         ``t_f``, and the others take their costates from their paths at that time.
         """
         blocks = self._separate_blocks(shoot)
-        if blocks is None:
+        if blocks is None or final_time is None:
             return None
         # A guess, not the answer: the whole system's solve polishes it afterwards.
         whole = shoot
@@ -963,16 +1155,16 @@ class Homotopy:
             system = self._block_system(shoot, states, rows)
             path = self._shrink(shoot, system, states, start, tol)
             if path is not None and path[-1][2] == 0.0:
-                T, lam = path[-1][0], path[-1][1]
-                self._say(f"separate seed: t_f = {T:.6f}")
+                duration, lam = path[-1][0], path[-1][1]
+                self._say(f"separate seed: t_f = {duration:.6f}")
                 lam0 = np.zeros(n)
                 lam0[states] = lam
                 try:
-                    r = whole._propagate(np.concatenate([whole.x0, lam0]), T, stm=False)
+                    r = whole._propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
                 except _FAILURES:
                     r = None
                 if r is not None:
-                    return whole.pack(lam0, r["z"][n:n + k.N_MULTIPLIERS], T)
+                    return whole.pack(lam0, r["z"][n:n + k.N_MULTIPLIERS], duration)
             # Otherwise the one-at-a-time traces below.
         paths = []
         for states, rows in blocks:
@@ -990,28 +1182,28 @@ class Homotopy:
         moving = [p for p in paths if p is not None]
         if not moving:
             return None
-        T = self._common_time(moving)
-        self._say(f"separate seed: t_f = {T:.6f}")
+        duration = self._common_time(moving)
+        self._say(f"separate seed: t_f = {duration:.6f}")
         lam0 = np.zeros(n)
-        for (states, rows), path in zip(blocks, paths):
+        for (states, rows), path in zip(blocks, paths, strict=True):
             if path is None:
                 continue
             system = self._block_system(shoot, states, rows)
-            at = [point[1] for point in path if point[0] >= T][-1]
-            lam = _newton(lambda w, jac, tf=T: system(w, tf, False, jac), at, tol,
+            at = [point[1] for point in path if point[0] >= duration][-1]
+            lam = _newton(lambda w, jac, tf=duration, system=system: system(w, tf, False, jac), at, tol,
                           accept=SEED_ACCEPT * tol)
             if lam is None:
                 self._say("separate seed: a component did not reach the common time")
                 return None
             lam0[states] = lam
         try:
-            r = whole._propagate(np.concatenate([whole.x0, lam0]), T, stm=False)
+            r = whole._propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
         except _FAILURES:
             return None
-        return whole.pack(lam0, r["z"][n:n + k.N_MULTIPLIERS], T)
+        return whole.pack(lam0, r["z"][n:n + k.N_MULTIPLIERS], duration)
 
     @staticmethod
-    def _common_time(paths):
+    def _common_time(paths: Sequence[Sequence[tuple[float, None, float]]]) -> float:
         """The ``t_f`` where the components' Hamiltonians add up to zero.
 
         Each path's ``H`` is one (the cost of time) plus that component's own part, so the
@@ -1024,7 +1216,7 @@ class Homotopy:
         low = max(path[-1][0] for path in paths)
         grid = grid[grid >= low]
 
-        def total(time_):
+        def total(time_: float) -> float:
             value = 1.0
             for path in paths:
                 times, values = np.array([p[0] for p in path])[::-1], np.array([p[2] for p in path])[::-1]
@@ -1038,35 +1230,43 @@ class Homotopy:
                 return float(grid[k] + share * (grid[k + 1] - grid[k]))
         return float(low)
 
-    def _shrink(self, shoot, system, states, start, tol, floor=0.0):
+    def _shrink(
+        self,
+        shoot: SingleShooting,
+        system: "BlockSystem",
+        states: NDArray[np.int64],
+        start: float,
+        tol: float,
+        floor: float = 0.0,
+    ) -> list[tuple[float, NDArray[np.float64], float]] | None:
         """``[(T, lam, H)]`` from a long time down to the component's minimum time, or to
         ``floor`` if that comes first; or None."""
         lam = _newton(lambda w, jac: system(w, start, False, jac), np.zeros(len(states)), tol)
         if lam is None:
             return None
-        path, T, previous = [], start, None
+        path, duration, previous = [], start, None
         step = 0.15
         k = shoot.kernels
 
-        def hamiltonian(lam_, tf):
+        def hamiltonian(lam_: NDArray[np.float64], tf: float) -> float:
             lam0 = np.zeros(k.N_STATES)
             lam0[states] = lam_
             zf = shoot._propagate(np.concatenate([shoot.x0, lam0]), tf, stm=False)["z"]
             return float(np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))[0])
 
-        H0 = hamiltonian(lam, T)
-        if H0 <= 0.0:                      # already below its minimum time: nothing to follow
+        h0 = hamiltonian(lam, duration)
+        if h0 <= 0.0:                      # already below its minimum time: nothing to follow
             return None
-        path.append((T, lam, H0))
+        path.append((duration, lam, h0))
         while step > 1e-5:
-            to = max(T * (1.0 - step), floor)
+            to = max(duration * (1.0 - step), floor)
             guess = lam
             if previous is not None:
                 # A secant in logarithms: costates grow like powers of 1 / T.
-                ratio = np.log(to / T) / np.log(T / previous[0])
+                ratio = np.log(to / duration) / np.log(duration / previous[0])
                 same = lam * previous[1] > 0.0
                 guess = np.where(same, lam * np.abs(lam / np.where(same, previous[1], 1.0)) ** ratio,
-                                 lam + (lam - previous[1]) * (to - T) / (T - previous[0]))
+                                 lam + (lam - previous[1]) * (to - duration) / (duration - previous[0]))
             found = _newton(lambda w, jac, tf=to: system(w, tf, False, jac), guess, tol)
             if found is None and previous is not None:
                 found = _newton(lambda w, jac, tf=to: system(w, tf, False, jac), lam, tol)
@@ -1074,11 +1274,11 @@ class Homotopy:
                 step *= 0.5
                 continue
             try:
-                H = hamiltonian(found, to)
+                ham = hamiltonian(found, to)
             except _FAILURES:
                 step *= 0.5
                 continue
-            if H < 0.0:
+            if ham < 0.0:
                 # Between T and to: solve for the time as well.
                 w = np.append(found, to)
                 root = _newton(lambda v, jac: system(v[:-1], v[-1], True, jac), w, tol,
@@ -1088,18 +1288,23 @@ class Homotopy:
                     return path
                 step *= 0.5
                 continue
-            previous = (T, lam)
-            T, lam = to, found
-            path.append((T, lam, H))
-            if T <= floor:
+            previous = (duration, lam)
+            duration, lam = to, found
+            path.append((duration, lam, ham))
+            if floor >= duration:
                 return path
             step = min(step * 1.3, 0.15)
         return None
 
-    def _sampler(self, shoot, costates, final_time):
+    def _sampler(
+        self,
+        shoot: SingleShooting,
+        costates: Costates,
+        final_time: FinalTime | None,
+    ) -> Sampler:
         n = self.kr.N_STATES
 
-        def sample(rng):
+        def sample(rng: "Generator") -> NDArray[np.float64]:
             lam0 = np.asarray(_draw(costates, rng), dtype=float).reshape(-1)
             if lam0.shape != (n,):
                 raise ValueError(f"the costate sample must have {n} entries")
@@ -1114,7 +1319,13 @@ class Homotopy:
 
     # -- step 4: reading the structure ----------------------------------------
 
-    def _read(self, shoot, v, n_points=2001, barrier_scale=None):
+    def _read(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        n_points: int = 2001,
+        barrier_scale: NDArray[np.float64] | None = None,
+    ) -> Reading:
         """Labels of a regularized solution: time, states, violated intervals
         per constraint, and per bang-bang control its bound labels.
 
@@ -1126,13 +1337,15 @@ class Homotopy:
         kr, p = shoot.kernels, shoot.params
         x0, lam0, _, tf = shoot.unpack(v)
         z0 = np.concatenate([x0, lam0])
+        crossings = None
         if isinstance(shoot, MultiArcShooting):
-            tr = shoot.trajectory(v, n_points)       # stitched across its nodes
+            tr: ArcTrajectory | Trajectory = shoot.trajectory(v, n_points)   # stitched across its nodes
         else:
-            tr = kr.trajectory(shoot.t0, z0, tf, p, n_points=n_points, **self.options)
-        t, Z, U = tr["t"], tr["z"], tr["u"]
-        T = tf - shoot.t0
-        out = {"t": t, "z": Z, "u": U, "T": T, "t0": shoot.t0, "tf": tf, "z0": z0,
+            single = kr.trajectory(shoot.t0, z0, tf, p, n_points=n_points, **self.options)
+            tr, crossings = single, (single["constraint_times"], single["constraint_index"])
+        t, zs, us = tr["t"], tr["z"], tr["u"]
+        duration = tf - shoot.t0
+        out: Reading = {"t": t, "z": zs, "u": us, "T": duration, "t0": shoot.t0, "tf": tf, "z0": z0,
                "violated": [], "labels": {}}
         if barrier_scale is not None:
             for c in range(self.nc):
@@ -1143,21 +1356,24 @@ class Homotopy:
                     spans = self._runs(t, g >= -BARRIER_BAND * max(margin, 0.0))
                 merged = []
                 for a, b in spans:
-                    if merged and a - merged[-1][1] < 0.02 * T:
+                    if merged and a - merged[-1][1] < 0.02 * duration:
                         merged[-1] = (merged[-1][0], b)
                     else:
                         merged.append((a, b))
                 out["violated"].append(merged)
         # Violated intervals, from the located crossings and g between them.
+        if crossings is None and barrier_scale is None and self.nc:
+            raise ValueError("a multi-arc solution is read with barrier_scale (no crossings are located on it)")
+        times, index = crossings if crossings is not None else (np.zeros(0), np.zeros(0, dtype=np.intp))
         for c in range(self.nc if barrier_scale is None else 0):
-            cross = np.sort(tr["constraint_times"][tr["constraint_index"] == c])
+            cross = np.sort(times[index == c])
             ts = np.concatenate([[shoot.t0], cross, [tf]])
             mids = 0.5 * (ts[:-1] + ts[1:])
             gm = np.interp(mids, t, tr["g"][:, c])
-            spans = [(a, b) for a, b, g in zip(ts[:-1], ts[1:], gm) if g > 0 and b > a]
+            spans = [(a, b) for a, b, g in zip(ts[:-1], ts[1:], gm, strict=True) if g > 0 and b > a]
             merged = []
             for a, b in spans:
-                if merged and a - merged[-1][1] < 0.02 * T:
+                if merged and a - merged[-1][1] < 0.02 * duration:
                     merged[-1] = (merged[-1][0], b)
                 else:
                     merged.append((a, b))
@@ -1165,27 +1381,27 @@ class Homotopy:
         controls = list(kr.system.controls)
         for u in self.bang_bang:
             j = controls.index(u)
-            LO, HI = kr.control_bounds_batch(t, Z, p)
-            lo, hi = LO[:, j], HI[:, j]
+            lo_, hi_ = kr.control_bounds_batch(t, zs, p)
+            lo, hi = lo_[:, j], hi_[:, j]
             tol = 1e-9 * np.maximum(hi - lo, 1e-300)
             lab = np.zeros(len(t), dtype=int)
-            lab[U[:, j] >= hi - tol] = 1
-            lab[U[:, j] <= lo + tol] = -1
+            lab[us[:, j] >= hi - tol] = 1
+            lab[us[:, j] <= lo + tol] = -1
             out["labels"][u] = lab
         return out
 
     @staticmethod
-    def _runs(t, mask):
+    def _runs(t: NDArray[np.float64], mask: NDArray[np.bool_]) -> list[tuple[np.float64, np.float64]]:
         """``[(start, end)]`` of the runs where ``mask`` holds, in time."""
         edges = np.flatnonzero(np.diff(np.concatenate([[0], mask.astype(int), [0]])))
         out = []
-        for a, b in zip(edges[0::2], edges[1::2]):
+        for a, b in zip(edges[0::2], edges[1::2], strict=True):
             ta = t[a] if a == 0 else 0.5 * (t[a - 1] + t[a])
             tb = t[b - 1] if b == len(t) else 0.5 * (t[b - 1] + t[b])
             out.append((ta, tb))
         return out
 
-    def _candidates(self, read, max_candidates=24):
+    def _candidates(self, read: Reading, max_candidates: int = 24) -> tuple[list[Candidate], bool]:
         """Candidate structures from a reading: ``(items, held)`` per candidate.
 
         ``items`` are ``(kind, index, a, b)`` in time order with kind
@@ -1195,7 +1411,7 @@ class Homotopy:
         while a limit without exact arcs is violated).
         """
         kx = self.exact_kernels
-        t, T = read["t"], read["T"]
+        t, duration = read["t"], read["T"]
         options = []                       # per violated interval: kinds to try
         for c, spans in enumerate(read["violated"]):
             for a, b in spans:
@@ -1203,19 +1419,19 @@ class Homotopy:
                     return [], False
                 kinds = ["boundary"]
                 if kx.CONSTRAINT_ORDERS[c] == 2:
-                    kinds = ["touch", "boundary"] if b - a < 0.05 * T else ["boundary", "touch"]
+                    kinds = ["touch", "boundary"] if b - a < 0.05 * duration else ["boundary", "touch"]
                 elif kx.CONSTRAINT_ORDERS[c] >= 3:
                     kinds = ["touch"]          # no arcs at order 3 or more
                 options.append([(k, c, a, b) for k in kinds])
         limited = [(a, b) for spans in read["violated"] for a, b in spans]
 
-        def on_limit(a, b):
+        def on_limit(a: float, b: float) -> float:
             return sum(max(0.0, min(b, y) - max(a, x)) for x, y in limited)
 
         names = [sw.control for sw in kx.system.switching_functions]
         singular_choices = []              # per control: list of run subsets
         ramps = {}                         # per control: pieces that count against readiness
-        near = 0.02 * T
+        near = 0.02 * duration
         for u, lab in read["labels"].items():
             # Stretches strictly between the bounds, cut where a limit is
             # violated (the control there is the one riding the limit).
@@ -1229,13 +1445,13 @@ class Homotopy:
             # A piece that runs onto a limit is the smoothed approach to it;
             # one that leaves a limit may be a joined singular arc.
             onto = [any(abs(b - x) < near for x, _ in limited) for a, b in pieces]
-            ramps[u] = [r for r, o in zip(pieces, onto)
+            ramps[u] = [r for r, o in zip(pieces, onto, strict=True)
                         if not o and not any(abs(r[0] - y) < near for _, y in limited)]
             sw = names.index(u)
             if not kx.SINGULAR_ARCS[sw]:
                 singular_choices.append([(u, ())])
                 continue
-            long = sorted([r for r, o in zip(pieces, onto) if not o and r[1] - r[0] >= 0.02 * T],
+            long = sorted([r for r, o in zip(pieces, onto, strict=True) if not o and r[1] - r[0] >= 0.02 * duration],
                           key=lambda r: r[0] - r[1])[:3]
             subsets = [()]
             for k in range(1, len(long) + 1):
@@ -1248,9 +1464,9 @@ class Homotopy:
                 # Ready: the ramps not read as singular are short.
                 rest = sum(b - a for u, subset in sing for a, b in ramps[u]
                            if (a, b) not in subset)
-                if rest > (READY_EARLY if self.early_candidates else READY_RAMPS) * T:
+                if rest > (READY_EARLY if self.early_candidates else READY_RAMPS) * duration:
                     continue
-                if rest > READY_RAMPS * T and getattr(self, "diagnostics", None) is not None:
+                if rest > READY_RAMPS * duration and getattr(self, "diagnostics", None) is not None:
                     self.diagnostics.fired("R91")      # ready only by its threshold
                 items = sorted(list(limits) + [("singular", u, a, b) for u, subset in sing
                                                for a, b in subset], key=lambda it: it[2])
@@ -1259,18 +1475,20 @@ class Homotopy:
                     return out, True
         return out, True
 
-    def _structure(self, items, read):
+    def _structure(
+        self, items: Sequence[tuple[str, int | sp.Symbol, float, float]], read: Reading,
+    ) -> tuple[list[tuple[float, Event]], list[tuple[int | None, int | None]]] | None:
         """``(arcs, values)`` for MultiArcShooting from candidate items, or None.
 
         Adds the joins, the bounds held next to singular arcs and the
         switches of controls with singular arcs on free arcs.
         """
-        t, T = read["t"], read["T"]
+        t, duration = read["t"], read["T"]
         special = [(a, b) for kind, _, a, b in items]
-        for (a1, b1), (a2, b2) in zip(special[:-1], special[1:]):
-            if a2 < b1 - 0.02 * T:
+        for (_a1, b1), (a2, _b2) in pairwise(special):
+            if a2 < b1 - 0.02 * duration:
                 return None                # two special arcs at once
-        frozen = {it[1] for it in items if it[0] == "singular"}
+        frozen = {_control_of(it[1]) for it in items if it[0] == "singular"}
         # Per frozen control: (time, label) of its free-arc samples.
         free = np.ones(len(t), dtype=bool)
         for a, b in special:
@@ -1278,12 +1496,12 @@ class Homotopy:
         events = []                        # (time, entry)
         for i, (kind, c, a, b) in enumerate(items):
             if kind != "singular":
-                events.append((a, (kind, c, a, b)))
+                events.append((a, (kind, c, a, b, False)))
                 continue
             prev = items[i - 1] if i else None
-            joined = prev is not None and prev[0] == "boundary" and a - prev[3] < 0.02 * T
+            joined = prev is not None and prev[0] == "boundary" and a - prev[3] < 0.02 * duration
             nxt = items[i + 1] if i + 1 < len(items) else None
-            if nxt is not None and nxt[2] - b < 0.02 * T:
+            if nxt is not None and nxt[2] - b < 0.02 * duration:
                 return None                # singular -> boundary joins are not supported
             events.append((a, ("singular", c, a, b, joined)))
         # Labels on free arcs for frozen controls: segments and switches.
@@ -1302,18 +1520,18 @@ class Homotopy:
         for u in frozen:
             segs = held[u]
             sing = [(e[1][2], e[1][3]) for e in timeline if e[1][0] == "singular" and e[1][1] == u]
-            for (a1, b1, l1), (a2, b2, l2) in zip(segs[:-1], segs[1:]):
+            for (_a1, b1, l1), (a2, _b2, l2) in pairwise(segs):
                 if l1 != l2 and not any(b1 - 1e-12 <= x <= a2 + 1e-12 or b1 <= y <= a2
                                         for x, y in sing):
                     ts = 0.5 * (b1 + a2)
                     inside = [(x, y) for kind, c, x, y in items if kind != "singular"
                               and x <= ts <= y]
                     if inside:
-                        ts = inside[0][1] + 1e-3 * T
-                    timeline.append((ts, ("switch", u, ts)))
+                        ts = inside[0][1] + 1e-3 * duration
+                    timeline.append((ts, ("switch", u, ts, ts, False)))
         timeline.sort(key=lambda e: e[0])
 
-        def label_near(u, time, before):
+        def label_near(u: sp.Symbol, time: float, before: bool) -> int | None:
             segs = held[u]
             if before:
                 cand = [s for s in segs if s[1] <= time + 1e-12]
@@ -1327,15 +1545,22 @@ class Homotopy:
                 _, u, a, b, joined = ev
                 start = a
                 if joined:
-                    start = [x for kind, c, x, y in items if kind == "boundary" and y <= a + 0.02 * T][-1]
+                    start = [x for kind, c, x, y in items if kind == "boundary" and y <= a + 0.02 * duration][-1]
                 before = label_near(u, start, True)
                 after = label_near(u, b, False)
                 sides.append((before, after))
         return timeline, sides
 
-    def _assemble(self, timeline, sides_choice, read, base, jitter_rng=None):
+    def _assemble(
+        self,
+        timeline: Sequence[tuple[float, Event]],
+        sides_choice: Sequence[tuple[str, str]],
+        read: Reading,
+        base: NDArray[np.float64],
+        jitter_rng: "Generator | None" = None,
+    ) -> tuple[list[ArcEntry], list[Guess]] | None:
         """Arc entries and their values; ``jitter_rng`` perturbs the times."""
-        T, t0, tf = read["T"], read["t0"], read["tf"]
+        duration, t0, tf = read["T"], read["t0"], read["tf"]
         times = []
         for _, ev in timeline:
             if ev[0] in ("boundary", "touch"):
@@ -1345,12 +1570,12 @@ class Homotopy:
             else:
                 times.append(ev[2])
         times = np.array(times, dtype=float)
-        lo, hi = t0 + 0.01 * T, tf - 0.01 * T
+        lo, hi = t0 + 0.01 * duration, tf - 0.01 * duration
         times = np.clip(times, lo, hi)
         if jitter_rng is not None and len(times):
             grid = np.concatenate([[t0], times, [tf]])
             gaps = np.minimum(np.diff(grid)[:-1], np.diff(grid)[1:])
-            times = times + jitter_rng.uniform(-0.5, 0.5, len(times)) * np.maximum(gaps, 0.02 * T)
+            times = times + jitter_rng.uniform(-0.5, 0.5, len(times)) * np.maximum(gaps, 0.02 * duration)
             times = np.clip(times, lo, hi)
         if np.any(np.diff(times) <= 0):
             return None
@@ -1370,7 +1595,7 @@ class Homotopy:
             elif kind == "singular":
                 before, after = sides_choice[si]
                 si += 1
-                name = ev[1].name
+                name = _control_of(ev[1]).name
                 if ev[4]:
                     arcs.append(("singular", name, before, after, "joined"))
                     values.append(times[k])
@@ -1380,49 +1605,56 @@ class Homotopy:
                     values.append((times[k], times[k + 1]))
                     k += 2
             else:
-                arcs.append(("switch", ev[1].name))
+                arcs.append(("switch", _control_of(ev[1]).name))
                 values.append(times[k])
                 k += 1
         return arcs, values
 
-    def _fit_jumps(self, shoot, values, read):
+    def _fit_jumps(
+        self, shoot: MultiArcShooting, values: Sequence[Guess], read: Reading,
+    ) -> list[ArcValues | float]:
         """Fill in boundary ``pi`` and touch ``nu`` from the regularized costates."""
         kx, p, n = shoot.kernels, shoot.params, shoot.kernels.N_STATES
-        t, Z = read["t"], read["z"]
+        t, zs = read["t"], read["z"]
 
-        def z_at(ti):
-            return np.array([np.interp(ti, t, Z[:, i]) for i in range(Z.shape[1])])
+        def z_at(ti: float) -> NDArray[np.float64]:
+            return np.array([np.interp(ti, t, zs[:, i]) for i in range(zs.shape[1])])
 
-        out = []
-        for (kind, c, _), val in zip(shoot.arcs, values):
+        out: list[ArcValues | float] = []
+        for (kind, c, _), val in zip(shoot.arcs, values, strict=True):
             if kind == "boundary":
+                assert isinstance(val, list), "a boundary arc's guess is [t_in, t_out, None]"
                 a, b, _ = val
+                assert a is not None and b is not None, "a boundary arc's guess has its times"
                 q = kx.CONSTRAINT_ORDERS[c]
                 pi = np.zeros(q)
                 try:
                     za = z_at(a)
                     back = kx.propagate_boundary(c, b, z_at(b), a, p, **self.options)["z"]
-                    _, Nx, _, _ = kx.tangency_gradient(c, a, za, p)
-                    pi = np.linalg.lstsq(Nx.T, za[n:] - back[n:], rcond=None)[0]
+                    _, n_x, _, _ = kx.tangency_gradient(c, a, za, p)
+                    pi = np.linalg.lstsq(n_x.T, za[n:] - back[n:], rcond=None)[0]
                 except _FAILURES:
                     pass
                 out.append((a, b, pi))
             elif kind == "touch":
+                assert isinstance(val, list), "a touch's guess is [t_c, None]"
                 tc = val[0]
+                assert tc is not None, "a touch's guess has its time"
                 nu = 0.0
                 try:
-                    _, Nx, _, _ = kx.tangency_gradient(c, tc, z_at(tc), p)
+                    _, n_x, _, _ = kx.tangency_gradient(c, tc, z_at(tc), p)
                     w = 0.02 * read["T"]
                     jump = z_at(tc - w)[n:] - z_at(tc + w)[n:]
-                    nu = float(np.linalg.lstsq(Nx[:1].T, jump, rcond=None)[0][0])
+                    nu = float(np.linalg.lstsq(n_x[:1].T, jump, rcond=None)[0][0])
                 except _FAILURES:
                     pass
                 out.append((tc, nu))
             else:
+                assert not isinstance(val, list), "only a boundary arc or touch has its jump fitted"
                 out.append(val)
         return out
 
-    def _accept(self, shoot, sol, tol):
+    def _accept(self, shoot: MultiArcShooting | SingleShooting, sol: "ShootingSolution", tol: float) -> bool:
         """Whether an exact solution passes the checks it can make. A converged one
         that does not is counted in ``diagnostics.rejected`` by the check it failed."""
         reason = self._verdict(shoot, sol)
@@ -1431,7 +1663,7 @@ class Homotopy:
             self._last_rejected = (shoot, sol, reason)
         return reason is None
 
-    def _verdict(self, shoot, sol):
+    def _verdict(self, shoot: MultiArcShooting | SingleShooting, sol: "ShootingSolution") -> str | None:
         """None if an exact solution passes every check, else the check it fails."""
         if not sol.success or not np.isfinite(sol.residual_norm):
             return "not converged"
@@ -1466,7 +1698,7 @@ class Homotopy:
         rising = (1, 2) if getattr(self, "order2_rise", False) else (1,)
         order1 = [q in rising for kind, _, q in shoot.arcs if kind == "boundary"]
         if any(o and rise > 1e-6 * max(1.0, abs(hi))
-               for o, rise, (_, hi) in zip(order1, d["boundary_mu_rise"], d["boundary_mu"])):
+               for o, rise, (_, hi) in zip(order1, d["boundary_mu_rise"], d["boundary_mu"], strict=True)):
             return "mu rises (Lemma H)"
         if any(lo < -small * max(1.0, abs(hi)) for lo, hi in d["singular_legendre"]):
             return "Legendre condition"
@@ -1474,7 +1706,9 @@ class Homotopy:
             return "held control sign"
         return None
 
-    def _attempt(self, read, base, n_jitter, rng, tol):
+    def _attempt(
+        self, read: Reading, base: NDArray[np.float64], n_jitter: int, rng: "Generator", tol: float,
+    ) -> tuple[list[Solved], int, bool]:
         """Exact solves of every candidate from one reading: ``[(J, shoot, sol)]``."""
         kx, px = self.exact_kernels, self.exact_params()
         candidates, possible = self._candidates(read)
@@ -1523,16 +1757,19 @@ class Homotopy:
                     tried += 1
                     if self._accept(shoot, sol, _scaled(tol, guess)):
                         try:
-                            J = self.objective(shoot, sol.v)
+                            cost = self.objective(shoot, sol.v)
                         except _FAILURES:
                             continue
-                        accepted.append((J, shoot, sol))
+                        accepted.append((cost, shoot, sol))
                         break              # this structure is solved; next candidate
         return accepted, tried, possible
 
     # -- the active-set route ---------------------------------------------------
 
-    def _multi_arc(self, kernels, params, arcs, **options):
+    def _multi_arc(
+        self, kernels: "Kernels", params: ArrayLike, arcs: Sequence[ArcEntry],
+        **options: Unpack[MultiArcOptions],
+    ) -> MultiArcShooting:
         """A :class:`MultiArcShooting`, with :attr:`riding_nfev` on its boundary arcs when
         they are solved at run time."""
         shoot = MultiArcShooting(kernels, params, arcs, **options)
@@ -1548,15 +1785,17 @@ class Homotopy:
                 shoot.boundary_stm_max_nfev = int(self.riding_stm_nfev)
         return shoot
 
-    def _smoothed(self, arcs, eps, off):
+    def _smoothed(
+        self, arcs: Sequence[ArcEntry], eps: float | None, off: NDArray[np.float64],
+    ) -> MultiArcShooting | SingleShooting:
         """Shooting on the regularized kernels with exact arcs ``arcs`` and penalties off."""
         p = self.regularized_params(eps, np.zeros(self.nc), off)
-        opts = dict(self.path_options)
-        if getattr(self, "path_rtol", None):
+        opts = Tolerances(**self.path_options)
+        if self.path_rtol:
             # Rule R74 (Lemma TB): the route's solves stop at a residual of 1e-6 and its
             # monitors judge at 1e-6 of a scale, so integrating to path_rtol (1e-10) keeps
             # two orders below both; the exact solve keeps its own tolerance.
-            opts.update(rtol=float(self.path_rtol), atol=float(self.path_rtol))
+            opts["rtol"] = opts["atol"] = float(self.path_rtol)
         shoot = (self._multi_arc(self.kr, p, arcs, max_nfev=self.attempt_nfev, open_end=True,
                                   order1_touches=True if self.collapsed_touches else None,
                                   **opts)
@@ -1569,7 +1808,7 @@ class Homotopy:
         shoot.theta_abort = 12.0 if getattr(self, "hopeless_newton", False) else None
         return shoot
 
-    def _costate_mask(self, shoot):
+    def _costate_mask(self, shoot: MultiArcShooting | SingleShooting) -> NDArray[np.float64]:
         """Lemma WS: 1 on the unknowns of ``shoot`` that scale with the secondary weight
         (the costates, the boundary multipliers ``nu``, the entries' jumps ``pi``, the
         touches' multipliers, the nodes' costates), 0 on the states and the times."""
@@ -1578,7 +1817,7 @@ class Homotopy:
         mask = np.zeros(shoot.n_unknowns)
         mask[m:m + n + k.N_MULTIPLIERS] = 1.0
         if isinstance(shoot, MultiArcShooting):
-            for i, ((kind, _, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices)):
+            for i, ((kind, _, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices, strict=True)):
                 if kind == "boundary" and i not in shoot._started:
                     mask[sl.stop - q:sl.stop] = 1.0
                 elif kind == "touch":
@@ -1588,7 +1827,7 @@ class Homotopy:
                 mask[a + n:a + 2 * n] = 1.0
         return mask
 
-    def _moved(self, shoot, dle, doff):
+    def _moved(self, shoot: ShootingT, dle: float, doff: NDArray[np.float64]) -> ShootingT:
         """A copy of ``shoot`` with its weight moved by ``dle`` decades and its offsets by
         ``doff`` (its parameters only: the evaluation at a ``v`` is otherwise the same)."""
         import copy
@@ -1600,7 +1839,14 @@ class Homotopy:
         out.params = p
         return out
 
-    def _offset_rows(self, shoot, v, zf, doff, n_rows):
+    def _offset_rows(
+        self,
+        shoot: MultiArcShooting,
+        v: NDArray[np.float64],
+        zf: NDArray[np.float64],
+        doff: NDArray[np.float64],
+        n_rows: int,
+    ) -> NDArray[np.float64]:
         """``dR/d off . doff`` of the multi-arc residual at ``v`` (Lemma OF), from the
         evaluation that set ``shoot.limit_rows`` and ended at ``zf``; no integration.
 
@@ -1611,15 +1857,17 @@ class Homotopy:
         boundary kernel's rows, through its ``dR/dp``."""
         x0, lam0, nu, tf = shoot.unpack(np.asarray(v, dtype=float))
         p = np.asarray(shoot.params, dtype=float)
-        Rp = shoot.kernels.residual_jacobian(np.concatenate([x0, lam0]), zf, nu, tf,
-                                             p)["p"][shoot._rows]
+        r_p = shoot.kernels.residual_jacobian(np.concatenate([x0, lam0]), zf, nu, tf,
+                                              p)["p"][shoot._rows]
         out = np.zeros(n_rows)
-        out[:len(Rp)] = Rp[:, len(p) - self.nc:] @ doff
+        out[:len(r_p)] = r_p[:, len(p) - self.nc:] @ doff
         for r, c in shoot.limit_rows:
             out[r] -= doff[c]
         return out
 
-    def _route_dq(self, shoot, dle, doff):
+    def _route_dq(
+        self, shoot: MultiArcShooting | SingleShooting, dle: float, doff: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
         """``dq/ds``: the rate of ``shoot``'s parameter vector (:meth:`regularized_params`)
         along a route moving ``log10`` of the moving weight by ``dle`` (the smoothing
         weight of a bang-bang problem, else the secondary weight) and the offsets by
@@ -1633,15 +1881,26 @@ class Homotopy:
         dq[len(q) - self.nc:] = doff
         return dq
 
-    def _route_rows_p(self, shoot, v, dle, doff):
+    def _route_rows_p(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], dle: float, doff: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
         """``dR/ds = dR/dp dq/ds``, exact (``parameter_jacobian``), or ``ValueError``."""
         try:
-            _, _, Rp = shoot.parameter_jacobian(v)
+            _, _, r_p = shoot.parameter_jacobian(v)
         except _FAILURES as exc:
             raise ValueError(f"no parameter Jacobian: {exc}") from exc
-        return Rp @ self._route_dq(shoot, dle, doff)
+        return r_p @ self._route_dq(shoot, dle, doff)
 
-    def _route_rows(self, shoot, v, dle, doff, R, J, zf):
+    def _route_rows(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        dle: float,
+        doff: NDArray[np.float64],
+        res: NDArray[np.float64],
+        jac: NDArray[np.float64],
+        zf: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
         """``dR/ds`` of ``shoot``'s residual at ``v`` along a route that moves ``log10 w``
         by ``dle`` and the offsets by ``doff`` per unit ``s``, exact, from the evaluation
         that gave ``R``, ``J`` and the final state ``zf``: no integration.
@@ -1658,13 +1917,13 @@ class Homotopy:
         n = k.N_STATES
         if dle and not getattr(self, "weight_scales", False):
             return self._route_rows_p(shoot, v, dle, doff)
-        out = np.zeros(len(R))
+        out = np.zeros(len(res))
         if dle:
             x0, lam0, nu, tf = shoot.unpack(v)
             p = np.array(shoot.params, dtype=float)
             iw = len(self.params)
 
-            def bound(a):
+            def bound(a: float) -> NDArray[np.float64]:
                 pa = p.copy()
                 pa[iw] *= a
                 za = np.array(zf, dtype=float)
@@ -1672,19 +1931,21 @@ class Homotopy:
                 return np.asarray(k.residual(np.concatenate([x0, a * lam0]), za,
                                              a * np.asarray(nu), tf, pa),
                                   dtype=float)[shoot._rows]
-            c = np.zeros(len(R))
+            c = np.zeros(len(res))
             cb = 2.0 * bound(1.0) - bound(2.0)
             c[:len(cb)] = cb
             mask = self._costate_mask(shoot)
             # dR/ds of the weight, per decade: -ln 10 (J P v + c).
-            out -= np.log(10.0) * dle * (J @ (mask * v) + c)
+            out -= np.log(10.0) * dle * (jac @ (mask * v) + c)
         if np.any(doff != 0.0) and isinstance(shoot, MultiArcShooting):
             # Lemma OF: the offsets enter only the rows holding a limit's value,
             # g_c - off_c, and the boundary kernel's own rows.
-            out += self._offset_rows(shoot, v, zf, doff, len(R))
+            out += self._offset_rows(shoot, v, zf, doff, len(res))
         return out
 
-    def _exact_tangent(self, shoot, v, dle, doff):
+    def _exact_tangent(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], dle: float, doff: NDArray[np.float64],
+    ) -> NDArray[np.float64] | None:
         """Rule R95: ``dv/ds`` at the solution ``v`` of ``shoot`` along a leg that moves
         ``log10 w`` by ``dle`` and the offsets by ``doff``; None where it cannot.
 
@@ -1705,38 +1966,39 @@ class Homotopy:
         doff = np.asarray(doff, dtype=float)
         if dle and not getattr(self, "weight_scales", False):
             try:
-                _, J, Rp = shoot.parameter_jacobian(v)
-                rhs = -(Rp @ self._route_dq(shoot, dle, doff))
+                _, jac, r_p = shoot.parameter_jacobian(v)
+                rhs = -(r_p @ self._route_dq(shoot, dle, doff))
                 try:
-                    t = np.linalg.solve(J, rhs)
+                    t = np.linalg.solve(jac, rhs)
                 except np.linalg.LinAlgError:
-                    t = np.linalg.lstsq(J, rhs, rcond=None)[0]
+                    t = np.linalg.lstsq(jac, rhs, rcond=None)[0]
             except _FAILURES:
                 return None
             return t if np.all(np.isfinite(t)) else None
         try:
             if isinstance(shoot, MultiArcShooting):
-                R, J, segs = shoot._evaluate(v, jac=True)
+                res, jac, segs = shoot._evaluate(v, jac=True)
                 zf = np.asarray(segs[-1][-1]["z"], dtype=float)
                 # Kept for the margins' rates at this solution (R64, Lemma MR).
                 self._jac_eval = (shoot.memo_key(v), segs, list(shoot.segment_starts))
             else:
-                R, J = shoot.residual_jacobian(v)
+                res, jac = shoot.residual_jacobian(v)
                 x0, lam0, _, tf = shoot.unpack(v)
                 zf = np.asarray(shoot._propagate(np.concatenate([x0, lam0]), tf, stm=False)["z"])
-            rhs = -self._route_rows(shoot, v, dle, doff, R, J, zf)
+            rhs = -self._route_rows(shoot, v, dle, doff, res, jac, zf)
             try:
-                t = np.linalg.solve(J, rhs)
+                t = np.linalg.solve(jac, rhs)
             except np.linalg.LinAlgError:
-                t = np.linalg.lstsq(J, rhs, rcond=None)[0]
+                t = np.linalg.lstsq(jac, rhs, rcond=None)[0]
         except _FAILURES:
             return None
         return t if np.all(np.isfinite(t)) else None
 
-    def _free_samples(self, shoot, v, n_points=801):
+    def _free_samples(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int = 801,
+    ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
         """``[(t, g, active)]`` sampled on every segment of ``shoot`` at ``v``:
         free arcs (``active`` empty) and boundary arcs (the limits ridden)."""
-        from fast_numerical_integration.integrators import solve_ivp
 
         k = shoot.kernels
         if not isinstance(shoot, MultiArcShooting):
@@ -1746,8 +2008,8 @@ class Homotopy:
             if chains is not None:
                 # R23 (Lemma T): the free arc's closed form at the samples.
                 t = np.linspace(shoot.t0, tf, n_points)
-                Z, _ = chains.sample(shoot.t0, z0, t, shoot.params)
-                return [(t, k.constraint_batch(t, Z, shoot.params), ())]
+                z, _ = chains.sample(shoot.t0, z0, t, shoot.params)
+                return [(t, k.constraint_batch(t, z, shoot.params), ())]
             tr = k.trajectory(shoot.t0, z0, tf, shoot.params,
                               n_points=n_points, constraint_events=False, **self.options)
             return [(tr["t"], tr["g"], ())]
@@ -1760,18 +2022,22 @@ class Homotopy:
                                    lambda: self._sample_segments(shoot, v, n_points)))
 
     @staticmethod
-    def _samples_of(tr):
+    def _samples_of(
+        tr: ArcTrajectory,
+    ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
         """``_free_samples`` from a trajectory: its runs of one arc, each with the limits
         it rides (none on a free arc)."""
-        A, act = tr["arc"], tr["active"]
-        cuts = [0] + [i for i in range(1, len(A)) if A[i] != A[i - 1]] + [len(A)]
+        a_mat, act = tr["arc"], tr["active"]
+        cuts = [0] + [i for i in range(1, len(a_mat)) if a_mat[i] != a_mat[i - 1]] + [len(a_mat)]
         out = []
-        for a, b in zip(cuts[:-1], cuts[1:]):
-            active = tuple(int(c) for c in np.flatnonzero(act[a])) if A[a] >= 0 else ()
+        for a, b in pairwise(cuts):
+            active = tuple(int(c) for c in np.flatnonzero(act[a])) if a_mat[a] >= 0 else ()
             out.append((tr["t"][a:b], tr["g"][a:b], active))
         return out
 
-    def _sample_segments(self, shoot, v, n_points):
+    def _sample_segments(
+        self, shoot: MultiArcShooting, v: NDArray[np.float64], n_points: int,
+    ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
         """``_free_samples`` for a multi-arc structure, without reuse."""
         _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
         span = segs[-1][3] - shoot.t0
@@ -1783,7 +2049,16 @@ class Homotopy:
                 out.append(sample)
         return out
 
-    def _birth_fraction(self, shoot, v, overshoot, scale, target=2e-4, exact=None, span=None):
+    def _birth_fraction(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        overshoot: Mapping[int, float] | None,
+        scale: NDArray[np.float64],
+        target: float = 2e-4,
+        exact: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
+        span: float | None = None,
+    ) -> float | None:
         """Rule R16: the fraction of an overshooting step at which the first limit's
         peak excess reaches ``target`` (relative to ``scale``), by a secant between the
         consistent solution ``v`` and the overshooting one, or None.
@@ -1824,7 +2099,9 @@ class Homotopy:
             best = theta if best is None else min(best, theta)
         return None if best is None else float(np.clip(best, 0.05, 0.9))
 
-    def _densities(self, shoot, v, n_points=801):
+    def _densities(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int=801,
+    ) -> list[tuple[int, NDArray[np.float64], NDArray[np.float64], float, float]]:
         """Per order-1 boundary arc, its measure's density along it:
         ``[(c, t, eta, rise, mu_max)]``, with ``eta = -dmu/dt`` at the samples ``t`` on
         the arc, exact from the multiplier's generated gradient on the riding flow
@@ -1836,7 +2113,7 @@ class Homotopy:
         arcs, values = self._arcs_of(shoot, v)
         tr = shoot.trajectory(v, n_points)
         out = []
-        for (kind, c), val in zip(arcs, values):
+        for (kind, c), val in zip(arcs, values, strict=True):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
                 continue
             on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
@@ -1847,9 +2124,9 @@ class Homotopy:
             for aid in np.unique(arc_ids):
                 sel = arc_ids == aid
                 rows = on[sel]
-                M = k.boundary_multiplier_batch(int(aid), tr["t"][rows], tr["z"][rows], p)
+                m = k.boundary_multiplier_batch(int(aid), tr["t"][rows], tr["z"][rows], p)
                 col = 0 if aid < k.N_CONSTRAINTS else list(k.arc_constraints(int(aid))).index(c)
-                mu[sel] = M[:, col]
+                mu[sel] = m[:, col]
                 # eta = -dmu/dt along the riding flow, exactly: the multiplier's own
                 # gradient (generated with it) on the arc's dynamics.
                 eta[sel] = -k.boundary_multiplier_rate_batch(int(aid), tr["t"][rows], tr["z"][rows],
@@ -1865,7 +2142,10 @@ class Homotopy:
             out.append((c, t[first], eta[first], rise, float(np.abs(mu).max())))
         return out
 
-    def _split_fraction(self, shoot0, v0, shoot1, v1, too_far=1e-3, target=0.1):
+    def _split_fraction(
+        self, shoot0: MultiArcShooting | SingleShooting, v0: NDArray[np.float64],
+        shoot1: MultiArcShooting | SingleShooting, v1: NDArray[np.float64], too_far: float = 1e-3, target: float = 0.1,
+    ) -> float | None:
         """Rule R25: the fraction of a step at which an order-1 arc's density first
         reaches zero inside the arc, or None.
 
@@ -1926,19 +2206,30 @@ class Homotopy:
             return float(np.clip(theta, 0.05, 0.9))
         return None
 
-    def _margins(self, shoot, v, arcs=()):
+    def _margins(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], arcs: Sequence[tuple[str, int]]=(),
+    ) -> NDArray[np.float64]:
         """Per limit, its largest ``g`` off its arcs (``-inf`` where it has no such
         samples, or is in the structure ``arcs``): the margin to a birth (R64)."""
         out = np.full(self.nc, -np.inf)
         own = {c for _, c in arcs}
-        for t, g, active in self._free_samples(shoot, v):
+        for _t, g, active in self._free_samples(shoot, v):
             for c in range(self.nc):
                 if c in active or c in own or not len(g):
                     continue
                 out[c] = max(out[c], float(g[:, c].max()))
         return out
 
-    def _margin_rates(self, shoot, v, arcs, tangent, dle, doff, n_points=801):
+    def _margin_rates(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        arcs: Sequence[tuple[str, int]],
+        tangent: NDArray[np.float64],
+        dle: float,
+        doff: NDArray[np.float64],
+        n_points: int = 801,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
         """Per limit, its margin (its largest ``g`` off its arcs, as :meth:`_margins`) and
         the margin's exact rate along the route, ``(m, rate)``; ``rate`` is NaN where it
         cannot be had, and None is returned where nothing can.
@@ -1973,8 +2264,8 @@ class Homotopy:
         if len(starts) != len(segs):
             return None
         own = {c for _, c in arcs}
-        T = segs[-1][3] - shoot.t0
-        tiny = 1e-12 * max(T, 1.0)
+        duration = segs[-1][3] - shoot.t0
+        tiny = 1e-12 * max(duration, 1.0)
         # The peak of each limit off its arcs, on the samples the checks take (memoized).
         peaks = {}
         for ts, g, active in self._free_samples(shoot, v, n_points):
@@ -1990,16 +2281,16 @@ class Homotopy:
                     peaks[c] = (float(g[i, c]), t_hat, where, set(active))
         # Each peak's segment of the evaluation: the one that holds its time and rides
         # its samples' limits (at an end, the one that ends or starts there).
-        def held(kind, aid):
-            return set(k.arc_constraints(aid)) if kind == "boundary" else set()
+        def held(kind: str | None, aid: int | None) -> set[int]:
+            return set(k.arc_constraints(aid)) if kind == "boundary" and aid is not None else set()
 
         for c, (gmax, t_hat, where, active) in list(peaks.items()):
             found = None
             for j, (kind, aid, ta, tb, *_rest) in enumerate(segs):
                 if kind not in (None, "boundary") or held(kind, aid) != active:
                     continue
-                if (where == 0 and abs(ta - t_hat) <= tiny or where == 2 and abs(tb - t_hat) <= tiny
-                        or where == 1 and ta - tiny <= t_hat <= tb + tiny):
+                if ((where == 0 and abs(ta - t_hat) <= tiny) or (where == 2 and abs(tb - t_hat) <= tiny)
+                        or (where == 1 and ta - tiny <= t_hat <= tb + tiny)):
                     found = j
                     break
             if found is None and where != 1:
@@ -2019,28 +2310,28 @@ class Homotopy:
         for c, (gmax, j, t_star, where) in peaks.items():
             m[c] = gmax
             by_segment.setdefault(j, []).append((where, t_star, c))
-        N = len(v)
+        n_vec = len(v)
         for j, items in by_segment.items():
             kind, aid, ta, tb, za, flags, _ = segs[j]
-            D, dt, dt_end = starts[j]
-            if D is None:
+            d, dt, dt_end = starts[j]
+            if d is None:
                 continue
             # A peak inside the segment is a stationary point of g (the envelope theorem):
             # its time is held. A peak at the segment's start or end is at an event and
             # moves with it: the sensitivity there is the moving end's (dt/dv of the end).
-            t_cur, z_cur, D_cur, dt_cur = ta, np.asarray(za, dtype=float), D, dt
+            t_cur, z_cur, d_cur, dt_cur = ta, np.asarray(za, dtype=float), d, dt
             order = {0: 0, 2: 2}                 # the start first, the end last, by time
             for where, t_star, c in sorted(items, key=lambda it: (order.get(it[0], 1), it[1])):
                 if (where in (1, 3) and t_star > t_cur) or (where == 2 and dt_cur is not dt_end):
-                    t_to, d_to = (tb, dt_end) if where == 2 else (t_star, np.zeros(N))
+                    t_to, d_to = (tb, dt_end) if where == 2 else (t_star, np.zeros(n_vec))
                     try:
-                        r, D_cur = shoot._segment(kind, aid, t_cur, dt_cur, z_cur, D_cur, t_to,
+                        r, d_cur = shoot._segment(kind, aid, t_cur, dt_cur, z_cur, d_cur, t_to,
                                                   d_to, True, False, flags or {})
                     except _FAILURES:
                         break
                     t_cur, z_cur, dt_cur = t_to, np.asarray(r["z"], dtype=float), d_to
                 gx = np.asarray(k.tangency_first(c, t_cur, z_cur, p)[1], dtype=float)[0]
-                rate[c] = float(gx @ (np.asarray(D_cur)[:n] @ direction)) - doff[c]
+                rate[c] = float(gx @ (np.asarray(d_cur)[:n] @ direction)) - doff[c]
                 if where == 1:
                     # From the vertex to the peak by one exact Newton step on dg/dt = 0
                     # (the generated rates): the value to second order, and the rate
@@ -2050,12 +2341,15 @@ class Homotopy:
                     try:
                         m[c], delta, gdz = self._peak_value(shoot, kind, aid, c, t_cur, z_cur,
                                                             flags)
-                        rate[c] += delta * float(gdz @ (np.asarray(D_cur) @ direction))
+                        rate[c] += delta * float(gdz @ (np.asarray(d_cur) @ direction))
                     except _FAILURES:
                         pass
         return m, rate
 
-    def _peak_value(self, shoot, kind, aid, c, t, z, flags):
+    def _peak_value(
+        self, shoot: MultiArcShooting, kind: str | None, aid: int | None, c: int, t: float,
+        z: NDArray[np.float64], flags: Mapping[int, int] | None,
+    ) -> tuple[float, float, NDArray[np.float64]]:
         """``(g_c at its peak near (t, z), delta, d(dg/dt)/dz)``: one Newton step on
         ``gd = dg/dt = 0``, ``delta = -gd / gdd``, and the value to second order,
         ``g + gd delta / 2``, with ``gdd = d^2g/dt^2`` along the segment's flow, exact
@@ -2064,34 +2358,44 @@ class Homotopy:
         arc = aid if kind == "boundary" else None
         gd, gt, gz = shoot._rate_of(c, arc, t, z, flags or {}, grad=True)
         if arc is None:
-            F = (k.rhs_arc(t, z, p, shoot._free_arc(t, z, flags or {})) if k.N_MODES
+            f = (k.rhs_arc(t, z, p, shoot._free_arc(t, z, flags or {})) if k.N_MODES
                  else k.rhs(t, z, p))
         else:
-            F = k.boundary_rhs(arc, t, z, p)
-        gdd = float(gt + np.asarray(gz, dtype=float) @ np.asarray(F, dtype=float))
+            f = k.boundary_rhs(arc, t, z, p)
+        gdd = float(gt + np.asarray(gz, dtype=float) @ np.asarray(f, dtype=float))
         g = float(np.atleast_1d(k.constraint(t, z, p))[c])
         delta = -gd / gdd if gdd < 0.0 else 0.0
         return g + 0.5 * gd * delta, delta, np.asarray(gz, dtype=float)
 
-    def _segment_sample(self, shoot, kind, aid, ta, tb, za, flags, m):
+    def _segment_sample(
+        self, shoot: MultiArcShooting, kind: str | None, aid: int | None, ta: float, tb: float,
+        za: NDArray[np.float64], flags: Mapping[int, int] | None, m: int,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]] | None:
         """``(t, g, active)`` at ``m`` points of one segment of a multi-arc evaluation (None
         for a singular arc), as :meth:`_sample_segments` samples it."""
         k = shoot.kernels
         if kind is None:
             tr = k.trajectory(ta, za, tb, shoot.params, n_points=m, constraint_events=False,
-                              arc=shoot._free_arc(ta, za, flags), frozen=sorted(flags),
+                              arc=shoot._free_arc(ta, za, flags or {}), frozen=sorted(flags or {}),
                               **self.options)
             return tr["t"], tr["g"], ()
         if kind == "boundary":
+            assert aid is not None, "a boundary segment names its limit"
             ts, zs = sample_segment(k.BoundaryDynamics(aid, shoot.params), ta, tb, za, m,
                                     method="DOP853", rtol=self.options["rtol"],
                                     atol=self.options["atol"])
             g = np.array([k.constraint(ti, zi, shoot.params)
-                          for ti, zi in zip(ts, zs)]).reshape(len(ts), -1)
+                          for ti, zi in zip(ts, zs, strict=True)]).reshape(len(ts), -1)
             return ts, g, tuple(k.arc_constraints(aid))
         return None
 
-    def _free_violations(self, shoot, v, scale, floor=None):
+    def _free_violations(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        scale: NDArray[np.float64],
+        floor: float | None = None,
+    ) -> list[tuple[int, np.float64, np.float64, float]]:
         """``[(c, start, end, peak)]``: where each limit is violated while it is not ridden
         (by more than ``floor``, by default 1e-6 of its scale)."""
         out = []
@@ -2118,7 +2422,9 @@ class Homotopy:
                 merged.append((c, ta, tb, peak))
         return merged
 
-    def _merge_touching(self, arcs, values):
+    def _merge_touching(
+        self, arcs: Sequence[tuple[str, int]], values: Sequence[Sequence[float | NDArray[np.float64]]],
+    ) -> tuple[list[tuple[str, int]], list[Sequence[float | NDArray[np.float64]]]]:
         """Rule R11: boundary arcs of one limit that touch or overlap are one arc.
 
         When the gap between two arcs of a limit closes (a split whose stretch off the
@@ -2133,7 +2439,7 @@ class Homotopy:
             # them (Lemma E4: a gap of width <= 0 is the merged arc).
             order = sorted((i for i, (kind, _) in enumerate(arcs) if kind == "boundary"),
                            key=lambda i: (arcs[i][1], float(values[i][0])))
-            for i, j in zip(order, order[1:]):
+            for i, j in pairwise(order):
                 if arcs[i][1] != arcs[j][1]:
                     continue
                 (a0, a1, pa), (b0, b1, pb) = values[i], values[j]
@@ -2148,16 +2454,18 @@ class Homotopy:
             arcs, values = self._absorb_touches(arcs, values)
         return arcs, values
 
-    def _absorb_touches(self, arcs, values):
+    def _absorb_touches(
+        self, arcs: Sequence[tuple[str, int]], values: Sequence[Sequence[float | NDArray[np.float64]]],
+    ) -> tuple[list[tuple[str, int]], list[Sequence[float | NDArray[np.float64]]]]:
         """Rule R66 (Lemma IT): a touch point of a limit that lies on an arc of that limit
         (its closure) is no event of its own: its two conditions hold identically there
         and its jump only shifts the arc's multiplier. It joins the arc, its jump ``nu``
         carried to the entry: ``pi_1 += nu`` and, at order 2, ``pi_2 += nu (t_c - t_in)``
         (E4's shift). An arc ridden from the start has no entry jump and keeps it."""
         spans = [(i, c, float(val[0]), float(val[1])) for i, ((kind, c), val)
-                 in enumerate(zip(arcs, values)) if kind == "boundary"]
+                 in enumerate(zip(arcs, values, strict=True)) if kind == "boundary"]
         drop = {}
-        for i, ((kind, c), val) in enumerate(zip(arcs, values)):
+        for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
             if kind != "touch":
                 continue
             t = float(val[0])
@@ -2166,7 +2474,7 @@ class Homotopy:
                     drop[i] = j
                     break
         if not drop:
-            return arcs, values
+            return list(arcs), list(values)
         self.diagnostics.fired("R66")
         values = list(values)
         for i, j in drop.items():
@@ -2180,7 +2488,12 @@ class Homotopy:
         keep = [i for i in range(len(arcs)) if i not in drop]
         return [arcs[i] for i in keep], [values[i] for i in keep]
 
-    def _mas_entries(self, arcs, values, names=False):
+    def _mas_entries(
+        self,
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[Sequence[float | NDArray[np.float64]]],
+        names: bool = False,
+    ) -> tuple[list[ArcEntry], list[Sequence[float | NDArray[np.float64]]]]:
         """MultiArcShooting entries for arcs that may overlap: ``(entries, values)``.
 
         The events (entries, exits, touches) are ordered by their times, so a
@@ -2192,9 +2505,9 @@ class Homotopy:
         # barely, and the solve or the retirement rule decides what becomes of it.
         values = [(v[0], max(v[1], v[0] + 1e-10 * max(1.0, abs(v[0]))), *v[2:])
                   if kind == "boundary" and np.isfinite(v[0]) else v
-                  for (kind, _), v in zip(arcs, values)]
+                  for (kind, _), v in zip(arcs, values, strict=True)]
         events = []
-        for i, ((kind, c), val) in enumerate(zip(arcs, values)):
+        for i, ((kind, _c), val) in enumerate(zip(arcs, values, strict=True)):
             if kind == "touch":
                 events.append((float(val[0]), 1, "touch", i))
             else:
@@ -2220,20 +2533,27 @@ class Homotopy:
         return entries, [values[i] for i in order]
 
     @staticmethod
-    def _arcs_of(shoot, v):
+    def _arcs_of(shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure:
         """The structure and its values, as MultiArcShooting entries (``[]`` for none)."""
         if not isinstance(shoot, MultiArcShooting):
             return [], []
         # An arc ridden from the start has t_in = -inf, one ridden to the end t_out = inf.
-        values = []
+        values: list[ArcValues] = []
         for i, val in enumerate(shoot.unpack_arcs(v)):
-            if shoot.arcs[i][0] == "boundary":
+            if not isinstance(val, tuple):
+                val = (val,)               # a switch's lone time: (t_s,), packed back the same
+            elif shoot.arcs[i][0] == "boundary":
                 val = (-np.inf if i in shoot._started else val[0],
                        np.inf if np.isnan(val[1]) else val[1], val[2])
             values.append(val)
         return [(kind, c) for kind, c, _ in shoot.arcs], values
 
-    def _activate(self, shoot, v, violations):
+    def _activate(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        violations: Sequence[tuple[int, float, float, float]],
+    ) -> list[Structure]:
         """Structures that bring the violated limits in, most likely first.
 
         A violation away from the limit's arcs becomes a newborn touch point
@@ -2249,23 +2569,23 @@ class Homotopy:
         """
         kr = self.kr
         arcs, values = self._arcs_of(shoot, v)
-        T = shoot.unpack(v)[3] - shoot.t0
-        near = 0.05 * T
+        duration = shoot.unpack(v)[3] - shoot.t0
+        near = 0.05 * duration
         t_start = shoot.t0
 
-        def on_limit(c, which):
+        def on_limit(c: int, which: int) -> bool:
             return self._on_limit(shoot, v, c, which)
 
-        def span(i):
+        def span(i: int) -> tuple[float, float]:
             kind, val = arcs[i][0], values[i]
-            return (val[0], val[0]) if kind == "touch" else (val[0], val[1])
+            return (float(val[0]), float(val[0])) if kind == "touch" else (float(val[0]), float(val[1]))
 
         groups, born = [], []              # groups: [set of arc indices, [(a, b), ...]]
         touch_born = {}                    # R20: index in born -> the birth as a touch
         split_off = getattr(self, "separate_births", False)
         samples = self._free_samples(shoot, v) if split_off else []
 
-        def separated(c, lo, hi):
+        def separated(c: int, lo: float, hi: float) -> bool:
             """Rule R26: the limit is strictly below its level somewhere in the free
             time between ``lo`` and ``hi``, so a violation there is its own peak."""
             if not hi > lo:
@@ -2294,7 +2614,7 @@ class Homotopy:
                 if a <= t_start + near and on_limit(c, 0):
                     born.append((("boundary", c), (-np.inf, b, np.zeros(1))))
                     continue
-                if b >= t_start + T - near and on_limit(c, -1):
+                if b >= t_start + duration - near and on_limit(c, -1):
                     born.append((("boundary", c), (a, np.inf, np.zeros(1))))
                     continue
             if q >= 3:
@@ -2306,7 +2626,7 @@ class Homotopy:
                 if q == 2:
                     born.append((("touch", c), (0.5 * (a + b), 0.0)))
                 else:
-                    w = max(b - a, 1e-3 * T) / 2
+                    w = max(b - a, 1e-3 * duration) / 2
                     mid = 0.5 * (a + b)
                     lo, hi = mid - w, mid + w
                     t_edge = (self._corner_peak(shoot, v, c, lo, hi, rel=self.corner_rel)
@@ -2330,13 +2650,13 @@ class Homotopy:
             else:
                 groups.append([set(hits), [(a, b)]])
 
-        def overlap(lo, hi):
+        def overlap(lo: float, hi: float) -> tuple[float, float] | None:
             """The span of the arc this one overlaps most, or None."""
             spans = [span(i) for i, (kind, _) in enumerate(arcs) if kind == "boundary"]
             best = max(spans, key=lambda y: min(hi, y[1]) - max(lo, y[0]), default=None)
             return best if best and min(hi, best[1]) > max(lo, best[0]) else None
 
-        def placed(entry_in, exit_in):
+        def placed(entry_in: bool, exit_in: bool) -> list[Born]:
             """The newborn arcs with their ends moved inside the arc they overlap."""
             out = []
             for entry, val in born:
@@ -2344,13 +2664,13 @@ class Homotopy:
                 if other is None:
                     out.append((entry, val))
                     continue
-                inset = 1e-3 * min(other[1] - other[0], T)
+                inset = 1e-3 * min(other[1] - other[0], duration)
                 lo = max(val[0], other[0] + inset) if entry_in else val[0]
                 hi = min(val[1], other[1] - inset) if exit_in else val[1]
                 out.append((entry, (lo, hi, val[2])))
             return out
 
-        def build(split, newborn=None, narrow=False):
+        def build(split: bool, newborn: Sequence[Born] | None = None, narrow: bool = False) -> Structure:
             replaced = {}                  # arc index -> what stands in its place
             for idx, spans in groups:
                 lo_i = min(idx)
@@ -2359,8 +2679,8 @@ class Homotopy:
                     replaced[i] = []
                 if split and len(idx) == 1 and kind == "touch":
                     tc, nu = val
-                    left = [s_ for s_ in spans if s_[1] <= tc + 1e-12 * T]
-                    right = [s_ for s_ in spans if s_[0] >= tc - 1e-12 * T]
+                    left = [s_ for s_ in spans if s_[1] <= tc + 1e-12 * duration]
+                    right = [s_ for s_ in spans if s_[0] >= tc - 1e-12 * duration]
                     if left and right:
                         ta = 0.5 * (min(x for x, _ in left) + tc)
                         tb = 0.5 * (tc + max(y for _, y in right))
@@ -2381,11 +2701,11 @@ class Homotopy:
                     # A touch point becomes a short arc about its time: at order 2 the
                     # arc born is much shorter than the stretch first violated.
                     tc = val[0]
-                    w = 0.1 * max(min(tc - lo, hi - tc), 1e-6 * T)
+                    w = 0.1 * max(min(tc - lo, hi - tc), 1e-6 * duration)
                     lo, hi = tc - w, tc + w
                 replaced[lo_i] = [(("boundary", c), (lo, hi, pi))]
             out = []
-            for i, item in enumerate(zip(arcs, values)):
+            for i, item in enumerate(zip(arcs, values, strict=True)):
                 out += replaced.get(i, [item])
             out += list(born if newborn is None else newborn)
             out.sort(key=lambda w: float(w[1][0]))
@@ -2420,7 +2740,12 @@ class Homotopy:
             options.append(build(False, [touch_born.get(i, b) for i, b in enumerate(born)]))
         return options
 
-    def _touch_arcs(self, shoot, v, widths=(1e-4, 1e-3, 1e-2)):
+    def _touch_arcs(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        widths: Sequence[float] = (1e-4, 1e-3, 1e-2),
+    ) -> list[Structure]:
         """Rule R20: the structure with each order-1 touch point made a boundary arc
         centred on it, carrying its jump, for each relative width in ``widths``."""
         if not isinstance(shoot, MultiArcShooting):
@@ -2428,25 +2753,33 @@ class Homotopy:
         arcs, values = self._arcs_of(shoot, v)
         return self._touches_as_arcs(arcs, values, shoot.unpack(v)[3] - shoot.t0, widths)
 
-    def _touches_as_arcs(self, arcs, values, T, widths=(1e-4, 1e-3, 1e-2)):
+    def _touches_as_arcs(
+        self,
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[Sequence[float | NDArray[np.float64]]],
+        duration: float,
+        widths: Sequence[float] = (1e-4, 1e-3, 1e-2),
+    ) -> list[Structure]:
         """Rule R20's conversion of the structure ``(arcs, values)`` (of duration ``T``)."""
         if not any(k_ == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 1 for k_, c in arcs):
             return []
         out = []
         for rel in widths:
             new_v = []
-            for (kind, c), val in zip(arcs, values):
+            for (kind, c), val in zip(arcs, values, strict=True):
                 if kind == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 1:
-                    w = 0.5 * rel * T
-                    new_v.append((val[0] - w, val[0] + w, np.array([float(val[1])])))
+                    w = 0.5 * rel * duration
+                    new_v.append((float(val[0]) - w, float(val[0]) + w, np.array([float(val[1])])))
                 else:
-                    new_v.append(val)
+                    new_v.append(tuple(val))
             new_a = [("boundary", c) if kind == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 1
                      else (kind, c) for kind, c in arcs]
             out.append((new_a, new_v))
         return out
 
-    def _touch_curvatures(self, shoot, v, rel=1e-3):
+    def _touch_curvatures(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], rel: float = 1e-3,
+    ) -> dict[int, float]:
         """Rule R35: the order-2 touch points of ``v`` whose limit is convex there,
         ``{arc index: g''}``. At order 2 the control does not enter ``g'``, so
         ``g'' = grad(g') . (f0 + G u)`` is exact at a state: it is taken at the samples
@@ -2467,7 +2800,7 @@ class Homotopy:
             tr = shoot.trajectory(v, n_points=801)
         except Exception:
             return {}
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         ts, zs, us = np.asarray(tr["t"]), tr["z"], np.asarray(tr["u"], dtype=float)
         out = {}
         for i in touches:
@@ -2477,15 +2810,23 @@ class Homotopy:
             if not len(before) or not len(after):
                 continue
             m0, m1 = before[-1], after[0]
-            g2 = 0.5 * (obj.curvature(c, ts[m0], zs[m0], us[m0])
-                        + obj.curvature(c, ts[m1], zs[m1], us[m1]))
-            reach = max(abs(obj.rate_parts(c, ts[m], zs[m])[1])
+            g2 = 0.5 * (obj.curvature(c, float(ts[m0]), zs[m0], us[m0])
+                        + obj.curvature(c, float(ts[m1]), zs[m1], us[m1]))
+            reach = max(abs(obj.rate_parts(c, float(ts[m]), zs[m])[1])
                         for m in range(0, len(ts), max(1, len(ts) // 200)))
-            if g2 > rel * max(reach, 1e-300) / T:
+            if g2 > rel * max(reach, 1e-300) / duration:
                 out[i] = g2
         return out
 
-    def _peak_time(self, shoot, v, c, a, b, n_points=2001):
+    def _peak_time(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        c: int,
+        a: float,
+        b: float,
+        n_points: int=2001,
+    ) -> float:
         """The time of the largest value of limit ``c`` on ``[a, b]`` at ``v``."""
         best_t, best_g = 0.5 * (a + b), -np.inf
         try:
@@ -2501,15 +2842,20 @@ class Homotopy:
                 best_t, best_g = float(t[j]), float(g[j, c])
         return best_t
 
-    def _on_limit(self, shoot, v, c, which):
+    def _on_limit(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], c: int, which: int) -> bool:
         """Whether the true limit ``c`` holds at the start (0) or the end (-1) of the motion."""
         p = np.array(shoot.params, dtype=float)
         p[len(p) - self.nc:] = 0.0                 # the offsets come last
-        _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
-        t, z = (shoot.t0, segs[0][4]) if which == 0 else (segs[-1][3], segs[-1][-1]["z"])
+        if isinstance(shoot, MultiArcShooting):
+            _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
+            t, z = (shoot.t0, segs[0][4]) if which == 0 else (segs[-1][3], segs[-1][-1]["z"])
+        else:
+            x0, lam0, _, tf = shoot.unpack(v)
+            z0 = np.concatenate([x0, lam0])
+            t, z = (shoot.t0, z0) if which == 0 else (tf, shoot._propagate(z0, tf, stm=False)["z"])
         return abs(float(shoot.kernels.constraint(t, z, p)[c])) < 1e-5
 
-    def _end_structure(self, shoot, v):
+    def _end_structure(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure | None:
         """The structure with arcs next to an end of the motion running out to it.
 
         As the offsets reach zero with an end state on a limit, the free stretch
@@ -2521,8 +2867,9 @@ class Homotopy:
         arcs, values = self._arcs_of(shoot, v)
         tf = shoot.unpack(v)[3]
         near = 0.1 * (tf - shoot.t0)
-        out, changed = [], False
-        for (kind, c), val in zip(arcs, values):
+        out: list[ArcValues] = []
+        changed = False
+        for (kind, c), val in zip(arcs, values, strict=True):
             if kind == "boundary" and shoot.kernels.CONSTRAINT_ORDERS[c] == 1:
                 if np.isfinite(val[1]) and tf - val[1] < near and self._on_limit(shoot, v, c, -1):
                     val, changed = (val[0], np.inf, val[2]), True
@@ -2531,7 +2878,9 @@ class Homotopy:
             out.append(val)
         return (arcs, out) if changed else None
 
-    def _bound_options(self, shoot, v):
+    def _bound_options(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
+    ) -> list[Structure] | None:
         """Structures that undo an overlap of arcs whose riding control leaves its bounds.
 
         Riding as many limits as controls fixes every control, so a stretch that
@@ -2552,9 +2901,9 @@ class Homotopy:
         t_bad = tr["t"][bad]
         ta, tb = float(t_bad[0]), float(t_bad[-1])
         margin = 1e-3 * (tr["t"][-1] - tr["t"][0])
-        hit = [i for i, ((kind, _), val) in enumerate(zip(arcs, values))
+        hit = [i for i, ((kind, _), val) in enumerate(zip(arcs, values, strict=True))
                if kind == "boundary" and val[0] <= tb and val[1] >= ta]
-        options = []
+        options: list[Structure] = []
         for i in hit:
             a, b, pi = values[i]
             for new in ((a, ta - margin, pi), (tb + margin, b, pi)):
@@ -2562,10 +2911,15 @@ class Homotopy:
                     options.append((arcs, [new if j == i else w for j, w in enumerate(values)]))
         return options or None
 
-    def _jittered(self, arcs, values, rng):
+    def _jittered(
+        self,
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[Sequence[float | NDArray[np.float64]]],
+        rng: 'Generator',
+    ) -> list[ArcValues]:
         """A copy of a structure's values with junction times and jumps perturbed."""
         out = []
-        for (kind, _), val in zip(arcs, values):
+        for (kind, _), val in zip(arcs, values, strict=True):
             if kind == "boundary":
                 a, b, pi = val
                 width = (b - a) if np.isfinite(a) and np.isfinite(b) else 0.05
@@ -2576,17 +2930,25 @@ class Homotopy:
                 t, nu = val
                 out.append((t * (1 + rng.uniform(-0.01, 0.01)), nu * rng.uniform(0.5, 1.5)))
             else:
-                out.append(val)
+                out.append(tuple(val))
         return out
 
-    def _routes_in_parallel(self, members, first, eps0, s_max, steps, tol):
+    def _routes_in_parallel(
+        self,
+        members: Sequence[Mapping[str, float | bool | str]],
+        first: "ShootingSolution",
+        eps0: float | None,
+        s_max: float,
+        steps: list[Step],
+        tol: float,
+    ) -> Solved | None:
         """Rule R15 in parallel: each route of the portfolio in a forked process with the
         whole time budget; the first exact answer is solved again here (and accepted or
         not by the same checks). ``(J, shoot, sol)`` or None."""
         import multiprocessing as mp
         ctx = mp.get_context("fork")
 
-        def child(conn, member):
+        def child(conn: "Connection", member: Mapping[str, float | bool | str]) -> None:
             try:
                 for k_, val_ in member.items():
                     setattr(self, k_, val_)
@@ -2595,19 +2957,19 @@ class Homotopy:
                                        max_solves=self.max_path_solves)
                 out = None
                 if hit is not None:
-                    J_, xs, xsol = hit
+                    j_, xs, xsol = hit
                     out = (self._entries(xs), np.asarray(xsol.v, dtype=float),
-                           (float(J_), replace(xsol, result=None),
+                           (float(j_), replace(xsol, result=None),
                             bool(getattr(xs, "tangent_junctions", False))))
                 conn.send((out, self.diagnostics.as_dict()))
             except Exception:
-                conn.send((None, {}))
+                conn.send((None, Diagnostics().as_dict()))
             conn.close()
 
         running = []
         started = time.perf_counter()
 
-        def launch(n_, member):
+        def launch(n_: int, member: Mapping[str, float | bool | str]) -> None:
             parent, kid = ctx.Pipe(duplex=False)
             p = ctx.Process(target=child, args=(kid, member), daemon=True)
             p.start()
@@ -2649,16 +3011,13 @@ class Homotopy:
                 try:
                     out, diag = conn.recv()
                 except EOFError:
-                    out, diag = None, {}
+                    out, diag = None, Diagnostics().as_dict()
                 running.remove(item)
                 p.join(timeout=1)
                 self.diagnostics.routes.append(
-                    [n_ + 1, round(time.perf_counter() - started, 2),
-                     "exact" if out is not None else "ended"])
-                for part in ("evaluations", "steps", "rejected", "rules", "oracles"):
-                    for key_, cnt in diag.get(part, {}).items():
-                        table = getattr(self.diagnostics, part)
-                        table[key_] = table.get(key_, 0) + cnt
+                    (n_ + 1, round(time.perf_counter() - started, 2),
+                     "exact" if out is not None else "ended"))
+                self.diagnostics.merge(diag)
                 if out is not None:
                     entries, v, accepted = out
                     if getattr(self, "trust_routes", False):
@@ -2676,13 +3035,21 @@ class Homotopy:
                         break
         for n_, p, conn in running:
             self.diagnostics.routes.append(
-                [n_ + 1, round(time.perf_counter() - started, 2), "stopped"])
+                (n_ + 1, round(time.perf_counter() - started, 2), "stopped"))
             p.kill()
             p.join(timeout=1)
             conn.close()
         return found
 
-    def _speculate(self, options, base, le, off, solve_structure, state):
+    def _speculate(
+        self,
+        options: Sequence[tuple[Sequence[tuple[str, int]], Sequence[Sequence[float | NDArray[np.float64]]]]],
+        base: NDArray[np.float64],
+        le: float,
+        off: NDArray[np.float64],
+        solve_structure: SolveStructure,
+        state: RouteState,
+    ) -> Speculated | None:
         """Solve candidate structures at once in forked processes; the first in order
         that converges within ``candidate_seconds``, as ``((arcs, values), shoot, sol)``."""
         import multiprocessing as mp
@@ -2693,7 +3060,11 @@ class Homotopy:
             tasks += [(arcs, self._jittered(arcs, values, rng)) for _ in range(self.variants)]
         ctx = mp.get_context("fork")
 
-        def child(conn, arcs, values):
+        def child(
+            conn: "Connection",
+            arcs: Sequence[tuple[str, int]],
+            values: Sequence[Sequence[float | NDArray[np.float64]]],
+        ) -> None:
             try:
                 _, r = solve_structure(arcs, values, base, le, off)
                 conn.send((bool(r.success), float(r.residual_norm), r.v))
@@ -2739,7 +3110,7 @@ class Homotopy:
                     conn.close()
                 running.clear()
                 pending.clear()
-        state["solves"] += len(results)
+        state.solves += len(results)
         per = self.variants + 1
         converged = [i for i in sorted(results) if results[i][0]]
         for i in sorted(results):
@@ -2748,13 +3119,16 @@ class Homotopy:
                 continue
             arcs, values = tasks[i]
             original = tasks[(i // per) * per][1]
-            moved = [(round(float(w[0] - o[0]), 6), round(float(w[1] - o[1]), 6) if np.isfinite(w[1]) and np.isfinite(o[1]) else None,
-                      round(float(np.atleast_1d(w[2])[0] / np.atleast_1d(o[2])[0]), 3) if len(w) > 2 and np.atleast_1d(o[2])[0] else None)
-                     if kind == "boundary" else None for (kind, _), w, o in zip(arcs, values, original)]
+            moved = [(round(float(w[0] - o[0]), 6), round(float(w[1] - o[1]),
+                                                          6) if np.isfinite(w[1]) and np.isfinite(o[1]) else None,
+                      round(float(np.atleast_1d(w[2])[0] / np.atleast_1d(o[2])[0]),
+                            3) if len(w) > 2 and np.atleast_1d(o[2])[0] else None)
+                     if kind == "boundary" else None for (kind, _), w, o in zip(arcs, values, original, strict=True)]
             self._detail(f"    parallel pick: option {i // per} of {len(options)}, "
                          f"{'original' if i % per == 0 else f'jittered copy {i % per}'}; "
                          f"converged {[(j // per, j % per) for j in converged]} of {len(tasks)}; "
-                         f"residuals of the originals {[round(results[j][1], 9) for j in range(0, len(tasks), per) if j in results]}; "
+                         "residuals of the originals "
+                         f"{[round(results[j][1], 9) for j in range(0, len(tasks), per) if j in results]}; "
                          f"moved (d t_in, d t_out, pi ratio) {moved}")
             entries, _ = self._mas_entries(arcs, values)
             sh = self._smoothed(entries, self._eps_at(le), off)
@@ -2765,65 +3139,67 @@ class Homotopy:
         return None
 
     @staticmethod
-    def _event_labels(shoot):
+    def _event_labels(shoot: MultiArcShooting) -> list[tuple[str, int]]:
         """Each event of ``shoot`` as ``(kind, limit)``: ``("out", c)``, ``("in", c)``..."""
         return [(ev, shoot.arcs[i][1]) for ev, i in shoot.events]
 
-    def _swapped_pairs(self, orders):
+    def _swapped_pairs(
+        self, orders: Sequence[Sequence[tuple[str, int]]],
+    ) -> list[tuple[tuple[str, int], tuple[str, int]]]:
         """Rule R98: when the last three event orders of a settle alternate (the latest
         equal to the one two rounds before, unlike the one between) and differ only by
         adjacent events of different limits (neither a touch) trading places, those
         pairs, not tied yet; else []."""
         if len(orders) < 3:
             return []
-        L, M = orders[-1], orders[-2]
-        if L != orders[-3] or L == M or len(L) != len(M):
+        ell, m = orders[-1], orders[-2]
+        if orders[-3] != ell or ell == m or len(ell) != len(m):
             return []
         pairs, j = [], 0
-        while j < len(L):
-            if L[j] == M[j]:
+        while j < len(ell):
+            if ell[j] == m[j]:
                 j += 1
                 continue
-            if (j + 1 < len(L) and L[j] == M[j + 1] and L[j + 1] == M[j]
-                    and L[j][1] != L[j + 1][1] and "touch" not in (L[j][0], L[j + 1][0])):
-                pairs.append((L[j], L[j + 1]))
+            if (j + 1 < len(ell) and ell[j] == m[j + 1] and ell[j + 1] == m[j]
+                    and ell[j][1] != ell[j + 1][1] and "touch" not in (ell[j][0], ell[j + 1][0])):
+                pairs.append((ell[j], ell[j + 1]))
                 j += 2
                 continue
             return []
         return [p for p in pairs if p not in self._ties]
 
-    def _tied_events(self, shoot):
+    def _tied_events(self, shoot: MultiArcShooting) -> set[int]:
         """Rule R39: the indices of ``shoot``'s events tied to the next one."""
         labels = self._event_labels(shoot)
         return {j for j in range(len(labels) - 1)
                 if (labels[j], labels[j + 1]) in self._ties and labels[j][0] != "touch"}
 
-    def _tie_locked(self, shoot, v, tol=1e-5):
+    def _tie_locked(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], tol: float = 1e-5) -> bool:
         """Rule R39: tie the closest adjacent pair of junctions of different limits
         (neither a touch) that lie within ``tol`` of T, untied so far. True if one was."""
         if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
             return False
         times = shoot.event_times(v)
         labels = self._event_labels(shoot)
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         best = None
         for j in range(len(times) - 1):
             a, b = labels[j], labels[j + 1]
             gap = abs(times[j + 1] - times[j])
             if (a[1] != b[1] and "touch" not in (a[0], b[0]) and (a, b) not in self._ties
-                    and gap <= tol * T and (best is None or gap < best[0])):
+                    and gap <= tol * duration and (best is None or gap < best[0])):
                 best = (gap, a, b)
         if best is None:
             return False
         _, a, b = best
         self._ties.add((a, b))
         self.diagnostics.fired("R39")
-        N = self.kr.CONSTRAINT_NAMES
-        self._detail(f"    {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]} locked together at a "
+        n = self.kr.CONSTRAINT_NAMES
+        self._detail(f"    {a[0]}:{n[a[1]]} and {b[0]}:{n[b[1]]} locked together at a "
                      f"failed step: one junction")
         return True
 
-    def _event_time_gradient(self, shoot, j):
+    def _event_time_gradient(self, shoot: MultiArcShooting, j: int) -> NDArray[np.float64]:
         """The gradient of event ``j``'s time in ``shoot``'s unknowns: one unit entry (the
         junction times are unknowns)."""
         ev, i = shoot.events[j]
@@ -2833,7 +3209,9 @@ class Homotopy:
         e[sl.start + at] = 1.0
         return e
 
-    def _event_near(self, shoot, v, label, t_star):
+    def _event_near(
+        self, shoot: MultiArcShooting, v: NDArray[np.float64], label: tuple[str, int], t_star: float,
+    ) -> int | None:
         """The index of the event of ``shoot`` labelled ``label`` nearest ``t_star`` (a
         limit can have several arcs), or None."""
         labels = self._event_labels(shoot)
@@ -2841,7 +3219,9 @@ class Homotopy:
         hits = [j for j, lab in enumerate(labels) if lab == label]
         return min(hits, key=lambda j: abs(times[j] - t_star)) if hits else None
 
-    def _gap_rate(self, shoot, v, tangent, ia, ib):
+    def _gap_rate(
+        self, shoot: MultiArcShooting, v: NDArray[np.float64], tangent: NDArray[np.float64], ia: int, ib: int,
+    ) -> tuple[float, float]:
         """``(t(ib) - t(ia), its rate along tangent)``: the times are unknowns, so the rate
         is the tangent's own difference."""
         times = np.array(shoot.event_times(v))
@@ -2849,14 +3229,26 @@ class Homotopy:
         return (float(times[ib] - times[ia]),
                 float((moved[ib] - times[ib]) - (moved[ia] - times[ia])))
 
-    def _params_at(self, leg, s):
+    def _params_at(self, leg: Leg, s: float) -> NDArray[np.float64]:
         """The route's parameter vector at ``s`` on ``leg = (le0, off0, le1, off1)``."""
         le0, off0, le1, off1 = leg
         off = np.asarray(off0, dtype=float) + s * (np.asarray(off1, dtype=float) - off0)
         return np.asarray(self.regularized_params(self._eps_at(le0 + s * (le1 - le0)),
                                                   np.zeros(self.nc), off), dtype=float)
 
-    def _land_on_meeting(self, shoot, v, s, leg, ia, ib, tangent, ds, tol, iterations=8):
+    def _land_on_meeting(
+        self,
+        shoot: MultiArcShooting,
+        v: NDArray[np.float64],
+        s: float,
+        leg: Leg,
+        ia: int,
+        ib: int,
+        tangent: NDArray[np.float64],
+        ds: float,
+        tol: float,
+        iterations: int=8,
+    ) -> tuple[NDArray[np.float64], float] | None:
         """Rule R101: the route's point where junctions ``ia`` and ``ib`` (adjacent, ``ia``
         first) of ``shoot`` meet, ``(v*, s*)`` with ``t(ib) = t(ia)`` and ``R(v*; s*) = 0``:
         Newton on ``[R; t(ib) - t(ia)]`` in ``(v, s)``, with ``J`` and ``dR/ds`` exact (Lemmas
@@ -2875,16 +3267,16 @@ class Homotopy:
         try:
             for _ in range(iterations):
                 shoot.params = self._params_at(leg, x[-1])
-                R, J, segs = shoot._evaluate(x[:-1], jac=True)
+                res, jac, segs = shoot._evaluate(x[:-1], jac=True)
                 times = np.array(shoot.event_times(x[:-1]))
-                F = np.append(R, times[ib] - times[ia])
-                if float(np.linalg.norm(F)) < tol:
+                f = np.append(res, times[ib] - times[ia])
+                if float(np.linalg.norm(f)) < tol:
                     break
-                col = self._route_rows(shoot, x[:-1], dle, doff, R, J,
+                col = self._route_rows(shoot, x[:-1], dle, doff, res, jac,
                                        np.asarray(segs[-1][-1]["z"], dtype=float))
-                A = np.zeros((n + 1, n + 1))
-                A[:n, :n], A[:n, n], A[n, :n] = J, col, row
-                x = x + np.linalg.solve(A, -F)
+                a = np.zeros((n + 1, n + 1))
+                a[:n, :n], a[:n, n], a[n, :n] = jac, col, row
+                x = x + np.linalg.solve(a, -f)
             else:
                 return None
         except _FAILURES:
@@ -2895,7 +3287,7 @@ class Homotopy:
             return None
         return x[:-1], float(x[-1])
 
-    def _tie_group(self, a, b):
+    def _tie_group(self, a: tuple[str, int], b: tuple[str, int]) -> None:
         """Rule R101: junctions ``a`` and ``b`` are one instant, and so is every junction
         already tied to either (the group, both ways): R39's rows hold for each adjacent
         pair of the group, whatever the order its members are listed in."""
@@ -2908,7 +3300,7 @@ class Homotopy:
                 if x != y:
                     self._ties.add((x, y))
 
-    def _crossing_evidence(self, shoot, v):
+    def _crossing_evidence(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> None:
         """Rule R101: what a converged solve says about the order of its junctions.
 
         A solution of a structure that lists ``a`` before ``b`` and puts ``b`` before ``a``
@@ -2922,18 +3314,18 @@ class Homotopy:
             return
         labels = self._event_labels(shoot)
         times = shoot.event_times(np.asarray(v, dtype=float))
-        x0, lam0, nu, tf = shoot.unpack(np.asarray(v, dtype=float))
-        T = tf - shoot.t0
+        _x0, _lam0, _nu, tf = shoot.unpack(np.asarray(v, dtype=float))
+        duration = tf - shoot.t0
         seen = self.__dict__.setdefault("_crossed", set())
 
-        def members(label):
+        def members(label: tuple[str, int]) -> set[tuple[str, int]]:
             return {label} | {y for x, y in self._ties if x == label}
 
         for j in range(len(labels) - 1):
             a, b = labels[j], labels[j + 1]
             if a[1] == b[1] or "touch" in (a[0], b[0]) or (a, b) in self._ties:
                 continue
-            if not times[j + 1] < times[j] - 1e-9 * T:
+            if not times[j + 1] < times[j] - 1e-9 * duration:
                 continue
             for x in members(a):
                 for y in members(b):
@@ -2942,11 +3334,19 @@ class Homotopy:
             if against:
                 self._tie_group(a, b)
                 self.diagnostics.fired("R101")
-                N = self.kr.CONSTRAINT_NAMES
-                self._detail(f"    R101: {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]}: each order's "
+                n = self.kr.CONSTRAINT_NAMES
+                self._detail(f"    R101: {a[0]}:{n[a[1]]} and {b[0]}:{n[b[1]]}: each order's "
                              "solution puts them the other way: one instant (tied)")
 
-    def _degenerate_point(self, shoot, v, s, leg, ds, tol):
+    def _degenerate_point(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        s: float,
+        leg: Leg,
+        ds: float,
+        tol: float,
+    ) -> tuple[float, str] | None:
         """Rule R101: at a meeting of two junctions, the structure beyond it from the
         first-order conditions there, not from trial and repair.
 
@@ -2969,8 +3369,8 @@ class Homotopy:
         if t is None:
             return None
         labels = self._event_labels(shoot)
-        x0, lam0, nu, tf = shoot.unpack(v)
-        T = tf - shoot.t0
+        _x0, _lam0, _nu, tf = shoot.unpack(v)
+        duration = tf - shoot.t0
         done = self.__dict__.setdefault("_meetings_decided", set())
         best = None
         for j in range(len(labels) - 1):
@@ -2999,13 +3399,13 @@ class Homotopy:
         if t_here is None:
             return None
         _, r_here = self._gap_rate(here, v_star, t_here, j, j + 1)
-        cap = (s_star - s) + 1e-6 * T / max(abs(r_here), 1e-12)
+        cap = (s_star - s) + 1e-6 * duration / max(abs(r_here), 1e-12)
         if r_here >= 0:
             return None                    # the gap opens again: the junctions only touch
         # The swapped order: the same arcs with the two junctions a hair the other way.
         t_star = shoot.event_times(v_star)[j]
         arcs, values = self._arcs_of(here, v_star)
-        eta = 1e-9 * max(T, 1.0)
+        eta = 1e-9 * max(duration, 1.0)
         values = [list(val) for val in values]
         for label, shift in ((a, eta), (b, -eta)):
             kind, c = label
@@ -3024,6 +3424,8 @@ class Homotopy:
             v_sw = swapped.pack_arcs(v_star[:here.n_base], vals)
         except _FAILURES:
             return None
+        if not isinstance(swapped, MultiArcShooting):
+            return None                    # (its arcs make it one)
         ib_sw = self._event_near(swapped, v_sw, b, t_star)
         ia_sw = self._event_near(swapped, v_sw, a, t_star)
         t_sw = self._exact_tangent(swapped, v_sw, dle, doff)
@@ -3031,18 +3433,18 @@ class Homotopy:
         if t_sw is not None and ia_sw is not None and ib_sw is not None and ib_sw < ia_sw:
             _, r_sw = self._gap_rate(swapped, v_sw, t_sw, ib_sw, ia_sw)
             opens = r_sw > 0
-        N = self.kr.CONSTRAINT_NAMES
+        n = self.kr.CONSTRAINT_NAMES
         self.diagnostics.fired("R101")
         if opens:
-            self._detail(f"    R101: {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]} meet at s = "
+            self._detail(f"    R101: {a[0]}:{n[a[1]]} and {b[0]}:{n[b[1]]} meet at s = "
                          f"{s_star:.6f}; the swapped order opens: it continues")
             return cap, "swap"
         self._tie_group(a, b)
-        self._detail(f"    R101: {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]} meet at s = "
+        self._detail(f"    R101: {a[0]}:{n[a[1]]} and {b[0]}:{n[b[1]]} meet at s = "
                      f"{s_star:.6f}; neither order opens: one instant (tied)")
         return cap, "tie"
 
-    def _tie_crossing(self, shoot, v):
+    def _tie_crossing(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> bool:
         """Rule R39: tie the two junctions that cross most in ``v`` (of different limits,
         neither a touch). True if a new tie was made."""
         if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
@@ -3051,17 +3453,17 @@ class Homotopy:
         labels = self._event_labels(shoot)
         if len(times) < 2:
             return False
-        j = int(np.argmax([a - b for a, b in zip(times, times[1:])]))
+        j = int(np.argmax([a - b for a, b in pairwise(times)]))
         a, b = labels[j], labels[j + 1]
         if a[1] == b[1] or "touch" in (a[0], b[0]) or (a, b) in self._ties:
             return False
         self._ties.add((a, b))
         self.diagnostics.fired("R39")
-        N = self.kr.CONSTRAINT_NAMES
-        self._detail(f"    {a[0]}:{N[a[1]]} and {b[0]}:{N[b[1]]} hand over: one junction")
+        n = self.kr.CONSTRAINT_NAMES
+        self._detail(f"    {a[0]}:{n[a[1]]} and {b[0]}:{n[b[1]]} hand over: one junction")
         return True
 
-    def _coincide(self):
+    def _coincide(self) -> float:
         """The tolerance (of T) below which junctions of different limits coincide, in
         either order: Rule R38's ``coincide_tol`` when it is on, and never less than the
         integration's ``rtol``. Two junctions crossed by ``d`` leave a segment of width
@@ -3074,8 +3476,10 @@ class Homotopy:
             return max(float(self.coincide_tol), floor)
         return floor
 
-    def _turn_back(self, fold, frac, f, le0, off_start, target_le, target_off,
-                   solve_structure, settle, state):
+    def _turn_back(
+        self, fold: Fold, frac: float, f: float, le0: float, off_start: NDArray[np.float64], target_le: float,
+        target_off: NDArray[np.float64], solve_structure: SolveStructure, settle: Settle, state: RouteState,
+    ) -> bool:
         """Rule R44: put the route on the other order's branch of a fold, at a point the
         route has already passed (the side of Lemma X's fold where both orders are
         valid). The seed moves along that branch's tangent from where it was solved.
@@ -3093,28 +3497,31 @@ class Homotopy:
             if not (r.success and isinstance(sh, MultiArcShooting)
                     and sh.in_order(r.v, self._coincide())):
                 continue
-            state["backward"] = True       # no second fold test inside this settle
+            state.backward = True       # no second fold test inside this settle
             try:
                 done = settle(sh, r, le_b, off_b, changed=True)
             finally:
-                state["backward"] = False
+                state.backward = False
             if done is None:
                 continue
             self._detail(f"    R44: the other order's branch at {f_back:.6f} of the leg "
                          f"(the fold at {f:.6f}); following it back")
-            state.update(shoot=done[0], v=done[1].v, le=le_b, off=off_b)
+            state.shoot, state.v, state.le, state.off = done[0], done[1].v, le_b, off_b
             return True
         self._detail("    R44: the other order's branch could not be taken")
         return False
 
     @staticmethod
-    def _event_column(shoot, j):
+    def _event_column(shoot: MultiArcShooting, j: int) -> int:
         """The column of ``v`` that holds event ``j``'s time."""
         ev, i = shoot.events[j]
         sl = shoot._arc_slices[i]
         return sl.start + ((0 if i in shoot._started else 1) if ev == "out" else 0)
 
-    def _fold_rates(self, shoot, v, le, off, direction, first, second):
+    def _fold_rates(
+        self, shoot: MultiArcShooting, v: NDArray[np.float64], le: float, off: NDArray[np.float64],
+        direction: tuple[float, NDArray[np.float64]], first: int, second: int,
+    ) -> tuple[float, float, NDArray[np.float64], float]:
         """Lemma X's quantities for one order: the gap ``t(second) - t(first)`` between two
         events (given as indices in ``shoot.events``), its rate along the route's
         ``direction`` = (d le, d off) per unit step, from the branch's tangent
@@ -3122,47 +3529,50 @@ class Homotopy:
         equilibration."""
         v = np.asarray(v, dtype=float)
         dle, doff = direction
-        R, J, segs = shoot._evaluate(v, jac=True)
+        res, jac, segs = shoot._evaluate(v, jac=True)
         try:
             # dR/ds exact (Lemmas WS and OF, or PM), from this evaluation.
-            Rs = self._route_rows(shoot, v, dle, np.asarray(doff, dtype=float), R, J,
-                                  np.asarray(segs[-1][-1]["z"], dtype=float))
+            r_s = self._route_rows(shoot, v, dle, np.asarray(doff, dtype=float), res, jac,
+                                   np.asarray(segs[-1][-1]["z"], dtype=float))
         except ValueError as exc:
             # No exact dR/ds (Lemma PM does not cover the structure): no rates either.
             raise ShootingError(f"no exact route derivative: {exc}", "other") from exc
-        rows = 1.0 / np.maximum(np.abs(J).max(axis=1), 1e-300)
-        A = J * rows[:, None]
-        cols = 1.0 / np.maximum(np.abs(A).max(axis=0), 1e-300)
-        sv = np.linalg.svd(A * cols[None, :], compute_uv=False)
-        tangent = -np.linalg.solve(J, Rs)
+        rows = 1.0 / np.maximum(np.abs(jac).max(axis=1), 1e-300)
+        a = jac * rows[:, None]
+        cols = 1.0 / np.maximum(np.abs(a).max(axis=0), 1e-300)
+        sv = np.linalg.svd(a * cols[None, :], compute_uv=False)
+        tangent = -np.linalg.solve(jac, r_s)
         times = shoot.event_times(v)
-        gap = times[second] - times[first]
-        rate = tangent[self._event_column(shoot, second)] - tangent[self._event_column(shoot, first)]
+        gap = float(times[second] - times[first])
+        rate = float(tangent[self._event_column(shoot, second)] - tangent[self._event_column(shoot, first)])
         return gap, rate, tangent, float(sv[0] / max(sv[-1], 1e-300))
 
-    def _fold_hypotheses(self, shoot, v, t_star, window):
+    def _fold_hypotheses(
+        self, shoot: MultiArcShooting, v: NDArray[np.float64], t_star: float, window: float,
+    ) -> tuple[bool, str]:
         """Whether Lemma X's hypotheses hold at ``t_star``: every arc within ``window`` of it
         rides with its control interior to the box, and the control gradients of the
         limits active there are independent (Lemma B's rank). ``(ok, why)``."""
         k, p = shoot.kernels, shoot.params
-        G = shoot._control_matrix()
-        if G is None:
+        g = shoot._control_matrix()
+        if g is None:
             return False, "no constant control matrix"
         _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
         active = set()
-        for kind, aid, ta, tb, za, flags, rr in segs:
+        for kind, aid, ta, tb, za, _flags, rr in segs:
             if not (min(ta, tb) <= t_star + window and max(ta, tb) >= t_star - window):
                 continue
             for tt, zz in ((ta, za), (tb, rr["z"])):
                 u = np.asarray(k.control(tt, zz, p) if kind is None
-                               else k.boundary_control(aid, tt, zz, p), dtype=float)
+                               else k.boundary_control(_arc_id(aid), tt, zz, p), dtype=float)
                 lo, hi = (np.asarray(x, dtype=float) for x in k.control_bounds(tt, zz, p))
                 if np.any(np.minimum(u - lo, hi - u) <= 1e-9 * np.maximum(hi - lo, 1.0)):
                     return False, "a control at its bound at the junction (a corner)"
             if kind == "boundary":
-                active |= set(k.arc_constraints(aid)) if aid >= k.N_CONSTRAINTS else {aid}
+                c_id = _arc_id(aid)
+                active |= set(k.arc_constraints(c_id)) if c_id >= k.N_CONSTRAINTS else {c_id}
         z_star = None
-        for kind, aid, ta, tb, za, flags, rr in segs:
+        for _kind, _aid, ta, tb, za, _flags, _rr in segs:
             if min(ta, tb) <= t_star <= max(ta, tb):
                 z_star = za
                 break
@@ -3171,15 +3581,19 @@ class Homotopy:
         grads = []
         for c in sorted(active):
             q = k.CONSTRAINT_ORDERS[c]
-            Nx = np.asarray(k.tangency_gradient(c, t_star, z_star, p)[1])
-            g_u = G.T @ Nx[q - 1][:k.N_STATES]
+            n_x = np.asarray(k.tangency_gradient(c, t_star, z_star, p)[1])
+            g_u = g.T @ n_x[q - 1][:k.N_STATES]
             grads.append(g_u / max(np.linalg.norm(g_u), 1e-300))
         sv = np.linalg.svd(np.array(grads), compute_uv=False)
-        if len(grads) > G.shape[1] or sv[-1] < 1e-6:
+        if len(grads) > g.shape[1] or sv[-1] < 1e-6:
             return False, "the active limits' control gradients are dependent (Lemma B)"
         return True, ""
 
-    def _fold_check(self, history, shoot, sol, le, off, direction):
+    def _fold_check(
+        self, history: "Sequence[tuple[MultiArcShooting | SingleShooting, ShootingSolution]]",
+        shoot: MultiArcShooting | SingleShooting, sol: "ShootingSolution", le: float, off: NDArray[np.float64],
+        direction: tuple[float, NDArray[np.float64]] | None,
+    ) -> Fold | None:
         """Rule R44: whether the crossed solution ``sol`` and an earlier one in ``history``
         (this settle's solutions, same point) are the two orders of one pair of events,
         both crossed, at a fold of Lemma X. Returns the other order's branch to turn back
@@ -3190,6 +3604,8 @@ class Homotopy:
         times = shoot.event_times(sol.v)
         by_time = [mine[j] for j in sorted(range(len(mine)), key=lambda j_: times[j_])]
         for sh_o, sol_o in reversed(history):
+            if not isinstance(sh_o, MultiArcShooting):
+                continue                   # no events
             theirs = self._event_labels(sh_o)
             if theirs != by_time:
                 continue                   # not the order this solution's times ask for
@@ -3201,73 +3617,75 @@ class Homotopy:
             if sh_o.in_order(sol_o.v, self._coincide()):
                 return None                # the earlier order was not crossed: E5's reorder
             try:
-                gA, aA, tA, cA = self._fold_rates(sh_o, sol_o.v, le, off, direction, j, j + 1)
-                gB, aB, tB, cB = self._fold_rates(shoot, sol.v, le, off, direction, j + 1, j)
+                g_a, a_a, _t_a, c_a = self._fold_rates(sh_o, sol_o.v, le, off, direction, j, j + 1)
+                g_b, a_b, t_b, c_b = self._fold_rates(shoot, sol.v, le, off, direction, j + 1, j)
             except _FAILURES:
                 return None
             # Common coordinate: the gap t(theirs[j+1]) - t(theirs[j]); valid >= 0 for the
             # earlier order (A), <= 0 for this one (B).
-            if max(cA, cB) > self.fold_condition:
-                self._detail(f"    fold test: Jacobian condition {max(cA, cB):.1e} (not regular)")
+            if max(c_a, c_b) > self.fold_condition:
+                self._detail(f"    fold test: Jacobian condition {max(c_a, c_b):.1e} (not regular)")
                 return None
             t_star = 0.5 * (shoot.event_times(sol.v)[j] + sh_o.event_times(sol_o.v)[j])
-            T = shoot.unpack(sol.v)[3] - shoot.t0
-            ok, why = self._fold_hypotheses(shoot, sol.v, t_star, abs(gA) + abs(gB) + 1e-6 * T)
+            duration = shoot.unpack(sol.v)[3] - shoot.t0
+            ok, why = self._fold_hypotheses(shoot, sol.v, t_star, abs(g_a) + abs(g_b) + 1e-6 * duration)
             if ok:
-                ok, why = self._fold_hypotheses(sh_o, sol_o.v, t_star, abs(gA) + abs(gB) + 1e-6 * T)
+                ok, why = self._fold_hypotheses(sh_o, sol_o.v, t_star, abs(g_a) + abs(g_b) + 1e-6 * duration)
             names = [self.kr.CONSTRAINT_NAMES[c] for _, c in theirs[j:j + 2]]
             if not ok:
                 self._detail(f"    fold test at {names}: {why}")
                 return None
             self._detail(f"    fold test at {[e for e, _ in theirs[j:j + 2]]} {names}: gap rates "
-                         f"{aA:+.2e} and {aB:+.2e}" + (": a fold (Lemma X)" if aA * aB < 0 else ""))
-            if aA * aB >= 0:
+                         f"{a_a:+.2e} and {a_b:+.2e}" + (": a fold (Lemma X)" if a_a * a_b < 0 else ""))
+            if a_a * a_b >= 0:
                 return None
-            return {"shoot": shoot, "v": np.asarray(sol.v, dtype=float), "tangent": tB,
-                    "gap": gB, "rate": aB, "key": (tuple(names), round(t_star, 3))}
+            return Fold(shoot=shoot, v=np.asarray(sol.v, dtype=float), tangent=t_b,
+                        gap=g_b, rate=a_b, key=(tuple(names), round(float(t_star), 3)))
         return None
 
-    def _retire(self, shoot, v):
+    def _retire(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure | None:
         """The structure without arcs that have died: a boundary arc shrunk to
         nothing becomes a touch point (order 2 or more) or goes (order 1), and a touch
         point whose jump has the wrong sign goes. ``None`` if nothing changes."""
         arcs, values = self._arcs_of(shoot, v)
         if not arcs:
             return None
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         # Junctions that crossed (rule R10 lets the residual through them): the same arcs,
         # with their events sorted again, is a structure change.
         crossed = isinstance(shoot, MultiArcShooting) and not shoot.in_order(v, self._coincide())
-        out_a, out_v, changed = [], [], crossed
+        out_a: list[tuple[str, int]] = []
+        out_v: list[ArcValues] = []
+        changed = crossed
         convex = self._touch_curvatures(shoot, v) if getattr(self, "touch_curvature", False) else {}
-        for i, ((kind, c), val) in enumerate(zip(arcs, values)):
+        for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
             if i in convex:
                 # Rule R35: the touch has become an arc. Short, and inside its
                 # neighbours' events, so that no two junctions coincide (Lemma D).
                 self.diagnostics.fired("R35")
                 changed = True
-                others = [t_ for j, (k_, v_) in enumerate(zip(arcs, values)) if j != i
+                others = [t_ for j, (k_, v_) in enumerate(zip(arcs, values, strict=True)) if j != i
                           for t_ in ((v_[0],) if k_[0] == "touch" else (v_[0], v_[1]))
                           if np.isfinite(t_)]
                 # Events coincident with the touch (R38: other limits' touches at the
                 # same instant, as by symmetry) bound no width: their arcs start and end
                 # together with this one.
-                same = self._coincide() * T
+                same = self._coincide() * duration
                 gap = min((abs(t_ - val[0]) for t_ in others if abs(t_ - val[0]) > same),
-                          default=T)
-                w = min(1e-3 * T, 0.25 * gap)
+                          default=duration)
+                w = min(1e-3 * duration, 0.25 * gap)
                 out_a.append(("boundary", c))
                 out_v.append((val[0] - w, val[0] + w, np.array([float(val[1]), 0.0])))
                 continue
-            if kind == "boundary" and val[1] - val[0] < 1e-6 * T:
+            if kind == "boundary" and val[1] - val[0] < 1e-6 * duration:
                 changed = True
                 if self.kr.CONSTRAINT_ORDERS[c] >= 2 or (
-                        self.collapsed_touches and float(val[2][0]) > 1e-12):
+                        self.collapsed_touches and float(np.asarray(val[2])[0]) > 1e-12):
                     # Rule R20 at order 1: a collapsed arc that still carries a jump.
                     if self.kr.CONSTRAINT_ORDERS[c] == 1:
                         self.diagnostics.fired("R20 collapse")
                     out_a.append(("touch", c))
-                    out_v.append((0.5 * (val[0] + val[1]), float(val[2][0])))
+                    out_v.append((0.5 * (val[0] + val[1]), float(np.asarray(val[2])[0])))
                 continue
             if kind == "touch" and val[1] < -1e-9:
                 changed = True
@@ -3283,7 +3701,15 @@ class Homotopy:
             out_v.append(val)
         return (out_a, out_v) if changed else None
 
-    def _corner_peak(self, shoot, v, c, a, b, rel=1e-2):
+    def _corner_peak(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        c: int,
+        a: float,
+        b: float,
+        rel: float=1e-2,
+    ) -> float | None:
         """The time of the peak of limit ``c`` on ``[a, b]`` if it lies on the edge of the
         holdable set (margin within ``rel`` of the jerks' reach there: the equality case
         of Lemma I'), else None."""
@@ -3298,13 +3724,15 @@ class Homotopy:
             return None
         j0 = inside[int(np.argmax(tr["g"][inside, c]))]
         t0, z0 = float(tr["t"][j0]), tr["z"][j0]
-        a_, d_ = obj.rate_parts(c, t0, z0)
+        a_, _d = obj.rate_parts(c, t0, z0)
         lo_, hi_ = (np.asarray(x, dtype=float) for x in shoot.kernels.control_bounds(t0, z0, shoot.params))
         reach = float(np.abs(a_) @ (0.5 * (hi_ - lo_)))
         m = obj.margin(c, t0, z0)
         return t0 if abs(m) <= rel * max(reach, 1e-300) else None
 
-    def _holdable(self, shoot, v, c, a, b):
+    def _holdable(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], c: int, a: float, b: float,
+    ) -> tuple[float, float]:
         """The stretch of ``[a, b]`` about the peak of limit ``c`` on which it can be held.
 
         Where a limit of order 1 is reached at an interior time, its one-sided rates
@@ -3327,9 +3755,9 @@ class Homotopy:
         g = tr["g"][inside, c]
         j0 = int(np.argmax(g))
 
-        def ok(j):
+        def ok(j: int) -> bool:
             try:
-                k.boundary_control(c, ts[inside[j]], zs[inside[j]][:2 * k.N_STATES], p)
+                k.boundary_control(c, float(ts[inside[j]]), zs[inside[j]][:2 * k.N_STATES], p)
                 return True
             except Exception:
                 return False
@@ -3351,25 +3779,33 @@ class Homotopy:
             hi += 1
         if lo == 0 and hi == len(inside) - 1:
             return a, b
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         lo_t, hi_t = float(ts[inside[lo]]), float(ts[inside[hi]])
-        if hi_t - lo_t < 1e-4 * T:
+        if hi_t - lo_t < 1e-4 * duration:
             mid = float(ts[inside[j0]])
-            lo_t, hi_t = mid - 5e-5 * T, mid + 5e-5 * T
+            lo_t, hi_t = mid - 5e-5 * duration, mid + 5e-5 * duration
         self.diagnostics.fired("R6")
         self._detail(f"    {self.kr.CONSTRAINT_NAMES[c]}: held only on [{lo_t:.5f}, {hi_t:.5f}] "
                      f"of [{a:.5f}, {b:.5f}]: the newborn arc is placed there")
         return lo_t, hi_t
 
-    def _solve_structure(self, arcs, values, base, le, off, path_tol, state=None):
+    def _solve_structure(
+        self,
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[Sequence[float | NDArray[np.float64]]],
+        base: NDArray[np.float64],
+        le: float,
+        off: NDArray[np.float64],
+        path_tol: float,
+        state: RouteState | None = None,
+    ) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution]":
         """The path problem at ``(le, off)`` with structure ``(arcs, values)``, solved
-        from ``base``: ``(shoot, sol)``. ``state["solves"]`` counts the solves."""
-        if state is None:
-            state = {"solves": 0}
+        from ``base``: ``(shoot, sol)``. ``state.solves`` counts the solves."""
         entries, values = self._mas_entries(arcs, values)
         sh = self._smoothed(entries, self._eps_at(le), off)
         guess = sh.pack_arcs(base, values) if arcs else np.asarray(base, dtype=float)
-        state["solves"] += 1
+        if state is not None:
+            state.solves += 1
         if isinstance(sh, MultiArcShooting) and (sh._open or sh._started):
             # On an arc that reaches a fixed end on the limit, the terminal row and the
             # riding say the same thing: rank-deficient, which needs the damped solver.
@@ -3378,16 +3814,16 @@ class Homotopy:
         if self.kr.system.riding is not None:
             # Limits ridden at run time make every evaluation dear: a cheap attempt
             # first, and only a step that gets close earns the slower solve.
-            reject = getattr(self, "_reject_theta", None)
+            reject = self._reject_theta
             carried = self.__dict__.setdefault("_carried", {})
             key = (repr(entries), len(guess))
             # Rule R61 (Lemma AC): the last Jacobian of this structure starts the chord.
-            J0 = carried.get(key) if self.carry_jacobian else None
-            r = sh.solve_chord(guess, tol=path_tol, reject_theta=reject, jacobian=J0)
-            if self.carry_jacobian and getattr(r, "jacobian", None) is not None and r.success:
+            j0 = carried.get(key) if self.carry_jacobian else None
+            r = sh.solve_chord(guess, tol=path_tol, reject_theta=reject, jacobian=j0)
+            if self.carry_jacobian and r.jacobian is not None and r.success:
                 carried.clear()
                 carried[key] = r.jacobian
-            if getattr(r, "too_far", False):
+            if r.too_far:
                 return sh, r               # Rule R37: a shorter step, not a slower solve
             if (not r.success and r.residual_norm >= 1e5 and self.edge_exits and arcs
                     and isinstance(sh, MultiArcShooting)):
@@ -3398,7 +3834,8 @@ class Homotopy:
                     self.diagnostics.fired("R8")
                     self._detail("    exits pulled in to the edge of the holdable set")
                     guess = pulled
-                    state["solves"] += 1
+                    if state is not None:
+                        state.solves += 1
                     r = sh.solve_chord(guess, tol=path_tol)
             reach = max(self.path_fallback, float(getattr(self, "path_newton_reach", 0.0))
                         if getattr(self, "path_newton", False) else 0.0)
@@ -3409,7 +3846,8 @@ class Homotopy:
                 # contraction; Newton with a fresh Jacobian at each iterate and a line
                 # search on ||R|| takes a few Jacobians where MINPACK's Broyden updates
                 # take a hundred evaluations or more. MINPACK follows if it fails.
-                state["solves"] += 1
+                if state is not None:
+                    state.solves += 1
                 nr = sh.solve_line_newton(guess, tol=path_tol)
                 if nr.success:
                     self.diagnostics.fired("R90")
@@ -3419,7 +3857,8 @@ class Homotopy:
         r = sh.solve(guess, tol=path_tol, options=options)
         if (not r.success and r.residual_norm < 1e-2 and arcs and sh.tangent_junctions):
             # A control at its bound at a junction jumps there: H continuity, not tangency.
-            state["solves"] += 1
+            if state is not None:
+                state.solves += 1
             sh.tangent_junctions = False
             alt = sh.solve(guess, tol=path_tol, options=options)
             if alt.success:
@@ -3427,8 +3866,11 @@ class Homotopy:
             sh.tangent_junctions = True
         return sh, r
 
-    def _width_step(self, shoot, v, frac, point, factor, tol, iterations=10, guess=None,
-                    arc=None):
+    def _width_step(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], frac: float,
+        point: Callable[[float], tuple[float, NDArray[np.float64]]], factor: float, tol: float,
+        iterations: int = 10, guess: tuple[NDArray[np.float64], float] | None = None, arc: int | None = None,
+    ) -> tuple[NDArray[np.float64], float, int, float, float] | None:
         """Rule R2: a step in a young arc's width, with the route's parameter solved for.
 
         Near a birth (or death) of an order-1 arc its width moves like the square root
@@ -3440,15 +3882,15 @@ class Homotopy:
         Returns ``(v, s, arc, w, w_target)`` or None."""
         if not isinstance(shoot, MultiArcShooting):
             return None
-        T = shoot.unpack(v)[3] - shoot.t0
-        best = None
-        for i, ((kind, c, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices)):
+        duration = shoot.unpack(v)[3] - shoot.t0
+        best: tuple[int, float, slice] | None = None
+        for i, ((kind, _c, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices, strict=True)):
             if kind != "boundary" or q != 1 or i in shoot._started or i in shoot._open:
                 continue
             if arc is not None and i != arc:
                 continue
-            w = v[sl.start + 1] - v[sl.start]
-            if 0 < w < 0.05 * T and (best is None or w < best[1]):
+            w = float(v[sl.start + 1] - v[sl.start])
+            if 0 < w < 0.05 * duration and (best is None or w < best[1]):
                 best = (i, w, sl)
         if best is None:
             return None
@@ -3456,7 +3898,7 @@ class Homotopy:
         target = factor * w
         p_saved = shoot.params.copy()
 
-        def params(sv):
+        def params(sv: float) -> NDArray[np.float64]:
             le, off = point(sv)
             return np.asarray(self.regularized_params(self._eps_at(le), np.zeros(self.nc), off),
                               dtype=float)
@@ -3466,21 +3908,23 @@ class Homotopy:
         (le_a, off_a), (le_b, off_b) = point(0.0), point(1.0)
         dle, doff = le_b - le_a, np.asarray(off_b, dtype=float) - np.asarray(off_a, dtype=float)
 
-        def resid(x, jac):
-            shoot.params = params(x[-1])
+        def resid(
+            x: NDArray[np.float64], jac: bool,
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]:
+            shoot.params = params(float(x[-1]))
             col = None
             if jac:
-                R, J, segs = shoot._evaluate(x[:-1], jac=True)
+                res, jac_full, segs = shoot._evaluate(x[:-1], jac=True)
                 try:
                     # dR/ds exact (Lemmas WS and OF, or PM).
-                    col = self._route_rows(shoot, x[:-1], dle, doff, R, J,
+                    col = self._route_rows(shoot, x[:-1], dle, doff, res, jac_full,
                                            np.asarray(segs[-1][-1]["z"], dtype=float))
                 except ValueError:
                     col = None
             else:
-                R, J = shoot.residual(x[:-1]), None
+                res, jac_full = shoot.residual(x[:-1]), None
             row = x[sl.start + 1] - x[sl.start] - target
-            return np.append(R, row), J, col
+            return np.append(res, row), jac_full, col
 
         if guess is not None:
             x = np.append(np.asarray(guess[0], dtype=float), float(guess[1]))
@@ -3490,8 +3934,8 @@ class Homotopy:
         x[sl.start], x[sl.start + 1] = mid - 0.5 * target, mid + 0.5 * target
         try:
             for _ in range(iterations):
-                R, J, col = resid(x, True)
-                err = float(np.linalg.norm(R))
+                res, jac_full, col = resid(x, True)
+                err = float(np.linalg.norm(res))
                 if not np.isfinite(err):
                     return None
                 if err < tol:
@@ -3499,16 +3943,16 @@ class Homotopy:
                 if col is None:
                     return None            # no exact dR/ds (Lemmas WS, OF and PM): no step
                 n = len(x) - 1
-                A = np.zeros((n + 1, n + 1))
-                A[:n, :n] = J
-                A[:n, n] = col
-                A[n, sl.start + 1], A[n, sl.start] = 1.0, -1.0
-                dx = np.linalg.lstsq(A, -R, rcond=None)[0]
+                a = np.zeros((n + 1, n + 1))
+                a[:n, :n] = jac_full
+                a[:n, n] = col
+                a[n, sl.start + 1], a[n, sl.start] = 1.0, -1.0
+                dx = np.linalg.lstsq(a, -res, rcond=None)[0]
                 step = 1.0
                 for _ in range(6):
                     try:
-                        Rt = resid(x + step * dx, False)[0]
-                        if np.linalg.norm(Rt) < (1 - 0.25 * step) * err:
+                        r_t = resid(x + step * dx, False)[0]
+                        if np.linalg.norm(r_t) < (1 - 0.25 * step) * err:
                             break
                     except _FAILURES:
                         pass
@@ -3527,7 +3971,13 @@ class Homotopy:
                      f"{frac:.6f} -> {x[-1]:.6f}")
         return x[:-1], float(x[-1]), i, w, target
 
-    def _order2_death(self, shoot0, v0, shoot1, v1):
+    def _order2_death(
+        self,
+        shoot0: MultiArcShooting | SingleShooting,
+        v0: NDArray[np.float64],
+        shoot1: MultiArcShooting | SingleShooting,
+        v1: NDArray[np.float64],
+    ) -> tuple[int, float] | None:
         """Rule R50: ``(arc index, theta)`` for the order-2 arc of ``v0``'s structure whose
         width is positive at ``v0`` and has crossed zero at ``v1`` (the same structure, one
         step on), earliest first; ``theta`` is the secant's zero in the step (Lemma E'':
@@ -3538,22 +3988,30 @@ class Homotopy:
         a1, val1 = self._arcs_of(shoot1, v1)
         if a0 != a1:
             return None
-        T = shoot1.unpack(v1)[3] - shoot1.t0
+        duration = shoot1.unpack(v1)[3] - shoot1.t0
         best = None
-        for i, ((kind, c), x0, x1) in enumerate(zip(a0, val0, val1)):
+        for i, ((kind, c), x0, x1) in enumerate(zip(a0, val0, val1, strict=True)):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] < 2:
                 continue
             if i in shoot0._open or i in shoot0._started:
                 continue
             w0, w1 = float(x0[1] - x0[0]), float(x1[1] - x1[0])
-            if not (w0 > 1e-6 * T and w1 < 1e-6 * T):
+            if not (w0 > 1e-6 * duration and w1 < 1e-6 * duration):
                 continue
             th = w0 / (w0 - w1)
             if 0.0 < th < 1.0 and (best is None or th < best[1]):
                 best = (i, th)
         return best
 
-    def _death_points(self, shoot, v1, v0, s1, s0, s_fail):
+    def _death_points(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v1: NDArray[np.float64],
+        v0: NDArray[np.float64],
+        s1: float,
+        s0: float,
+        s_fail: float,
+    ) -> list[tuple[int, float]]:
         """Rule R17: ``[(arc index, s*)]`` for finite order-1 arcs that shrink from ``v1``
         (at ``s1``) to ``v0`` (at ``s0``) and, by a secant in ``w^2``, die before
         ``s_fail``, the step that failed; earliest death first.
@@ -3569,22 +4027,29 @@ class Homotopy:
         a1, val1 = self._arcs_of(shoot, v1)
         if a0 != a1:
             return []
-        T = shoot.unpack(v0)[3] - shoot.t0
+        duration = shoot.unpack(v0)[3] - shoot.t0
         out = []
-        for i, ((kind, c), x0, x1) in enumerate(zip(a0, val0, val1)):
+        for i, ((kind, c), x0, x1) in enumerate(zip(a0, val0, val1, strict=True)):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1 or len(x0) < 2:
                 continue
             if i in shoot._open or i in shoot._started:
                 continue                   # an arc run out to an end has no death
             w0, w1 = float(x0[1] - x0[0]), float(x1[1] - x1[0])
-            if not (w1 > w0 > 0 and w0 < 0.05 * T):
+            if not (w1 > w0 > 0 and w0 < 0.05 * duration):
                 continue
             s_star = s0 + (s0 - s1) * w0 ** 2 / (w1 ** 2 - w0 ** 2)
             if s0 < s_star < s_fail:
                 out.append((i, s_star))
         return sorted(out, key=lambda e: e[1])
 
-    def _width_moves(self, shoot, v, frac, point, tol):
+    def _width_moves(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        v: NDArray[np.float64],
+        frac: float,
+        point: Callable[[float], tuple[float, NDArray[np.float64]]],
+        tol: float,
+    ) -> Iterator[tuple[NDArray[np.float64], float, int | None]]:
         """Rule R2's moves at a stall, from Lemma E's normal form ``s = s* + kappa w^2``.
 
         A step to half the young arc's width tells which side of the event the route is
@@ -3614,13 +4079,27 @@ class Homotopy:
         w_t = 1.5 * w0
         s_t = s_star + kappa * w_t ** 2
         v_t = v + (v - v_h) * (w_t - w0) / (w0 - w_h)
-        grown = self._width_step(shoot, v, frac, point, 1.5, tol, guess=(v_t, s_t), arc=i)
+        grown = self._width_step(shoot, v, frac, point, 1.5, tol, guess=(v_t, float(s_t)), arc=i)
         if grown is not None and frac < grown[1] <= 1.0:
             self.diagnostics.fired("R2 birth")
             yield grown[0], grown[1], None
 
-    def _split_rising_order2(self, arcs, values, i, t_lo, t_hi, mu_lo, mu_hi, at_entry,
-                             at_exit, t_on, mu_on, T, dmu_on):
+    def _split_rising_order2(
+        self,
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[ArcValues],
+        i: int,
+        t_lo: float,
+        t_hi: float,
+        mu_lo: float,
+        mu_hi: float,
+        at_entry: bool,
+        at_exit: bool,
+        t_on: NDArray[np.float64],
+        mu_on: NDArray[np.float64],
+        duration: float,
+        dmu_on: NDArray[np.float64],
+    ) -> list[Structure] | None:
         """Rule R36: R5's split of an order-2 arc where its multiplier rises (Lemma H2).
 
         The entry jump of an order-2 arc is ``(pi_1, pi_2)`` with ``pi_2 = mu(t_in+)`` and
@@ -3629,7 +4108,8 @@ class Homotopy:
         arc's costate there (no atom), which Newton then corrects. A rise from the entry
         (to the exit) trims the arc instead, as R18; the gaps are the plain ones, a little
         wider and narrower than the rise, and R34's, wider by half and twice."""
-        a, b, pi = values[i]
+        a_, b_, pi = values[i]
+        a, b = float(a_), float(b_)
         self.diagnostics.fired("R36")
         self._detail(f"    {self.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
                      f"[{t_lo:.5f}, {t_hi:.5f}] (Lemma H2): split the order-2 arc")
@@ -3641,48 +4121,47 @@ class Homotopy:
         dmu = np.asarray(dmu_on, float)[::-1][last]
         pi_first = np.atleast_1d(np.asarray(pi, float)).copy()
 
-        def entering(t):
+        def entering(t: float) -> NDArray[np.float64]:
             return np.array([-float(np.interp(t, t_u, dmu)), float(np.interp(t, t_u, mu_u))])
 
-        out_a = arcs[:i] + [arcs[i], arcs[i]] + arcs[i + 1:]
-        out = []
+        out_a = [*arcs[:i], arcs[i], arcs[i], *arcs[i + 1:]]
+        out: list[Structure] = []
         w = t_hi - t_lo
         # A rise that starts (ends) within a tenth of its stretch of the entry (exit) is
         # at it: the piece it would leave is no arc. The rise is often bounded by another
         # limit's junction, so the new junction is offered a little past it, then half
         # and twice the stretch past (as R34), never on it (Lemma D).
-        piece = 1e-4 * T
+        piece = 1e-4 * duration
         at_entry = at_entry or t_lo - a < max(0.1 * w, piece)
         at_exit = at_exit or b - t_hi < max(0.1 * w, piece)
         for f in (0.02, 0.5, 2.0):
             if at_entry and t_hi + f * w < b - piece:
                 t_e = t_hi + f * w
-                out.append((arcs, values[:i] + [(t_e, b, entering(t_e))] + values[i + 1:]))
+                out.append((list(arcs), [*values[:i], (t_e, b, entering(t_e)), *values[i + 1:]]))
             if at_exit and t_lo - f * w > a + piece:
-                out.append((arcs, values[:i] + [(a, t_lo - f * w, pi_first.copy())]
-                            + values[i + 1:]))
+                out.append((list(arcs), [*values[:i], (a, t_lo - f * w, pi_first.copy()), *values[i + 1:]]))
         if not (at_entry or at_exit):
             for f in (0.02, -0.02, 0.5, 2.0):
                 lo, hi = t_lo - f * w, t_hi + f * w
-                if lo > a + piece and hi < b - piece and hi - lo > 1e-6 * T:
+                if lo > a + piece and hi < b - piece and hi - lo > 1e-6 * duration:
                     mu_hi_ = float(np.interp(hi, t_on, mu_on))
                     for p2 in (entering(hi), np.array([0.0, mu_hi_]),
                                np.array([float(pi_first[0]), mu_hi_])):
-                        out.append((out_a, values[:i] + [(a, lo, pi_first.copy()), (hi, b, p2)]
-                                    + values[i + 1:]))
+                        out.append((out_a, [*values[:i], (a, lo, pi_first.copy()), (hi, b, p2), *values[i + 1:]]))
             # The arc may not come back after the rise (or not have been there before
             # it): the piece before the rise alone, then the piece after it alone.
             for f in (0.02, 0.5, 2.0):
                 if t_lo - f * w > a + piece:
-                    out.append((arcs, values[:i] + [(a, t_lo - f * w, pi_first.copy())]
-                                + values[i + 1:]))
+                    out.append((list(arcs), [*values[:i], (a, t_lo - f * w, pi_first.copy()), *values[i + 1:]]))
             for f in (0.02, 0.5, 2.0):
                 if t_hi + f * w < b - piece:
                     t_e = t_hi + f * w
-                    out.append((arcs, values[:i] + [(t_e, b, entering(t_e))] + values[i + 1:]))
+                    out.append((list(arcs), [*values[:i], (t_e, b, entering(t_e)), *values[i + 1:]]))
         return out or None
 
-    def _jump_splits(self, shoot, v, n_points=4001):
+    def _jump_splits(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int=4001,
+    ) -> list[Structure] | None:
         """Rule R103: where an order-1 arc's multiplier jumps up at one instant (another
         limit's junction), the structures that take the limit off there: a short gap
         about the jump (three widths), the arc ending at it (a hand-over) and the arc
@@ -3694,9 +4173,9 @@ class Homotopy:
         k, p = shoot.kernels, shoot.params
         arcs, values = self._arcs_of(shoot, v)
         tr = shoot.trajectory(v, n_points)
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         best = None
-        for i, ((kind, c), val) in enumerate(zip(arcs, values)):
+        for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
                 continue
             on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
@@ -3723,17 +4202,17 @@ class Homotopy:
         pi1[0] -= mu_lo
         pi2 = np.atleast_1d(np.asarray(mu_hi, float))
         out = []
-        for w in (1e-3 * T, 3e-3 * T, 1e-2 * T):
+        for w in (1e-3 * duration, 3e-3 * duration, 1e-2 * duration):
             if a < t_j - w and t_j + w < b_end:
-                out.append((arcs[:i] + [arcs[i], arcs[i]] + arcs[i + 1:],
-                            values[:i] + [(a, t_j - w, pi1), (t_j + w, b, pi2)] + values[i + 1:]))
+                out.append(([*arcs[:i], arcs[i], arcs[i], *arcs[i + 1:]],
+                            [*values[:i], (a, t_j - w, pi1), (t_j + w, b, pi2), *values[i + 1:]]))
         if a < t_j:
-            out.append((arcs, values[:i] + [(a, t_j, pi1)] + values[i + 1:]))
+            out.append((arcs, [*values[:i], (a, t_j, pi1), *values[i + 1:]]))
         if t_j < b_end:
-            out.append((arcs, values[:i] + [(t_j, b, pi2)] + values[i + 1:]))
+            out.append((arcs, [*values[:i], (t_j, b, pi2), *values[i + 1:]]))
         return out or None
 
-    def _rise_report(self, shoot, v, n_points=4001):
+    def _rise_report(self, shoot: MultiArcShooting, v: NDArray[np.float64], n_points: int=4001) -> str:
         """Where each order-1 arc's multiplier rises most: its window and the junctions
         nearest it (a diagnostic of R103)."""
         k, p = shoot.kernels, shoot.params
@@ -3741,9 +4220,9 @@ class Homotopy:
         tr = shoot.trajectory(v, n_points)
         times = shoot.event_times(v)
         labels = self._event_labels(shoot)
-        N = self.kr.CONSTRAINT_NAMES
+        n = self.kr.CONSTRAINT_NAMES
         out = []
-        for (kind, c), val in zip(arcs, values):
+        for (kind, c), val in zip(arcs, values, strict=True):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
                 continue
             on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
@@ -3763,11 +4242,13 @@ class Homotopy:
             jl = int(np.flatnonzero(mu[:jh + 1] == low[jh])[-1])
             ta, tb = float(tr["t"][on[jl]]), float(tr["t"][on[jh]])
             near = sorted(range(len(times)), key=lambda e: abs(times[e] - 0.5 * (ta + tb)))[:3]
-            out.append(f"{N[c]} by {rise[jh]:.3g} on [{ta:.5f}, {tb:.5f}] near "
-                       + ", ".join(f"{labels[e][0]}:{N[labels[e][1]]}@{times[e]:.5f}" for e in near))
+            out.append(f"{n[c]} by {rise[jh]:.3g} on [{ta:.5f}, {tb:.5f}] near "
+                       + ", ".join(f"{labels[e][0]}:{n[labels[e][1]]}@{times[e]:.5f}" for e in near))
         return "; ".join(out)
 
-    def _split_rising(self, shoot, v, n_points=801):
+    def _split_rising(
+        self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int = 801,
+    ) -> list[Structure] | None:
         """Structures with an order-1 boundary arc split where its multiplier rises.
 
         On an order-1 arc ``mu(t) = int_t^{t_out} d eta`` with ``eta >= 0`` (Lemma H of
@@ -3781,11 +4262,11 @@ class Homotopy:
         k, p = shoot.kernels, shoot.params
         arcs, values = self._arcs_of(shoot, v)
         tr = shoot.trajectory(v, n_points)
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         best = None
         best_abs = None
         orders = (1, 2) if getattr(self, "order2_rise", False) else (1,)
-        for i, ((kind, c), val) in enumerate(zip(arcs, values)):
+        for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
             if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] not in orders:
                 continue
             on = np.flatnonzero(tr["active"][:, c] & (tr["t"] >= val[0]) & (tr["t"] <= val[1]))
@@ -3808,7 +4289,7 @@ class Homotopy:
             score = rise[j_hi]
             if getattr(self, "relative_rise", False):
                 score = rise[j_hi] / max(float(np.abs(mu).max()), 1e-300)
-            if t_hi - t_lo < 1e-6 * T:
+            if t_hi - t_lo < 1e-6 * duration:
                 continue
             if best_abs is None or rise[j_hi] > best_abs[0]:
                 best_abs = (rise[j_hi], i)
@@ -3819,7 +4300,7 @@ class Homotopy:
         if best is None:
             return None
         _, i, t_lo, t_hi, mu_lo, mu_hi, at_entry, at_exit, t_on, mu_on, on_idx = best
-        if best_abs[1] != i:
+        if best_abs is not None and best_abs[1] != i:
             # Rule R33 chose another arc than the largest absolute rise.
             self.diagnostics.fired("R33")
         self._split_limit = arcs[i][1]
@@ -3838,11 +4319,11 @@ class Homotopy:
                 dmu_on[sel] = k.boundary_multiplier_rate_batch(
                     int(aid), tr["t"][idx[sel]], tr["z"][idx[sel]], p)[:, col]
             return self._split_rising_order2(arcs, values, i, t_lo, t_hi, mu_lo, mu_hi,
-                                             at_entry, at_exit, t_on, mu_on, T, dmu_on)
+                                             at_entry, at_exit, t_on, mu_on, duration, dmu_on)
         self.diagnostics.fired("R5")
         self._detail(f"    {self.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
                      f"[{t_lo:.5f}, {t_hi:.5f}] (eta < 0): split the arc")
-        out_a = arcs[:i] + [arcs[i], arcs[i]] + arcs[i + 1:]
+        out_a = [*arcs[:i], arcs[i], arcs[i], *arcs[i + 1:]]
         # The first piece must leave with mu = 0: mu_new = mu - mu(t_lo) on it, so its
         # entry jump falls by mu(t_lo). The second enters with mu(t_hi).
         pi1 = np.atleast_1d(np.asarray(pi, float)).copy()
@@ -3861,11 +4342,11 @@ class Homotopy:
             self.diagnostics.fired("R18")
             lo_t, hi_t = (t_hi, b) if at_entry else (a, t_lo)
             pi_t = pi2 if at_entry else pi1
-            if hi_t - lo_t > 1e-6 * T:
-                out.append((arcs, values[:i] + [(lo_t, hi_t, pi_t)] + values[i + 1:]))
+            if hi_t - lo_t > 1e-6 * duration:
+                out.append((arcs, [*values[:i], (lo_t, hi_t, pi_t), *values[i + 1:]]))
         if self.exit_before_saturation:
             t_s = self._own_saturation(shoot, tr, on_idx, arcs[i][1], t_lo)
-            if t_s is not None and t_s - a > 1e-6 * T:
+            if t_s is not None and t_s - a > 1e-6 * duration:
                 # Rule R29 (Lemma U): the rise starts where the limit's own control joins
                 # the held set, so the piece leaves just before that moment: a gap from
                 # there to the rise's end, or, for a rise to the exit, a trim.
@@ -3874,10 +4355,9 @@ class Homotopy:
                 p1 = np.atleast_1d(np.asarray(pi, float)).copy()
                 p1[0] -= float(np.interp(t_e, t_on, mu_on))
                 if at_exit or not t_hi + d < b:
-                    out.insert(0, (arcs, values[:i] + [(a, t_e, p1)] + values[i + 1:]))
+                    out.insert(0, (arcs, [*values[:i], (a, t_e, p1), *values[i + 1:]]))
                 else:
-                    out.insert(0, (out_a, values[:i] + [(a, t_e, p1), (t_hi + d, b, pi2)]
-                                   + values[i + 1:]))
+                    out.insert(0, (out_a, [*values[:i], (a, t_e, p1), (t_hi + d, b, pi2), *values[i + 1:]]))
         if self.split_normal_form:
             c_split = arcs[i][1]
             on_idx = np.asarray(on_idx)
@@ -3898,11 +4378,11 @@ class Homotopy:
                 p1 = np.atleast_1d(np.asarray(pi, float)).copy()
                 p1[0] -= level
                 p2 = np.atleast_1d(level)
-                out.append((out_a, values[:i] + [(a, lo, p1), (hi, b, p2)] + values[i + 1:]))
+                out.append((out_a, [*values[:i], (a, lo, p1), (hi, b, p2), *values[i + 1:]]))
         for lo, hi in ((t_lo - d, t_hi + d), (t_lo + d, t_hi - d)):
             if not (lo > a and hi < b):
                 continue
-            out.append((out_a, values[:i] + [(a, lo, pi1), (hi, b, pi2)] + values[i + 1:]))
+            out.append((out_a, [*values[:i], (a, lo, pi1), (hi, b, pi2), *values[i + 1:]]))
         if getattr(self, "wide_gaps", False):
             # Rule R34: the same split seeded by continuity (the first piece keeps the
             # arc's entry jump, so the seed is the current solution up to the gap),
@@ -3912,17 +4392,25 @@ class Homotopy:
                 lo, hi = t_lo - f * w, t_hi + f * w
                 if lo > a and hi < b:
                     self.diagnostics.fired("R34")
-                    out.append((out_a, values[:i] + [(a, lo, np.atleast_1d(np.asarray(pi, float)).copy()),
-                                                     (hi, b, pi2)] + values[i + 1:]))
+                    out.append((out_a, [*values[:i], (a, lo, np.atleast_1d(np.asarray(pi, float)).copy()), (hi, b, pi2),
+                                        *values[i + 1:]]))
         return out or None
 
-    def _own_saturation(self, shoot, tr, idx, c, t_rise, samples=3):
+    def _own_saturation(
+        self,
+        shoot: MultiArcShooting | SingleShooting,
+        tr: ArcTrajectory,
+        idx: NDArray[np.int64],
+        c: int,
+        t_rise: float,
+        samples: int=3,
+    ) -> float | None:
         """Lemma U: the time near ``t_rise`` (within ``samples`` samples of ``tr``) at
         which the held set on the arc changes in a control that moves limit ``c``'s
         rate (``a_k != 0``), joining or leaving, or None. ``idx`` are the arc's samples
         in ``tr``. (Lemma U holds at any such change after which the density is
         negative, not only at the limit's own control joining.)"""
-        from .lemmas import LimitObjects
+        from auto_optimal_control.lemmas import LimitObjects
         try:
             obj = LimitObjects(shoot.kernels, shoot.params)
         except ValueError:
@@ -3930,10 +4418,10 @@ class Homotopy:
         k, p = shoot.kernels, shoot.params
         idx = np.asarray(idx)
         j = int(np.argmin(np.abs(tr["t"][idx] - t_rise)))
-        a_vec = np.abs(np.asarray(obj.rate_parts(c, tr["t"][idx[j]], tr["z"][idx[j]])[0], float))
+        a_vec = np.abs(np.asarray(obj.rate_parts(c, float(tr["t"][idx[j]]), tr["z"][idx[j]])[0], float))
         moving = [kk for kk in range(len(a_vec)) if a_vec[kk] > 1e-6 * max(a_vec.max(), 1e-300)]
 
-        def held(q):
+        def held(q: int) -> tuple[int, ...]:
             lo, hi = (np.asarray(x, float) for x in k.control_bounds(tr["t"][q], tr["z"][q], p))
             u = np.asarray(tr["u"][q], float)
             return tuple(kk for kk in moving
@@ -3945,17 +4433,17 @@ class Homotopy:
         return None
 
     @staticmethod
-    def _order_crossing(shoot, v):
+    def _order_crossing(shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> float:
         """Rule R30: how far ``v``'s junctions have crossed, as a fraction of T: the
         largest step back between consecutive event times (the order monitor of V1,
         negated); 0 when they are in order."""
         if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
             return 0.0
         times = [shoot.t0, *shoot.event_times(v), shoot.unpack(v)[3]]
-        back = max(a - b for a, b in zip(times, times[1:]))
+        back = max(a - b for a, b in pairwise(times))
         return max(back, 0.0) / (times[-1] - times[0])
 
-    def _split_resolved(self, shoot, v):
+    def _split_resolved(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> bool:
         """Rule R28: whether a split (or trim) solution has the density monitor of the
         limit it split back to zero: no rise of its multiplier beyond the final
         check's tolerance (V1), and no arc of it of zero width."""
@@ -3966,22 +4454,24 @@ class Homotopy:
             dens = self._densities(shoot, v)
         except _FAILURES:
             return False
-        T = shoot.unpack(v)[3] - shoot.t0
+        duration = shoot.unpack(v)[3] - shoot.t0
         arcs, values = self._arcs_of(shoot, v)
-        spans = sorted((val[0], val[1]) for (kind, cc), val in zip(arcs, values)
+        spans = sorted((val[0], val[1]) for (kind, cc), val in zip(arcs, values, strict=True)
                        if kind == "boundary" and cc == c)
-        if any(b - a <= 1e-6 * T for a, b in spans) or any(
-                n[0] - p[1] <= 1e-6 * T for p, n in zip(spans, spans[1:])):
+        if any(b - a <= 1e-6 * duration for a, b in spans) or any(
+                n[0] - p[1] <= 1e-6 * duration for p, n in pairwise(spans)):
             return False
         return all(rise <= 1e-6 * max(1.0, mu_max) for cc, _, _, rise, mu_max in dens if cc == c)
 
-    def _split_weights(self, shoot, tr, idx, c):
+    def _split_weights(
+        self, shoot: MultiArcShooting | SingleShooting, tr: ArcTrajectory, idx: NDArray[np.int64], c: int,
+    ) -> NDArray[np.float64]:
         """``D = 1 / [(A_F R_F^{-1} A_F^T)^{-1}]_{cc}`` at the samples ``idx`` of
         ``tr``: how fast limit ``c`` moves per unit of its released multiplier, with
         the other limits ridden there still held and the controls at their bounds
         fixed (Lemma P's ``a_F^T R_F^{-1} a_F`` for one limit). Ones when the
         problem lacks the certificates (C1, C2) that make it computable."""
-        from .lemmas import LimitObjects
+        from auto_optimal_control.lemmas import LimitObjects
         try:
             obj = LimitObjects(shoot.kernels, shoot.params)
         except ValueError:
@@ -3989,14 +4479,14 @@ class Homotopy:
         k, p = shoot.kernels, shoot.params
         out = np.ones(len(idx))
         for n, j in enumerate(idx):
-            t, z, u = tr["t"][j], tr["z"][j], np.asarray(tr["u"][j], float)
+            t, z, u = float(tr["t"][j]), tr["z"][j], np.asarray(tr["u"][j], float)
             lo, hi = (np.asarray(b, float) for b in k.control_bounds(t, z, p))
-            F = np.flatnonzero(np.minimum(u - lo, hi - u) > 1e-6 * (hi - lo))
-            rows = [c] + [cc for cc in np.flatnonzero(tr["active"][j]) if cc != c]
+            f = np.flatnonzero(np.minimum(u - lo, hi - u) > 1e-6 * (hi - lo))
+            rows = [c] + [int(cc) for cc in np.flatnonzero(tr["active"][j]) if cc != c]
             try:
-                A = np.array([obj.rate_parts(cc, t, z)[0] for cc in rows])[:, F]
-                M = A @ np.linalg.solve(obj.R[np.ix_(F, F)], A.T)
-                out[n] = 1.0 / np.linalg.inv(M)[0, 0]
+                a = np.array([obj.rate_parts(cc, t, z)[0] for cc in rows])[:, f]
+                m = a @ np.linalg.solve(obj.R[np.ix_(f, f)], a.T)
+                out[n] = 1.0 / np.linalg.inv(m)[0, 0]
             except (np.linalg.LinAlgError, ValueError, IndexError):
                 out[n] = np.nan
         if not np.all(np.isfinite(out) & (out > 0)):
@@ -4004,7 +4494,13 @@ class Homotopy:
         return out
 
     @staticmethod
-    def _split_gap(t, mu, D=None, *, eta):
+    def _split_gap(
+        t: NDArray[np.float64],
+        mu: NDArray[np.float64],
+        d: NDArray[np.float64] | None = None,
+        *,
+        eta: NDArray[np.float64],
+    ) -> tuple[float, float, float] | None:
         """Rule R27: the free gap of a split (Lemma E3), ``(a, b, level)`` or None.
 
         ``mu`` is the arc's multiplier at the times ``t``, and ``eta`` its density
@@ -4022,7 +4518,7 @@ class Homotopy:
         t, mu = np.asarray(t, float), np.asarray(mu, float)
         keep = np.concatenate([[True], np.diff(t) > 0])
         t, mu = t[keep], mu[keep]
-        D = np.ones_like(t) if D is None else np.asarray(D, float)[keep]
+        d = np.ones_like(t) if d is None else np.asarray(d, float)[keep]
         if len(t) < 5:
             return None
         eta = np.asarray(eta, float)[keep]
@@ -4035,7 +4531,7 @@ class Homotopy:
         while r2 < len(t) - 1 and eta[r2 + 1] < 0:
             r2 += 1
 
-        def ends(level):
+        def ends(level: float) -> tuple[int, int, float, float] | None:
             a = r1
             while a > 0 and mu[a] < level:
                 a -= 1
@@ -4048,13 +4544,13 @@ class Homotopy:
             tb = float(np.interp(level, [mu[b], mu[b - 1]], [t[b], t[b - 1]]))
             return a, b, ta, tb
 
-        def moment(level):
+        def moment(level: float) -> float | None:
             e = ends(level)
             if e is None:
                 return None
             a, b, ta, tb = e
             tt = np.concatenate([[ta], t[a + 1:b], [tb]])
-            ff = np.concatenate([[0.0], D[a + 1:b] * (mu[a + 1:b] - level), [0.0]])
+            ff = np.concatenate([[0.0], d[a + 1:b] * (mu[a + 1:b] - level), [0.0]])
             return float(np.sum(0.5 * (ff[1:] + ff[:-1]) * np.diff(tt)))
 
         lo, hi = mu[r1], mu[r2]
@@ -4072,10 +4568,13 @@ class Homotopy:
                 return None
             lo, hi = (mid, hi) if f > 0 else (lo, mid)
         level = 0.5 * (lo + hi)
-        _, _, ta, tb = ends(level)
+        e = ends(level)
+        if e is None:
+            return None
+        _, _, ta, tb = e
         return ta, tb, float(level)
 
-    def _rebuilt(self, arcs, J, sol, tangent):
+    def _rebuilt(self, arcs: Sequence[tuple[str, int]], jac: float, sol: 'ShootingSolution', tangent: bool) -> Solved:
         """``(J, shoot, sol)`` for an exact answer a route already accepted: the exact
         problem's shooting for ``arcs``, with the route's solution."""
         kx, px = self.exact_kernels, self.exact_params()
@@ -4085,9 +4584,11 @@ class Homotopy:
         else:
             shoot = SingleShooting(kx, px, **self.options)
         shoot.tangent_junctions = tangent
-        return J, shoot, sol
+        return jac, shoot, sol
 
-    def _exact_jump(self, arcs, v, tol, reorders=0):
+    def _exact_jump(
+        self, arcs: Sequence[ArcEntry], v: NDArray[np.float64], tol: float, reorders: int = 0,
+    ) -> "tuple[float, MultiArcShooting | SingleShooting, ShootingSolution] | None":
         """The exact problem's solve of structure ``arcs`` from ``v``: ``(J, shoot, sol)`` or None."""
         kx, px = self.exact_kernels, self.exact_params()
         tol_in, tol = tol, _scaled(tol, v)
@@ -4095,15 +4596,16 @@ class Homotopy:
         # jump at one, the rows that allow it are the ones to try next.
         for tangent in ((True, False) if kx.system.riding is not None else (False,)):
             try:
+                shoot: MultiArcShooting | SingleShooting
                 if arcs:
                     shoot = self._multi_arc(kx, px, arcs, max_nfev=self.attempt_nfev, open_end=True,
-                                             **self.options)
+                                            **self.options)
                     method = "lm" if kx.N_SWITCHING else "hybr"
                 else:
                     shoot = SingleShooting(kx, px, **self.options)
                     method = "hybr"
                 shoot.tangent_junctions = tangent
-                if arcs and (shoot._open or shoot._started):
+                if isinstance(shoot, MultiArcShooting) and (shoot._open or shoot._started):
                     sol = shoot.solve_damped(v, tol=tol, max_seconds=60.0)
                 else:
                     # A good path solution is one or two Newton steps away; MINPACK can
@@ -4116,7 +4618,10 @@ class Homotopy:
                         other = shoot.solve_chord(v, tol=tol)
                         sol = other if other.residual_norm < sol.residual_norm else sol
                 if not sol.success and sol.residual_norm < SEED_ACCEPT * tol:
-                    polished = shoot.solve_damped(sol.v, tol=tol, max_steps=10, max_seconds=30.0)
+                    # (a single shooting has no damped solve: Newton's steps polish it)
+                    polished = (shoot.solve_damped(sol.v, tol=tol, max_steps=10, max_seconds=30.0)
+                                if isinstance(shoot, MultiArcShooting)
+                                else shoot.solve_newton(sol.v, tol=tol, max_iterations=10))
                     if polished.residual_norm < sol.residual_norm:
                         sol = polished
                     if not sol.success:
@@ -4183,7 +4688,7 @@ class Homotopy:
                 self._detail(f"  exact solve failed: {exc}")
         return None
 
-    def _rejection(self, shoot, sol):
+    def _rejection(self, shoot: MultiArcShooting | SingleShooting, sol: "ShootingSolution") -> str:
         """Why ``_accept`` turned a converged solution down (for the log)."""
         if not sol.success or not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
             return "not converged" if not sol.success else "rejected"
@@ -4200,7 +4705,9 @@ class Homotopy:
                 f"{[float(f'{x:.3g}') for x in d.get('boundary_mu_rise', [])]}, mu ranges "
                 f"{[(round(a, 6), round(b, 6)) for a, b in d['boundary_mu']]}")
 
-    def _neighbour_state(self, start, le, scale):
+    def _neighbour_state(
+        self, start: HomotopyResult | None, le: float, scale: NDArray[np.float64],
+    ) -> tuple[MultiArcShooting | SingleShooting, NDArray[np.float64], NDArray[np.float64]] | None:
         """Rule R102: ``(shoot, v, off0)``, the route's start at a neighbour's answer, or None.
 
         ``start`` is an exact answer of this problem at other parameters. Where each
@@ -4208,7 +4715,7 @@ class Homotopy:
         nothing else), this problem at offsets ``off0 = g_here - g_there`` is the
         neighbour's, so its answer solves the route's shooting there; it is polished by
         Newton. Offsets must not be negative (the neighbour's limits are looser)."""
-        if start is None or not getattr(start, "exact", False) or start.solution is None:
+        if start is None or not start.exact or start.solution is None or start.shooting is None:
             return None
         k = self.kr
         n_own = len(self.params)
@@ -4229,7 +4736,7 @@ class Homotopy:
             return None
         diffs = np.array([np.asarray(k.constraint(t, z, p_here), dtype=float)
                           - np.asarray(k.constraint(t, z, p_there), dtype=float)
-                          for t, z in zip(tr["t"], tr["z"])])
+                          for t, z in zip(tr["t"], tr["z"], strict=True)])
         off0 = diffs.mean(axis=0)
         if np.max(np.abs(diffs - off0)) > 1e-9 * max(1.0, float(np.max(scale))):
             return None                    # not the limits' values alone
@@ -4247,7 +4754,15 @@ class Homotopy:
             return None
         return shoot, np.asarray(r.v, dtype=float), off0
 
-    def _active_set(self, sol, eps0, s_max, steps, tol, max_solves=1500):
+    def _active_set(
+        self,
+        sol: "ShootingSolution",
+        eps0: float | None,
+        s_max: float,
+        steps: list[Step],
+        tol: float,
+        max_solves: int = 1500,
+    ) -> "tuple[float, MultiArcShooting | SingleShooting, ShootingSolution] | None":
         """The active-set route: from the unconstrained regularized solution ``sol``
         at ``eps0``, tighten every limit from just above the solution to its
         true value, bringing in arcs as limits come into play, then lower
@@ -4261,20 +4776,22 @@ class Homotopy:
         last change of structure and rules out the structure chosen there."""
         deadline = time.perf_counter() + self.active_set_seconds
         banned, checkpoints, ended = set(), [], set()
-        tried_splits = {}                  # split structure -> times tried (at most 3)
+        tried_splits: dict[tuple[ArcEntry, ...], int] = {}     # split structure -> times tried (at most 3)
 
-        def key(arcs, values):
+        def key(
+            arcs: Sequence[tuple[str, int]], values: Sequence[Sequence[float | NDArray[np.float64]]],
+        ) -> tuple[ArcEntry, ...]:
             return tuple(self._mas_entries(arcs, values, True)[0])
 
-        le_start = np.log10(eps0) if self.bang_bang else 0.0
-        le_target = None
+        le_start = float(np.log10(eps0)) if self.bang_bang else 0.0
+        le_target: float | None = None
         if self._weight_route():
-            le_start = le_target = np.log10(self.weight_value)
+            le_start = le_target = float(np.log10(self.weight_value))
             factor = float(self.weight_start) if self.weight_start else 1.0
             if factor != 1.0:
                 # Rule R24: the unconstrained solution at the larger weight, by Newton
                 # along log w from the one at its value (no arcs: a smooth path).
-                moved = self._weight_moved(sol, le_target, le_target + np.log10(factor))
+                moved = self._weight_moved(sol, le_target, le_target + float(np.log10(factor)))
                 if moved is not None:
                     self.diagnostics.fired("R24")
                     sol, le_start = moved
@@ -4305,38 +4822,50 @@ class Homotopy:
                 self.diagnostics.fired("R102")
                 self._say(f"  R102: the route starts from the neighbour's answer, offsets "
                           f"up to {float(np.max(off0 / scale)):.3g} of their scales")
-        state = {"shoot": shoot, "v": v_start, "le": le_start, "off": off0.copy(), "solves": 0}
-        log_eps_min = state["le"] - s_max
-        state["best_tight"], state["progress_at"] = np.inf, time.perf_counter()
+        state = RouteState(shoot, v_start, le_start, off0.copy())
+        log_eps_min = state.le - s_max
+        state.progress_at = time.perf_counter()
 
-        def stalled():
+        def stalled() -> bool:
             """Rule R15: no new low of the offsets for ``stall_seconds`` (with a portfolio,
             the next route gets the time that is left)."""
-            if not self.portfolio or state["best_tight"] <= 1e-12:
+            if not self.portfolio or state.best_tight <= 1e-12:
                 return False               # one route, or offsets at zero: the last phase
-            return time.perf_counter() - state["progress_at"] > self.stall_seconds
+            return time.perf_counter() - state.progress_at > self.stall_seconds
 
         # The path only has to be followed closely, not solved to the last digit:
         # at an order-1 entry with a smooth control H continuity has a double
         # root, and Newton converges only linearly there. The exact jumps use ``tol``.
         path_tol = max(tol, 1e-6)
 
-        def solve_structure(arcs, values, base, le, off):
+        def solve_structure(
+            arcs: Sequence[tuple[str, int]],
+            values: Sequence[Sequence[float | NDArray[np.float64]]],
+            base: NDArray[np.float64],
+            le: float,
+            off: NDArray[np.float64],
+        ) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution]":
             sh_, r_ = self._solve_structure(arcs, values, base, le, off, path_tol, state)
             if getattr(self, "degenerate_points", False) and getattr(r_, "success", False):
                 self._crossing_evidence(sh_, r_.v)       # Rule R101
             return sh_, r_
 
-        def settle(sh, r, le, off, changed=False):
+        def settle(
+            sh: MultiArcShooting | SingleShooting,
+            r: "ShootingSolution",
+            le: float,
+            off: NDArray[np.float64],
+            changed: bool = False,
+        ) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution] | None":
             """Bring in violated limits and retire dead arcs until the solution at
             (le, off) is consistent; ``(shoot, sol)`` or None. ``changed``: the
             structure was just changed, so a large violation is that change's doing."""
             # hook: settle (pipeline.py): the step's monitors, each passing, rejecting the
             # step with a reason, accepting it, or proposing structures to repair it.
             ctx = SettleContext(self, state, sh, r, le, off, changed, scale, tried_splits, key)
-            verdict = self.pipelines[SETTLE_START].first(ctx)
+            verdict = self.pipelines.settle_start.first(ctx)
             if isinstance(verdict, Reject):
-                state["why"] = verdict.why
+                state.why = verdict.why
                 return None
             visits = {}                    # Rule R94: structures this settle has reached
             orders = []                    # Rule R98: the event orders of its rounds
@@ -4352,19 +4881,20 @@ class Homotopy:
                         for a, b in pairs:
                             self._ties.update({(a, b), (b, a)})
                         self.diagnostics.fired("R98")
-                        N = self.kr.CONSTRAINT_NAMES
+                        n = self.kr.CONSTRAINT_NAMES
                         self._detail("    R98: " + ", ".join(
-                            f"{a[0]}:{N[a[1]]} = {b[0]}:{N[b[1]]}" for a, b in pairs)
+                            f"{a[0]}:{n[a[1]]} = {b[0]}:{n[b[1]]}" for a, b in pairs)
                             + " (one instant)")
                         arcs_t, values_t = self._arcs_of(sh, r.v)
                         base_t = r.v[:sh.n_base]
                         try:
                             nsh, nr = solve_structure(arcs_t, values_t, base_t, le, off)
                         except _FAILURES:
-                            nr = None
-                        if nr is not None and nr.success:
-                            sh, r = nsh, nr
-                            orders = []
+                            pass
+                        else:
+                            if nr.success:
+                                sh, r = nsh, nr
+                                orders = []
                 if ((getattr(self, "settle_cycles", False)
                      or getattr(self, "degenerate_points", False)) and changed):
                     # R94, and R101's guarantee: a structure reached a third time stops.
@@ -4375,12 +4905,12 @@ class Homotopy:
                         # orders of crossed junctions, a birth and its merge), and the
                         # rounds left would repeat them. The step is shortened instead.
                         self.diagnostics.fired("R94")
-                        state["why"] = "structure changes did not settle"
+                        state.why = "structure changes did not settle"
                         return None
                 ctx.sh, ctx.r, ctx.changed = sh, r, changed
-                verdict = self.pipelines[SETTLE].first(ctx)
+                verdict = self.pipelines.settle.answer(ctx)
                 if isinstance(verdict, Reject):
-                    state["why"] = verdict.why
+                    state.why = verdict.why
                     return None
                 if isinstance(verdict, Accept):
                     return sh, r
@@ -4390,7 +4920,7 @@ class Homotopy:
                 if self.parallel > 1 and options and not optional:
                     hit = self._speculate(options, base, le, off, solve_structure, state)
                     if hit is None:
-                        state["why"] = "no structure converged"
+                        state.why = "no structure converged"
                         return None
                     (arcs, values), nsh, nr = hit
                     self._detail(f"    try in parallel: {self._mas_entries(arcs, values, True)[0]}")
@@ -4420,46 +4950,53 @@ class Homotopy:
                 else:
                     if optional:
                         return sh, r
-                    state["why"] = "no structure converged"
+                    state.why = "no structure converged"
                     return None
                 sh, r = nsh, nr
                 changed = True
                 self._say(f"  structure: {self._names(arcs)}")
-            state["why"] = "structure changes did not settle"
+            state.why = "structure changes did not settle"
             return None
 
-        def advance(target_le, target_off, on_step=None, ds_min=1e-6, turn_to=None,
-                    backward=False):
+        def advance(
+            target_le: float,
+            target_off: NDArray[np.float64],
+            on_step: Callable[[], bool] | None = None,
+            ds_min: float = 1e-6,
+            turn_to: tuple[float, NDArray[np.float64]] | None = None,
+            backward: bool = False,
+        ) -> bool:
             """Towards the target along a straight line; False, at the last solution
             reached, if the step falls below ``ds_min``. Rule R44 turns at a fold towards
             ``turn_to`` (the line's other end; the start by default), following the
             solution curve by arclength; ``backward``: this run goes against the
             route, so reaching its end means the curve does not lead on (False)."""
-            le0, off_start = state["le"], state["off"].copy()
+            le0, off_start = state.le, state.off.copy()
             frac, ds = 0.0, 0.25
             prev = None                    # (frac, v, structure) of the solution before
             prev2 = None                   # Rule R48: the solution before prev
-            memory = {}                    # the leg's own state for path rules (R46)
+            memory = LegMemory()           # the leg's own state for path rules (R46)
             leg_dir = (target_le - le0, np.asarray(target_off, dtype=float) - off_start)
-            state["leg_dir"] = leg_dir
+            state.leg_dir = leg_dir
             while frac < 1.0:
-                if (state["solves"] > max_solves or ds < ds_min
+                if (state.solves > max_solves or ds < ds_min
                         or time.perf_counter() > deadline or stalled()):
                     self.diagnostics.step("stalled" if ds < ds_min else "out of budget")
                     return False
                 f = min(frac + ds, 1.0)
                 le = le0 + f * (target_le - le0)
                 off = off_start + f * (target_off - off_start)
-                sh0, v0 = state["shoot"], state["v"]
+                sh0, v0 = state.shoot, state.v
                 arcs, values = self._arcs_of(sh0, v0)
                 ctx = StepContext(self, frac, f, ds, ds_min, v0, arcs, prev, prev2,
                                   moves_weight=target_le != le0, memory=memory, sh0=sh0,
-                                  leg=(le0, off_start, target_le, target_off))
-                memory.pop("pred_order", None)
-                guesses = self.pipelines[PREDICT].collect(ctx)    # hook: predict
-                pred_order = memory.get("pred_order")           # R95's, on its guess
+                                  leg=(le0, off_start, target_le, target_off), path_tol=path_tol,
+                                  state=state, solve_structure=solve_structure, settle=settle, ended=ended)
+                memory.pred_order = None
+                guesses = [g for got in self.pipelines.predict.collect(ctx) for g in got]    # hook: predict
+                pred_order = memory.pred_order           # R95's, on its guess
                 done = None
-                outcome, attempt = None, None
+                outcome, attempt = "no guess", None
                 # Below the floor, and within three halvings of the leg's ds_min, a
                 # step is solved as without the rule (the fallback solver included).
                 # Rule R96 steers with R95's order down to three halvings of ds_min.
@@ -4477,15 +5014,15 @@ class Homotopy:
                     vals = self._arcs_of(sh0, g)[1] if arcs else values
                     attempt = (arcs, vals, base)
                     before = dict(self.diagnostics.evaluations)
-                    state["why"] = None
+                    state.why = None
                     try:
                         self._reject_theta = self.contraction_reject if steered else None
                         try:
                             sh, r = solve_structure(arcs, vals, base, le, off)
                         finally:
                             self._reject_theta = None
-                        theta = getattr(r, "contraction", None)
-                        if getattr(r, "too_far", False):
+                        theta = r.contraction
+                        if r.too_far:
                             theta_far = (theta, order)
                             self.diagnostics.fired("R37")
                             self._detail(f"  step to {f:.6f} (ds {ds:.1e}): too long for "
@@ -4538,11 +5075,11 @@ class Homotopy:
                             theta_done = (theta, order)
                         if r.success:
                             outcome = ("converged" if done is not None
-                                       else f"settle failed: {state.get('why') or 'other'}")
+                                       else f"settle failed: {state.why or 'other'}")
                         elif r.residual_norm >= 1e5:
                             new = {k_: n_ - before.get(k_, 0)
                                    for k_, n_ in self.diagnostics.evaluations.items()}
-                            worst = max(new, key=new.get) if any(new.values()) else "other"
+                            worst = max(new, key=lambda k_: new[k_]) if any(new.values()) else "other"
                             outcome = f"seed failed: {worst}"
                         else:
                             outcome = "not converged"
@@ -4550,7 +5087,7 @@ class Homotopy:
                         self._detail(f"  step to {f:.6f} (ds {ds:.1e}): {exc}")
                         done = None
                         outcome = f"raised: {getattr(exc, 'failure', type(exc).__name__)}"
-                    if done is not None or state["why"] == "density negative":
+                    if done is not None or state.why == "density negative":
                         break              # solved, or the split is inside the step
                     if (getattr(self, "one_converged", False)
                             and outcome in ("settle failed: violation too large",
@@ -4571,20 +5108,18 @@ class Homotopy:
                         doff_ = np.asarray(target_off, dtype=float) - off_start
                         try:
                             tan = self._exact_tangent(sh0, v0, dle_, doff_)
-                            exact = self._margin_rates(sh0, v0, self._arcs_of(sh0, v0)[0], tan,
-                                                       dle_, doff_)
+                            if tan is not None:
+                                exact = self._margin_rates(sh0, v0, self._arcs_of(sh0, v0)[0], tan,
+                                                           dle_, doff_)
                         except _FAILURES:
                             exact = None
-                    located = self._birth_fraction(sh0, v0, state.get("overshoot"), scale,
+                    located = self._birth_fraction(sh0, v0, state.overshoot, scale,
                                                    target=0.2 * self.locate_tol, exact=exact,
                                                    span=f - frac)
                 if done is None:
                     ctx.f, ctx.ds, ctx.outcome, ctx.located = f, ds, outcome, located
-                    ctx.theta_far, ctx.sh0, ctx.state = theta_far, sh0, state
-                    ctx.leg = (le0, off_start, target_le, target_off)
-                    ctx.path_tol, ctx.ended = path_tol, ended
-                    ctx.solve_structure, ctx.settle = solve_structure, settle
-                    split = self.pipelines[STEP_FAILED_SPLIT].first(ctx)   # hook: R25
+                    ctx.theta_far, ctx.sh0 = theta_far, sh0
+                    split = self.pipelines.step_failed_split.first(ctx)   # hook: R25
                     if split is not None:
                         ds = split.ds
                         continue
@@ -4595,12 +5130,12 @@ class Homotopy:
                         "frac": frac, "f": f, "ds": ds,
                         "before": {"arcs": cur_arcs, "values": cur_vals,
                                    "base": v0[:sh0.n_base] if isinstance(sh0, MultiArcShooting)
-                                   else v0, "le": state["le"], "off": state["off"].copy()},
+                                   else v0, "le": state.le, "off": state.off.copy()},
                         "attempt": {"arcs": attempt[0], "values": attempt[1], "base": attempt[2],
                                     "le": le, "off": np.array(off, dtype=float)}})
                 if done is None:
                     # hook: step failed: rescue (ends, R17, R2, R39, R44)
-                    rescue = self.pipelines[STEP_FAILED_RESCUE].first(ctx)
+                    rescue = self.pipelines.step_failed_rescue.first(ctx)
                     if isinstance(rescue, Retry):
                         ds = rescue.ds
                         continue
@@ -4612,12 +5147,12 @@ class Homotopy:
                                        turn_to=(target_le, np.asarray(target_off, dtype=float)),
                                        backward=not backward)
                     if isinstance(rescue, Rescued):
-                        state.pop("fold", None)
+                        state.fold = None
                         done, f, le, off = rescue.done, rescue.f, rescue.le, rescue.off
                 if done is None:
                     # hook: step failed: size (R16, R37, R46, halving)
                     ctx.f, ctx.ds, ctx.located, ctx.theta_far = f, ds, located, theta_far
-                    ds = self.pipelines[STEP_FAILED_SIZE].first(ctx)
+                    ds = self.pipelines.step_failed_size.answer(ctx)
                     continue
                 prev2 = prev if prev is not None and prev[2] == arcs else None
                 prev = (frac, v0, arcs)
@@ -4625,11 +5160,11 @@ class Homotopy:
                 if changed:
                     # What to return to if this new structure leads nowhere.
                     new_arcs, new_values = self._arcs_of(done[0], done[1].v)
-                    checkpoints.append((dict(state), key(new_arcs, new_values)))
-                state.update(shoot=done[0], v=done[1].v, le=le, off=off)
+                    checkpoints.append((state.snapshot(), key(new_arcs, new_values)))
+                state.shoot, state.v, state.le, state.off = done[0], done[1].v, le, off
                 tight = float(np.sum(np.asarray(off, dtype=float) / scale))
-                if tight < state["best_tight"] - 1e-9:
-                    state["best_tight"], state["progress_at"] = tight, time.perf_counter()
+                if tight < state.best_tight - 1e-9:
+                    state.best_tight, state.progress_at = tight, time.perf_counter()
                 if self.check_lemmas:
                     from auto_optimal_control.lemmas import check
                     try:
@@ -4641,14 +5176,14 @@ class Homotopy:
                 if changed:
                     prev = None            # the structure changed: no secant across it
                     prev2 = None
-                    state["progress_at"] = time.perf_counter()     # progress, for R15
+                    state.progress_at = time.perf_counter()     # progress, for R15
                 # hook: step accepted: size (R46, R37, growth)
                 ctx.f, ctx.ds, ctx.changed, ctx.theta_done = f, ds, changed, theta_done
                 ctx.steered = f - frac > floor
-                frac, ds = f, self.pipelines[STEP_ACCEPTED_SIZE].first(ctx)
+                frac, ds = f, self.pipelines.step_accepted_size.answer(ctx)
                 ctx.ds, ctx.state = ds, state
                 caps = []                                           # hook: R64, R97
-                for rule in self.pipelines[STEP_ACCEPTED_CAP].active(self):
+                for rule in self.pipelines.step_accepted_cap.active(self):
                     got = rule.act(ctx)
                     if got is not None:
                         caps.append(got)
@@ -4656,7 +5191,7 @@ class Homotopy:
                             self.diagnostics.fired(rule.name)
                 cap = min(caps) if caps else None
                 if cap is not None:
-                    ctx.memory["natural"] = ds         # R65: the step before the cap
+                    ctx.memory.natural = ds         # R65: the step before the cap
                     ds = max(cap, ds_min)
                 if on_step is not None and on_step():
                     return True
@@ -4665,15 +5200,15 @@ class Homotopy:
                 return False
             return True
 
-        found = []
+        found: list[Solved] = []
 
-        def try_exact(depth=0):
-            sh, v = state["shoot"], state["v"]
+        def try_exact(depth: int = 0) -> bool:
+            sh, v = state.shoot, state.v
             self._last_rejected = None
             arcs, values = self._arcs_of(sh, v)
             entries, _ = self._mas_entries(arcs, values, names=True)
-            step = Step(log_eps_min + s_max - state["le"] if self.bang_bang else 0.0,
-                        10.0 ** state["le"] if self.bang_bang else np.nan, np.zeros(self.nc),
+            step = Step(log_eps_min + s_max - state.le if self.bang_bang else 0.0,
+                        10.0 ** state.le if self.bang_bang else np.nan, np.zeros(self.nc),
                         0.0, candidates=1, structure=tuple(entries))
             steps.append(step)
             hit = self._exact_jump(entries, v, tol)
@@ -4681,13 +5216,15 @@ class Homotopy:
             if hit is None:
                 # hook: exact rejected, its first part (R20); R21 and R32 come after the
                 # verdict is said, as they always have.
-                got = self.pipelines[EXACT_REJECTED].rules[0].act(ectx)
+                got = self.pipelines.exact_rejected.rules[0].act(ectx)
                 if got is not None:
-                    hit, arcs = got
+                    hit, got_arcs = got
+                    if got_arcs is not None:
+                        arcs = list(got_arcs)
             self._say(f"active set at eps = {step.eps:.3g}: {self._names(arcs)}, "
                       f"exact {'accepted' if hit else 'not accepted'}")
             if hit is None:
-                for rule in self.pipelines[EXACT_REJECTED].rules[1:]:
+                for rule in self.pipelines.exact_rejected.rules[1:]:
                     got = rule.act(ectx)
                     if got is not None:
                         hit = got[0]
@@ -4698,7 +5235,7 @@ class Homotopy:
                 return True
             return False
 
-        def split_exact(depth):
+        def split_exact(depth: int) -> Solved | None:
             """Rule R21: the last exact solution rejected for a rising multiplier, split
             where it rises (Lemma H, as R5), settled on the route and tried again."""
             rejected = self._last_rejected
@@ -4724,7 +5261,7 @@ class Homotopy:
                                 arcs_b, vals_b, xs.unpack(xsol.v)[3] - xs.t0)
                         for arcs_x, vals_x in tries:
                             entries_x, ev_x = self._mas_entries(arcs_x, vals_x)
-                            v_x = self._smoothed(entries_x, None, state["off"]).pack_arcs(
+                            v_x = self._smoothed(entries_x, None, state.off).pack_arcs(
                                 xsol.v[:xs.n_base], ev_x)
                             hit = self._exact_jump(entries_x, v_x, tol)
                             if hit is not None:
@@ -4734,11 +5271,11 @@ class Homotopy:
                     return None
             except _FAILURES:
                 return None
-            saved = dict(state)
+            saved = state.snapshot()
             for arcs_s, vals_s in options:
                 try:
-                    sh, r = solve_structure(arcs_s, vals_s, xsol.v[:xs.n_base], state["le"],
-                                            state["off"])
+                    sh, r = solve_structure(arcs_s, vals_s, xsol.v[:xs.n_base], state.le,
+                                            state.off)
                 except _FAILURES as exc:
                     self._detail(f"  exact split: {exc}")
                     continue
@@ -4746,22 +5283,20 @@ class Homotopy:
                              f"residual {r.residual_norm:.1e}")
                 # The split moves the motion: a violation it causes is brought in as it
                 # is, as after any structure change (there is no step to shorten).
-                done = settle(sh, r, state["le"], state["off"], changed=True) if r.success else None
+                done = settle(sh, r, state.le, state.off, changed=True) if r.success else None
                 if done is None:
                     continue
                 self.diagnostics.fired("R21")
-                state.update(shoot=done[0], v=done[1].v)
+                state.shoot, state.v = done[0], done[1].v
                 if try_exact(depth + 1):
                     return found.pop()     # the caller records it
-                solves = state["solves"]
-                state.clear()
-                state.update(saved, solves=solves)
+                state.restore(saved)
             return None
 
-        def out_of_budget():
-            return state["solves"] > max_solves or time.perf_counter() > deadline or stalled()
+        def out_of_budget() -> bool:
+            return state.solves > max_solves or time.perf_counter() > deadline or stalled()
 
-        def anneal():
+        def anneal() -> bool:
             """The vector of offsets to zero: together, then one by one, then back up."""
             backtracks = 0
             if self.offset_order == "sequential":
@@ -4773,29 +5308,29 @@ class Homotopy:
                 for c in np.argsort(-excess):
                     if excess[c] <= 0 or out_of_budget():
                         continue
-                    target = state["off"].copy()
+                    target = state.off.copy()
                     target[c] = 0.0
                     self.diagnostics.fired("R13")
-                    advance(state["le"], target, ds_min=1e-4)
+                    advance(state.le, target, ds_min=1e-4)
             while True:
                 # Rule R45: with a larger starting weight (R24), the weight comes down
                 # together with the offsets, on the diagonal of the (log w, offsets)
                 # plane, instead of after them (each point a real problem: Lemma W).
                 le_leg = (le_target if getattr(self, "weight_path", "corner") == "diagonal"
-                          and le_target is not None else state["le"])
+                          and le_target is not None else state.le)
                 if advance(le_leg, np.zeros(self.nc)):
                     return True
                 if out_of_budget():
                     return False
-                before = state["off"].copy()
+                before = state.off.copy()
                 order = np.argsort(-before / scale)
                 for c in order:
                     if before[c] <= 0 or out_of_budget():
                         continue
-                    target = state["off"].copy()
+                    target = state.off.copy()
                     target[c] = 0.0
-                    advance(state["le"], target, ds_min=1e-3)
-                moved = np.max(np.abs(state["off"] - before) / scale)
+                    advance(state.le, target, ds_min=1e-3)
+                moved = np.max(np.abs(state.off - before) / scale)
                 if moved > 1e-3:
                     self._detail(f"    offsets moved one by one, by up to {moved:.1e} of their scale")
                     continue
@@ -4804,22 +5339,20 @@ class Homotopy:
                 saved, structure = checkpoints.pop()
                 banned.add(structure)
                 backtracks += 1
-                solves = state["solves"]
-                state.clear()
-                state.update(saved, solves=solves)
+                state.restore(saved)
                 self._detail(f"    backing up: ruling out {structure}")
 
         self._say(f"active set: tightening the limits from offsets {np.round(off0, 6)}")
         if not anneal():
             self._say("active set: tightening stalled")
             return None
-        if le_target is not None and state["le"] != le_target:
+        if le_target is not None and state.le != le_target:
             # Rule R24: the limits are in at the larger weight; walk it down to its value
             # with the structure following, and solve the exact problem there.
-            self._say(f"active set: secondary weight from {10.0 ** state['le']:.3g} "
+            self._say(f"active set: secondary weight from {10.0 ** state.le:.3g} "
                       f"to {self.weight_value:.3g}")
             if not advance(le_target, np.zeros(self.nc), ds_min=1e-4):
-                gap = state["le"] - le_target
+                gap = state.le - le_target
                 if not (getattr(self, "walk_exact", False) and gap < self.walk_exact_gap):
                     self._say("active set: lowering the secondary weight stalled")
                     return None
@@ -4829,21 +5362,20 @@ class Homotopy:
                 self.diagnostics.fired("R47")
                 self._say(f"active set: the walk stalled {gap:.2f} decades above the weight; "
                           f"the exact solve from there")
-            state["le"] = le_target
+            state.le = le_target
         if try_exact():
             return found[0]
-        converted = self._end_structure(state["shoot"], state["v"])
+        converted = self._end_structure(state.shoot, state.v)
         if converted is not None:
             try:
-                sh, r = solve_structure(*converted, state["v"][:state["shoot"].n_base], state["le"],
-                                        state["off"])
+                sh, r = solve_structure(*converted, state.v[:state.shoot.n_base], state.le,
+                                        state.off)
             except _FAILURES as exc:
-                sh, r = None, None
                 self._detail(f"  arcs run out to the ends: {exc}")
-            if r is not None:
+            else:
                 self._detail(f"  arcs run out to the ends: residual {r.residual_norm:.1e}")
                 if r.success:
-                    state.update(shoot=sh, v=r.v)
+                    state.shoot, state.v = sh, r.v
                     if try_exact():
                         return found[0]
         if not self.bang_bang:
@@ -4852,24 +5384,34 @@ class Homotopy:
             return found[0]
         return found[0] if found else None
 
-    def _junction_text(self, shoot, v):
+    def _junction_text(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> str:
         if isinstance(shoot, MultiArcShooting) and shoot._nested:
             return " ".join(f"{ev}:{self.kr.CONSTRAINT_NAMES[shoot.arcs[i][1]]}"
                             for ev, i in shoot.events) + " | " + self._junction_text_plain(shoot, v)
         return self._junction_text_plain(shoot, v)
 
-    def _junction_text_plain(self, shoot, v):
+    def _junction_text_plain(self, shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> str:
         arcs, values = self._arcs_of(shoot, v)
         return " ".join(f"{self.kr.CONSTRAINT_NAMES[c]}@" + (
             f"{val[0]:.5f}" if kind == "touch" else f"[{val[0]:.5f},{val[1]:.5f}]")
-            for (kind, c), val in zip(arcs, values)) or "-"
+            for (kind, c), val in zip(arcs, values, strict=True)) or "-"
 
-    def _names(self, arcs):
+    def _names(self, arcs: Sequence[tuple[str, int]]) -> str:
         return ", ".join(f"{kind} {self.kr.CONSTRAINT_NAMES[c]}" for kind, c in arcs) or "free"
 
     # -- the whole solve --------------------------------------------------------
 
-    def solve(self, params, costates, final_time=None, **options):
+    def solve(
+        self,
+        params: ArrayLike,
+        costates: Costates,
+        final_time: FinalTime | None = None,
+        *,
+        start: "HomotopyResult | Sequence[HomotopyResult | None] | None" = None,
+        start_least: bool = False,
+        start_only: bool = False,
+        **options: Unpack[SolveOptions],
+    ) -> HomotopyResult:
         """From a costate distribution to the exact extremal.
 
         ``params`` are the values of the stated problem's parameters; the
@@ -4898,11 +5440,9 @@ class Homotopy:
             # Every propagation fails past the budget, so one long draw or root-find
             # cannot carry the solve far beyond it (a 300 s cap ran to 551 s).
             SingleShooting.deadline = self._solve_end
-        start = options.pop("start", None)
-        least = options.pop("start_least", False)
-        only = options.pop("start_only", False)
-        starts = [s for s in (start if isinstance(start, (list, tuple)) else [start])
-                  if s is not None]
+        least, only = start_least, start_only
+        starts = ([] if start is None else [start] if isinstance(start, HomotopyResult)
+                  else list(start))
         try:
             r = None
             for s in starts if self._stages is None else ():
@@ -4951,29 +5491,33 @@ class Homotopy:
         return r
 
     @property
-    def certificates(self):
+    def certificates(self) -> "Certificates":
         """The certificates of the problem solved (:func:`~auto_optimal_control.certificates.certify`)."""
         if self._certificates is None:
             from auto_optimal_control.certificates import certify
             self._certificates = certify(self.problem)
         return self._certificates
 
-    def _reversed_params(self, params):
+    def _reversed_params(self, params: ArrayLike) -> NDArray[np.float64] | None:
         """The parameters of the reversed problem (rule R4), or None if the ends do not
         map to parameters: each end value must be a number or a parameter symbol."""
         c = self.certificates["time_reversible"]
         if not c:
             return None
         p = self.problem
-        signs = dict(zip(p.states, c.detail["state_signs"]))
-        index = {s: i for i, s in enumerate(p.params)}
-        final = {}
+        state_signs = c.detail["state_signs"]
+        if state_signs is None:
+            return None
+        signs = dict(zip(p.states, state_signs, strict=True))
+        index: dict[sp.Basic, int] = {s: i for i, s in enumerate(p.params)}
+        final: dict[sp.Symbol, sp.Expr] = {}
         for e in p.terminal_constraints:
             for s in p.states:
                 rest = sp.expand(s - e)
                 if not (rest.free_symbols & set(p.states)):
                     final[s] = rest
-        out = np.array(params, dtype=float)
+        given = np.array(params, dtype=float).reshape(-1)
+        out = given.copy()
         for s in p.states:
             if s not in p.initial_state or s not in final:
                 return None
@@ -4983,13 +5527,18 @@ class Homotopy:
                 if not (float(r * ef) == float(e0) and float(r * e0) == float(ef)):
                     return None
             elif e0 in index and ef in index:
-                out[index[e0]], out[index[ef]] = r * params[index[ef]], r * params[index[e0]]
+                out[index[e0]], out[index[ef]] = r * given[index[ef]], r * given[index[e0]]
             else:
                 return None
         return out
 
     @staticmethod
-    def _reflected(arcs, values, T, limit_map):
+    def _reflected(
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[Sequence[float | NDArray[np.float64]]],
+        duration: float,
+        limit_map: Sequence[int | None],
+    ) -> tuple[list[tuple[str, int]], list[tuple[float | NDArray[np.float64], ...]]]:
         """Rule R4's map of a structure under ``t -> T - t`` (Lemmas F, F2).
 
         Each limit goes to its image, junction times reflect, and an arc's entry and
@@ -4999,21 +5548,33 @@ class Homotopy:
           ``int (tau - t_in) d eta``. Reflection keeps the mass; the moment about the
           new entry is ``pi_1 (t_out - t_in) - pi_2`` (F2);
         - a touch: its atom, which reflection keeps.
-        Returns ``(arcs, values)`` of the reflected structure."""
-        f_arcs, f_vals = [], []
-        for (kind, cc), val in zip(arcs, values):
-            f_arcs.append((kind, limit_map[cc]))
+        Returns ``(arcs, values)`` of the reflected structure; a ValueError if a limit has
+        no image."""
+        f_arcs: list[tuple[str, int]] = []
+        f_vals: list[tuple[float | NDArray[np.float64], ...]] = []
+        for (kind, cc), val in zip(arcs, values, strict=True):
+            image = limit_map[cc]
+            if image is None:
+                raise ValueError(f"limit {cc} has no image under the reversal")
+            f_arcs.append((kind, image))
             if kind == "boundary":
-                a, b, pi = val
-                pi = np.atleast_1d(np.asarray(pi, dtype=float)).copy()
+                a_, b_, pi_ = val
+                a, b = float(a_), float(b_)
+                pi = np.atleast_1d(np.asarray(pi_, dtype=float)).copy()
                 if pi.size == 2 and np.isfinite(a) and np.isfinite(b):
                     pi = np.array([pi[0], pi[0] * (b - a) - pi[1]])
-                f_vals.append((T - b, T - a, pi))
+                f_vals.append((duration - b, duration - a, pi))
             else:
-                f_vals.append((T - val[0], *val[1:]))
+                f_vals.append((duration - val[0], *val[1:]))
         return f_arcs, f_vals
 
-    def _through_reversal(self, params, costates, final_time, **options):
+    def _through_reversal(
+        self,
+        params: ArrayLike,
+        costates: Costates,
+        final_time: FinalTime | None,
+        **options: Unpack[SolveOptions],
+    ) -> HomotopyResult | None:
         """Rule R4 (Lemma F): solve the reversed problem and map its extremal back exactly.
 
         The reversed extremal's junction times reflect (t -> T - t), each arc keeps
@@ -5026,80 +5587,113 @@ class Homotopy:
             return None
         self._say("reversal: solving the reversed problem (rule R4)")
         rr = self._solve(rev, costates, final_time, **options)
-        if not rr.exact or not isinstance(rr.shooting, (MultiArcShooting, SingleShooting)):
+        if not rr.exact or rr.shooting is None or rr.solution is None:
             self._say("reversal: the reversed problem was not solved either")
             return None
         c = self.certificates["time_reversible"]
-        R = np.array(c.detail["state_signs"], dtype=float)
-        limit_map = c.detail["limit_map"]
+        signs = np.array(c.detail["state_signs"], dtype=float)
+        limit_map = c.detail.get("limit_map")
+        if limit_map is None:
+            self._say("reversal: the certificate maps no limits")
+            return None
         sh, v = rr.shooting, rr.solution.v
         n = sh.kernels.N_STATES
         segs = sh._evaluate(np.asarray(v, dtype=float), jac=False)[2] if isinstance(sh, MultiArcShooting) \
             else None
         if segs is not None:
-            zT = segs[-1][-1]["z"]
+            z_t = segs[-1][-1]["z"]
         else:
             x0, lam0, _, tf_ = sh.unpack(v)
-            zT = sh.kernels.propagate(sh.t0, np.concatenate([x0, lam0]), tf_, sh.params,
-                                      **self.options)["z"]
-        T = rr.solution.tf
-        lam0 = -R * zT[n:]
+            z_t = sh.kernels.propagate(sh.t0, np.concatenate([x0, lam0]), tf_, sh.params,
+                                       **self.options)["z"]
+        duration = rr.solution.tf
+        lam0 = -signs * z_t[n:]
         arcs, values = self._arcs_of(sh, v)
-        f_arcs, f_vals = self._reflected(arcs, values, T, limit_map)
+        try:
+            f_arcs, f_vals = self._reflected(arcs, values, duration, limit_map)
+        except ValueError as exc:
+            self._say(f"reversal: {exc}")
+            return None
         self.params = np.asarray(params, dtype=float)
         kx, px = self.exact_kernels, self.exact_params()
         entries, f_vals = self._mas_entries(f_arcs, f_vals)
         if entries:
             shoot = self._multi_arc(kx, px, entries, max_nfev=self.attempt_nfev, open_end=True,
                                      **self.options)
-            base = shoot.pack(lam0, None, T if kx.FREE_FINAL_TIME else None)
+            base = shoot.pack(lam0, None, duration if kx.FREE_FINAL_TIME else None)
             guess = shoot.pack_arcs(base, f_vals)
         else:
             shoot = SingleShooting(kx, px, **self.options)
-            guess = shoot.pack(lam0, None, T if kx.FREE_FINAL_TIME else None)
+            guess = shoot.pack(lam0, None, duration if kx.FREE_FINAL_TIME else None)
         if kx.N_MULTIPLIERS:
             # The terminal multipliers enter linearly: fit them. A mapped extremal that does
             # not propagate forward has nothing to fit; the exact solve judges it as it is.
             try:
-                Rv, Jv = shoot.residual_jacobian(guess)
+                rv, jv = shoot.residual_jacobian(guess)
                 cols = slice(shoot.n_free + n, shoot.n_free + n + kx.N_MULTIPLIERS)
-                guess[cols] += np.linalg.lstsq(Jv[:, cols], -Rv, rcond=None)[0]
+                guess[cols] += np.linalg.lstsq(jv[:, cols], -rv, rcond=None)[0]
             except _FAILURES as exc:
                 self._say(f"reversal: the mapped extremal does not propagate ({exc})")
         hit = self._exact_jump(entries, guess, _scaled(options.get("tol", 1e-10), guess))
         if hit is None:
             self._say("reversal: the mapped extremal was not accepted")
             return None
-        J, xs, xsol = hit
-        return HomotopyResult(xsol, xs, self._entries(xs), True, J, xs.params, rr.steps, rr.tries,
+        cost, xs, xsol = hit
+        return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, rr.steps, rr.tries,
                               f"exact through the reversed problem (rule R4); {rr.message}")
 
-    def _lexicographic(self, params, costates, final_time, **options):
+    def _lexicographic(
+        self,
+        params: ArrayLike,
+        costates: Costates,
+        final_time: FinalTime | None,
+        **options: Unpack[SolveOptions],
+    ) -> HomotopyResult:
         """Each component's minimum time, then minimum effort at ``(1 + delta) T*``."""
-        stages, times = [], []
+        policy = self.policy
+        if self._stages is None or not isinstance(policy, Lexicographic):
+            raise RuntimeError("the lexicographic solve needs the lexicographic policy")
+        stages: list[HomotopyResult] = []
+        times: list[float] = []
         for h, idx in self._stages:
+            part: Costates
             if callable(costates):
-                part = lambda rng, f=costates, idx=idx: np.asarray(f(rng))[idx]
+                def drawn(rng: "Generator", f: Sampler = costates, idx: Sequence[int] = idx) -> NDArray[np.float64]:
+                    return np.asarray(f(rng))[idx]
+                part = drawn
             else:
-                part = tuple(np.asarray(b, dtype=float)[idx] for b in costates)
+                lo, hi = (np.asarray(b, dtype=float)[idx] for b in costates)
+                part = ([float(x) for x in lo], [float(x) for x in hi])
             r = h.solve(params, part, final_time, **options)
             stages.append(r)
-            if not r.exact:
+            if not r.exact or r.solution is None:
                 r0 = HomotopyResult(r.solution, r.shooting, (), False, np.nan, None,
                                     r.steps, r.tries,
                                     f"the minimum time of component {len(stages)} was not "
                                     f"found: {r.message}", stages=stages)
                 return r0
             times.append(r.solution.tf)
-        tf = (1.0 + self.policy.delta) * max(times)
+        tf = (1.0 + policy.delta) * max(times)
         self._say(f"lexicographic: component minimum times {times}, t_f = {tf}")
         r = self._solve(np.append(params, tf), costates, None, **options)
         r.stages = stages
-        r.message = (f"t_f = (1 + {self.policy.delta}) * {max(times):.12g}; " + r.message)
+        r.message = (f"t_f = (1 + {policy.delta}) * {max(times):.12g}; " + r.message)
         return r
 
-    def _solve(self, params, costates, final_time=None, *, n_tries=200, seed=0, eps0=None,
-               s_max=10.0, max_steps=300, n_jitter=6, tol=1e-10):
+    def _solve(
+        self,
+        params: ArrayLike,
+        costates: Costates,
+        final_time: FinalTime | None = None,
+        *,
+        n_tries: int = 200,
+        seed: "int | Generator" = 0,
+        eps0: float | None = None,
+        s_max: float = 10.0,
+        max_steps: int = 300,
+        n_jitter: int = 6,
+        tol: float = 1e-10,
+    ) -> HomotopyResult:
         """The automatic solve of ``self.problem`` (the stated problem with its policy).
 
         ``params`` are the values of ``problem.params``; penalty weights the
@@ -5133,6 +5727,7 @@ class Homotopy:
         eps_start = [eps0, 10 * eps0, 0.1 * eps0] if self.bang_bang else [None]
         zero = np.zeros(self.nc)
         sol, tries = None, 0
+        shoot: SingleShooting | None = None
         if kr.FREE_FINAL_TIME and not self.bang_bang:
             shoot = SingleShooting(kr, self.regularized_params(None, zero), **self.options)
             # With the penalties off the limits do not enter, so their values can change.
@@ -5141,9 +5736,10 @@ class Homotopy:
                 self._seed_key = key
                 self._seed = self._separate_seed(shoot, final_time, tol)
             seed_v = self._seed
-            if seed_v is not None:
+            smoothed = None if seed_v is None else self._smoothed([], None, zero)
+            if seed_v is not None and isinstance(smoothed, SingleShooting):   # no arcs: single
                 # To the path's accuracy: the exact solve at the end polishes it.
-                shoot = self._smoothed([], None, zero)
+                shoot = smoothed
                 shoot.max_nfev = self.attempt_nfev
                 candidate = shoot.solve(seed_v, tol=max(tol, 1e-6), options=_budget("hybr", 80))
                 if candidate.success:
@@ -5159,7 +5755,7 @@ class Homotopy:
             if sol is not None and sol.success:
                 eps0 = e0
                 break
-        if sol is None or not sol.success:
+        if sol is None or not sol.success or shoot is None:
             return HomotopyResult(sol, None, (), False, np.nan, None, [], tries,
                                   "no random draw solved the regularized problem")
         self._say(f"regularized solve after {tries} draws, eps = {eps0}")
@@ -5167,40 +5763,44 @@ class Homotopy:
         # Step 3: continuation in phases. The penalty of a newly violated limit
         # ramps up first, with eps held (log10 rho_c from rho_ref_c 10^m_start
         # to rho_ref_c 10^m_max); then eps falls, with rho held.
-        log_eps = np.log10(eps0) if self.bang_bang else 0.0
+        log_eps = float(np.log10(eps0)) if self.bang_bang else 0.0
         log_eps_min = log_eps - s_max
         rho_ref = np.zeros(self.nc)
         m = np.full(self.nc, -np.inf)      # log10(rho / rho_ref); -inf: penalty off
         m_start, m_max = -6.0, 4.0
 
-        def params_at(le, mm):
+        def params_at(
+            le: float, mm: NDArray[np.float64],
+        ) -> tuple[NDArray[np.float64], np.float64 | None, NDArray[np.float64]]:
             eps = 10.0 ** le if self.bang_bang else None
             rho = np.where(np.isfinite(mm), rho_ref * 10.0 ** mm, 0.0)
             return self.regularized_params(eps, rho), eps, rho
 
-        def activate(shoot, v):
+        def activate(shoot: SingleShooting, v: NDArray[np.float64]) -> bool | NDArray[np.bool_]:
             """Switch on the penalty of every newly violated limit (at m_start)."""
             if not self.nc:
                 return False
             viol = shoot.constraint_violation(v)
-            new = (viol > 1e-9) & ~np.isfinite(state["m"])
+            new = (viol > 1e-9) & ~np.isfinite(state.m)
             if not new.any():
                 return False
             x0, lam0, _, tf = shoot.unpack(v)
             tr = kr.trajectory(shoot.t0, np.concatenate([x0, lam0]), tf, shoot.params,
                                n_points=2001, **self.options)
-            J = abs(self._regularized_cost(shoot, v)) or 1.0
+            cost = abs(self._regularized_cost(shoot, v)) or 1.0
             for c in np.flatnonzero(new):
-                P = np.trapezoid(np.maximum(tr["g"][:, c], 0.0) ** 2 / 2, tr["t"])
-                rho_ref[c] = J / max(P, 1e-300)
+                p_mat = np.trapezoid(np.maximum(tr["g"][:, c], 0.0) ** 2 / 2, tr["t"])
+                rho_ref[c] = cost / max(p_mat, 1e-300)
                 self._say(f"limit {kr.CONSTRAINT_NAMES[c]} violated: rho_ref = {rho_ref[c]:.3g}")
             return new
 
         steps = []
-        state = {"le": log_eps, "m": m.copy(), "v": sol.v, "sol": sol, "prev": None}
+        state = _PenaltyState(log_eps, m.copy(), sol.v, sol)
         best = None
 
-        def record_and_attempt(le, mm, v, sol):
+        def record_and_attempt(
+            le: float, mm: NDArray[np.float64], v: NDArray[np.float64], sol: "ShootingSolution",
+        ) -> "tuple[SingleShooting, list[Solved]]":
             p, eps, rho = params_at(le, mm)
             shoot = SingleShooting(kr, p, **self.options)
             step = Step(log_eps - le, eps if eps is not None else np.nan, rho.copy(),
@@ -5215,33 +5815,35 @@ class Homotopy:
                 step.accepted = True
             return shoot, accepted
 
-        def advance(move, size):
+        def advance(
+            move: Callable[[float], tuple[float, NDArray[np.float64]]], size: float,
+        ) -> tuple[SingleShooting | None, float]:
             """One adaptive step along ``move(state, size) -> (le, m)``: the new
             state, or None when the step falls below its floor."""
             ds = size
-            while ds >= 1e-3 and time.perf_counter() < state["deadline"]:
+            while ds >= 1e-3 and time.perf_counter() < state.deadline:
                 le, mm = move(ds)
                 p, _, _ = params_at(le, mm)
                 nxt = SingleShooting(kr, p, **self.options)
-                v, prev = state["v"], state["prev"]
+                v, prev = state.v, state.prev
                 guesses = [v]
-                if prev is not None and prev[2] > 0:
-                    guesses.insert(0, v + (v - prev[1]) * ds / prev[2])
+                if prev is not None and prev[1] > 0:
+                    guesses.insert(0, v + (v - prev[0]) * ds / prev[1])
                 for g in guesses:
                     try:
                         r = nxt.solve(g, tol=tol)
                     except _FAILURES:
                         continue
                     if r.success:
-                        state.update(le=le, m=mm, prev=(None, v, ds), v=r.v, sol=r)
+                        state.le, state.m, state.prev, state.v, state.sol = le, mm, (v, ds), r.v, r
                         return nxt, ds
                 ds *= 0.5
             return None, ds
 
         if not self.bang_bang and not self.nc:
             # The regularized problem is the exact one.
-            J = self.objective(shoot, sol.v)
-            return HomotopyResult(sol, shoot, (), True, J, shoot.params,
+            cost = self.objective(shoot, sol.v)
+            return HomotopyResult(sol, shoot, (), True, cost, shoot.params,
                                   [Step(0.0, np.nan, np.zeros(0), sol.residual_norm)], tries,
                                   "exact: no bang-bang controls or path constraints")
         # The active-set route goes first unless the exact problem may have
@@ -5257,12 +5859,12 @@ class Homotopy:
             self.diagnostics.fired("R104")
             hit = self._barrier(first, eps0, s_max, steps, tol, n_jitter, rng)
             if hit is not None:
-                J, xs, xsol = hit
-                return HomotopyResult(xsol, xs, self._entries(xs), True, J, xs.params, steps,
+                cost, xs, xsol = hit
+                return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
                                       tries, f"exact after {len(steps)} steps (barrier)")
             self._say("barrier route: no exact structure; trying the other routes")
 
-        def active_route():
+        def active_route() -> HomotopyResult | None:
             # Rule R15: a portfolio of routes. Each is a valid route (Lemma D: almost every
             # draw of the offsets separates the births), and which cases a route solves
             # depends on its path; on failure the next one gets the time that is left.
@@ -5272,8 +5874,8 @@ class Homotopy:
                 hit = self._routes_in_parallel(members, first, eps0, s_max, steps, tol)
                 if hit is None:
                     return None
-                J, xs, xsol = hit
-                return HomotopyResult(xsol, xs, self._entries(xs), True, J, xs.params, steps,
+                cost, xs, xsol = hit
+                return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
                                       tries, f"exact after {len(steps)} steps (active set)")
             total, start = self.active_set_seconds, time.perf_counter()
             saved = {k_: getattr(self, k_) for m_ in members for k_ in m_}
@@ -5304,8 +5906,8 @@ class Homotopy:
                     setattr(self, k_, val_)
             if hit is None:
                 return None
-            J, xs, xsol = hit
-            return HomotopyResult(xsol, xs, self._entries(xs), True, J, xs.params, steps,
+            cost, xs, xsol = hit
+            return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
                                   tries, f"exact after {len(steps)} steps (active set)")
 
         if active_first:
@@ -5318,59 +5920,68 @@ class Homotopy:
                 return HomotopyResult(sol, shoot, (), False, np.nan, shoot.params, steps, tries,
                                       "no exact structure: the active-set route stalled")
             self._say("active set: no exact structure; trying the penalty route")
-        state["deadline"] = time.perf_counter() + self.penalty_seconds
+        state.deadline = time.perf_counter() + self.penalty_seconds
         new = activate(shoot, sol.v)
         if new is not False:
-            state["m"][new] = m_start
-        shoot, accepted = record_and_attempt(state["le"], state["m"], state["v"], state["sol"])
+            state.m[new] = m_start
+        shoot, accepted = record_and_attempt(state.le, state.m, state.v, state.sol)
         ds_rho, ds_eps = 0.5, 0.25
         done = np.zeros(self.nc, dtype=bool)
         while not accepted and len(steps) < max_steps and (
-                time.perf_counter() < state["deadline"]):
-            best = (shoot, state["sol"])
-            ramping = np.isfinite(state["m"]) & (state["m"] < m_max) & ~done
+                time.perf_counter() < state.deadline):
+            best = (shoot, state.sol)
+            ramping = np.isfinite(state.m) & (state.m < m_max) & ~done
             if ramping.any():
-                def move(ds):
-                    mm = state["m"].copy()
+                def ramp(ds: float, ramping: NDArray[np.bool_] = ramping) -> tuple[float, NDArray[np.float64]]:
+                    mm = state.m.copy()
                     mm[ramping] = np.minimum(mm[ramping] + ds, m_max)
-                    return state["le"], mm
-                nxt, ds = advance(move, ds_rho)
+                    return state.le, mm
+                nxt, ds = advance(ramp, ds_rho)
                 if nxt is None:
                     # The penalty stalls: hold it where it is and go on lowering eps.
                     self._say("penalty continuation stalled")
                     done |= ramping
-                    state["prev"] = None
+                    state.prev = None
                     continue
                 ds_rho = min(ds * 1.5, 1.0)
-            elif self.bang_bang and state["le"] > log_eps_min:
-                def move(ds):
-                    return max(state["le"] - ds, log_eps_min), state["m"]
-                nxt, ds = advance(move, ds_eps)
+            elif self.bang_bang and state.le > log_eps_min:
+                def lower(ds: float) -> tuple[float, NDArray[np.float64]]:
+                    return max(state.le - ds, log_eps_min), state.m
+                nxt, ds = advance(lower, ds_eps)
                 if nxt is None:
                     break
                 ds_eps = min(ds * 1.5, 1.0)
             else:
                 break
-            new = activate(nxt, state["v"])
+            new = activate(nxt, state.v)
             if new is not False:
-                state["m"][new] = m_start
-                state["prev"] = None
-            shoot, accepted = record_and_attempt(state["le"], state["m"], state["v"],
-                                                 state["sol"])
+                state.m[new] = m_start
+                state.prev = None
+            shoot, accepted = record_and_attempt(state.le, state.m, state.v,
+                                                 state.sol)
         if accepted:
-            J, xs, xsol = min(accepted, key=lambda a: a[0])
-            return HomotopyResult(xsol, xs, self._entries(xs), True, J, xs.params, steps,
+            cost, xs, xsol = min(accepted, key=lambda a: a[0])
+            return HomotopyResult(xsol, xs, self._entries(xs), True, cost, xs.params, steps,
                                   tries, f"exact after {len(steps)} steps")
         if can_activate and not active_first:
             self._say("penalty route: no exact structure; trying the active-set route")
             out = active_route()
             if out is not None:
                 return out
-        shoot, sol = best if best is not None else (shoot, state["sol"])
+        shoot, sol = best if best is not None else (shoot, state.sol)
         return HomotopyResult(sol, shoot, (), False, np.nan, shoot.params, steps, tries,
                               "no exact structure accepted before the continuation ended")
 
-    def _barrier(self, sol, eps0, s_max, steps, tol, n_jitter, rng):
+    def _barrier(
+        self,
+        sol: "ShootingSolution",
+        eps0: float | None,
+        s_max: float,
+        steps: list[Step],
+        tol: float,
+        n_jitter: int,
+        rng: "Generator",
+    ) -> "tuple[float, MultiArcShooting, ShootingSolution] | None":
         """The barrier route (rule R104, Lemma IP): from the unconstrained regularized
         solution ``sol`` at ``eps0``, the interior-penalty problem (:func:`barrier`) is
         followed while the limits tighten to their true values, then while the barrier
@@ -5397,7 +6008,7 @@ class Homotopy:
         deadline = time.perf_counter() + self.barrier_seconds
         self._say(f"barrier: kernels in {time.perf_counter() - started:.1f} s")
         started = time.perf_counter()
-        le0 = np.log10(eps0) if self.bang_bang else 0.0
+        le0 = float(np.log10(eps0)) if self.bang_bang else 0.0
         zero = np.zeros(self.nc)
         shoot0 = SingleShooting(self.kr, self.regularized_params(
             eps0 if self.bang_bang else None, zero), **self.options)
@@ -5408,24 +6019,26 @@ class Homotopy:
         scale = np.maximum(np.maximum(g.max(axis=0) - g.min(axis=0), np.abs(g.max(axis=0))),
                            1e-12)
         off0 = np.maximum(g.max(axis=0) + BARRIER_CLEARANCE * scale, 0.0)
-        J = abs(self._regularized_cost(shoot0, sol.v)) or 1.0
-        B = np.array([np.trapezoid((off0[c] - g[:, c]) ** (-float(BARRIER_POWER)), t)
+        cost = abs(self._regularized_cost(shoot0, sol.v)) or 1.0
+        b = np.array([np.trapezoid((off0[c] - g[:, c]) ** (-float(BARRIER_POWER)), t)
                       for c in range(self.nc)])
-        delta_ref = J / np.maximum(B, 1e-300)
+        delta_ref = cost / np.maximum(b, 1e-300)
         path_tol = max(tol, 1e-6)
 
-        def params_at(le, ld, s):
+        def params_at(le: float, ld: float, s: float) -> NDArray[np.float64]:
             eps = 10.0 ** le if self.bang_bang else None
             return self.regularized_params(eps, delta_ref * 10.0 ** ld, off0 * (1.0 - s))
 
-        def shooting_at(point):
+        def shooting_at(point: tuple[float, float, float]) -> MultiArcShooting:
             # Multiple shooting: forward in time a barrier pushes its costates toward the
             # limit (Lemma IP's remark), so a sweep from t0 alone runs into it unless its
             # costates are nearly exact; nodes bound how far each sweep runs.
             return MultiArcShooting(kb, params_at(*point), (), nodes=BARRIER_NODES,
                                     max_nfev=self.attempt_nfev, **self.options)
 
-        def solve_at(point, guesses):
+        def solve_at(
+            point: tuple[float, float, float], guesses: Sequence[NDArray[np.float64]],
+        ) -> "tuple[MultiArcShooting, ShootingSolution] | None":
             sh = shooting_at(point)
             for guess in guesses:
                 try:
@@ -5442,20 +6055,21 @@ class Homotopy:
                     self._detail(f"    barrier at {point}: crosses by {crossed}")
                     continue
                 return sh, r
-            return None, None
+            return None
 
         # The unconstrained answer, with the node values its trajectory takes.
-        ms = shooting_at((le0, np.log10(BARRIER_START) - BARRIER_RAMP, 0.0))
-        T0 = tr["t"][0]
-        times = [T0 + j / BARRIER_NODES * (tf - T0) for j in range(1, BARRIER_NODES)]
+        lo = float(np.log10(BARRIER_START)) - BARRIER_RAMP
+        ms = shooting_at((le0, lo, 0.0))
+        duration0 = tr["t"][0]
+        times = [duration0 + j / BARRIER_NODES * (tf - duration0) for j in range(1, BARRIER_NODES)]
         z_nodes = np.array([[np.interp(tj, tr["t"], tr["z"][:, i])
                              for i in range(tr["z"].shape[1])] for tj in times])
         v_start = ms.with_nodes(ms.pack_arcs(sol.v, []), z_nodes)
-        state = {"v": v_start, "prev": None}
+        state = _BarrierState(v_start)
         hits = []
 
-        def attempt(sh, r, point):
-            le, ld, s = point
+        def attempt(sh: MultiArcShooting, r: "ShootingSolution", point: tuple[float, float, float]) -> bool:
+            le, ld, _s = point
             eps = 10.0 ** le if self.bang_bang else np.nan
             step = Step(le0 - le, eps, delta_ref * 10.0 ** ld, r.residual_norm)
             steps.append(step)
@@ -5472,25 +6086,31 @@ class Homotopy:
                 hits.extend(accepted)
             return bool(accepted)
 
-        def walk(path, ds, ds_min, on_step=None):
+        def walk(
+            path: Callable[[float], tuple[float, float, float]],
+            ds: float,
+            ds_min: float,
+            on_step: "Callable[[MultiArcShooting, ShootingSolution, tuple[float, float, float]], bool] | None" = None,
+        ) -> bool:
             """Follow ``path(sigma)`` from 0 to 1: True at its end (or when ``on_step``
             says so), False when a step falls below ``ds_min`` or time runs out."""
-            sigma, state["prev"] = 0.0, None
+            sigma, state.prev = 0.0, None
             while sigma < 1.0:
                 if time.perf_counter() > deadline:
                     return False
                 d = min(ds, 1.0 - sigma)
-                v, prev = state["v"], state["prev"]
+                v, prev = state.v, state.prev
                 guesses = [v]
                 if prev is not None:
                     guesses.insert(0, v + (v - prev[0]) * d / prev[1])
-                sh, r = solve_at(path(sigma + d), guesses)
-                if r is None:
+                got = solve_at(path(sigma + d), guesses)
+                if got is None:
                     ds = d / 2
                     if ds < ds_min:
                         return False
                     continue
-                state["prev"], state["v"] = (v, d), r.v
+                sh, r = got
+                state.prev, state.v = (v, d), r.v
                 sigma += d
                 ds = min(d * 1.5, 0.5)
                 if on_step is not None and on_step(sh, r, path(sigma)):
@@ -5499,15 +6119,14 @@ class Homotopy:
 
         # 1. Start: the barrier problem at the loose offsets, from the unconstrained
         # answer, with the barrier weights brought up from where they hardly act.
-        lo, hi = np.log10(BARRIER_START) - BARRIER_RAMP, np.log10(BARRIER_START)
-        sh, r = solve_at((le0, lo, 0.0), [state["v"]])
-        if r is None:
+        got = solve_at((le0, lo, 0.0), [state.v])
+        if got is None:
             self._say("barrier: no solve at the start")
             return None
-        state["v"] = r.v
+        state.v = got[1].v
         reached = [lo]
 
-        def ramped(sh_, r_, point):
+        def ramped(sh_: MultiArcShooting, r_: "ShootingSolution", point: tuple[float, float, float]) -> bool:
             reached[0] = point[1]
             return False
 
@@ -5522,7 +6141,7 @@ class Homotopy:
             return None
         point = (le0, ld0, 1.0)
         sh = shooting_at(point)
-        r = sh.solve(state["v"], tol=path_tol)
+        r = sh.solve(state.v, tol=path_tol)
         if r.success and attempt(sh, r, point):
             return min(hits, key=lambda a: a[0])
         # 3. Sharpen: the barrier weights fall, and eps with them.
@@ -5533,7 +6152,7 @@ class Homotopy:
             return min(hits, key=lambda a: a[0])
         return None
 
-    def _first_eps(self, params):
+    def _first_eps(self, params: ArrayLike) -> float:
         """The first smoothing weight: 1, or less where a bang-bang control's own cost asks.
 
         A control ``u`` in ``[lo, hi]`` whose running cost has a term ``a u`` is, with
@@ -5548,10 +6167,11 @@ class Homotopy:
         the ends must be met through the costates. ``a`` is taken at the parameters
         and the initial state; a control without such a term leaves 1."""
         cost = self.problem.running_cost
-        values = dict(zip(self.problem.params, params))
-        values.update({s: sp.sympify(e).subs(values)
+        values: dict[sp.Basic, sp.Basic | complex] = {
+            s: float(x) for s, x in zip(self.problem.params, np.asarray(params, dtype=float).reshape(-1), strict=True)}
+        values.update({s: substitute(sp.sympify(e), values)
                        for s, e in self.problem.initial_state.items()})
-        values[self.problem.time] = sp.sympify(self.problem.initial_time).subs(values)
+        values[self.problem.time] = substitute(sp.sympify(self.problem.initial_time), values)
         boxes = {cs.control: cs for cs in self.problem.control_sets if isinstance(cs, Box)}
         eps = 1.0
         for u in self.bang_bang:
@@ -5560,14 +6180,16 @@ class Homotopy:
                 continue
             half = (boxes[u].upper - boxes[u].lower) / 2
             try:
-                scale = abs(float((a * half).subs(values)))
+                scale = abs(float(substitute(a * half, values)))
             except (TypeError, ValueError):
                 continue
             if np.isfinite(scale) and scale > 0:
                 eps = min(eps, FIRST_EPS_FRACTION * scale)
         return eps
 
-    def _from_neighbour(self, start, params, tol, min_step=None):
+    def _from_neighbour(
+        self, start: HomotopyResult | None, params: ArrayLike, tol: float, min_step: float | None = None,
+    ) -> HomotopyResult | None:
         """The exact extremal at ``params`` continued from ``start``, an exact
         :class:`HomotopyResult` of this problem at other parameters, or None.
 
@@ -5580,7 +6202,7 @@ class Homotopy:
         from the costate draws."""
         if min_step is None:
             min_step = self.neighbour_min_step
-        if start is None or not getattr(start, "exact", False) or start.solution is None:
+        if start is None or not start.exact or start.solution is None:
             return None
         n_own = len(self.problem.params)
         p0 = np.asarray(start.params, dtype=float)[:n_own]
@@ -5591,10 +6213,11 @@ class Homotopy:
         arcs = list(start.arcs or ())
         v = np.asarray(start.solution.v, dtype=float).copy()
         method = "lm" if kx.N_SWITCHING else "hybr"
-        sigma, ds, steps, prev = 0.0, 1.0, 0, None
+        sigma, ds, steps = 0.0, 1.0, 0
+        prev: tuple[float, NDArray[np.float64]] | None = None
         began = time.perf_counter()
 
-        def shooting_at(s):
+        def shooting_at(s: float) -> MultiArcShooting | SingleShooting:
             self.params = (1 - s) * p0 + s * p1
             px = self.exact_params()
             if arcs:
@@ -5604,23 +6227,27 @@ class Homotopy:
         # Rule R100: the exact tangent in the parameters at an answer of one arc. The
         # kernels' parameters are affine in the problem's, so their rate is constant.
         exact = getattr(self, "neighbour_tangents", False) and not arcs
+        dq = np.zeros(0)
         if exact:
             self.params = p0
             q0 = np.asarray(self.exact_params(), dtype=float)
             self.params = p1
             dq = np.asarray(self.exact_params(), dtype=float) - q0
 
-        def tangent_at(s, w):
+        def tangent_at(s: float, w: NDArray[np.float64]) -> NDArray[np.float64] | None:
             try:
-                _, J_, Rp = shooting_at(s).parameter_jacobian(w)
-                t_ = -np.linalg.solve(J_, Rp @ dq)
+                _, j_, r_p = shooting_at(s).parameter_jacobian(w)
+                t_ = -np.linalg.solve(j_, r_p @ dq)
             except (np.linalg.LinAlgError, *_FAILURES):
                 return None
             return t_ if np.all(np.isfinite(t_)) else None
 
         # The first tangent only when the first guess fails: most neighbours are one step
         # from the last answer, and a tangent costs an integration with Phi and Psi.
-        tan, tan_prev = None, None
+        tan: NDArray[np.float64] | None = None
+        tan_prev: NDArray[np.float64] | None = None
+        # The solution's shooting and answer at the last parameters reached.
+        last: tuple[MultiArcShooting | SingleShooting, ShootingSolution] | None = None
 
         try:
             while sigma < 1.0:
@@ -5630,8 +6257,10 @@ class Homotopy:
                 # The secant through the last two answers predicts the next one: down a
                 # ladder of thrust the revolutions, and with them the final time and the
                 # costates, grow by much more than Newton's radius at one step.
-                guesses = [v] if prev is None else [
-                    v + (v - prev[1]) * (s - sigma) / (sigma - prev[0])]
+                # A guess, or R100's exact one ("exact" with None: its tangent is still
+                # to be taken).
+                guesses: list[NDArray[np.float64] | tuple[str, NDArray[np.float64] | None]] = (
+                    [v] if prev is None else [v + (v - prev[1]) * (s - sigma) / (sigma - prev[0])])
                 if exact:
                     # R100: the cubic Hermite through the last two answers and their exact
                     # tangents (O(h^4)), or the Euler step from the first (O(h^2)); the
@@ -5651,25 +6280,29 @@ class Homotopy:
                 # On the way, the route's tolerance: a nearly singular burn holds a fuel
                 # transfer's residual at a few 1e-9 (Observation O15); the end is exact.
                 step_tol = tol if s == 1.0 else max(tol, NEIGHBOUR_PATH_TOL)
-                sol = None
+                last = None
                 for guess in guesses:
                     if isinstance(guess, tuple):
-                        guess = guess[1]
-                        if guess is None:          # the Euler step, its tangent now
+                        w = guess[1]
+                        if w is None:              # the Euler step, its tangent now
                             tan = tangent_at(sigma, v)
                             if tan is None:
                                 continue
-                            guess = v + (s - sigma) * tan
+                            w = v + (s - sigma) * tan
                         self.diagnostics.fired("R100")
+                    else:
+                        w = guess
                     try:
                         sh = shooting_at(s)
-                        sol = sh.solve(guess, method=method, tol=_scaled(step_tol, guess),
+                        sol = sh.solve(w, method=method, tol=_scaled(step_tol, w),
                                        options=_budget(method, self.attempt_evaluations))
                     except _FAILURES:
-                        sol = None
-                    if sol is not None and sol.success:
+                        continue
+                    if sol.success:
+                        last = (sh, sol)
                         break
-                if sol is not None and sol.success:
+                if last is not None:
+                    sol = last[1]
                     prev = (sigma, v)
                     sigma, v, steps = s, sol.v, steps + 1
                     if exact:
@@ -5683,39 +6316,42 @@ class Homotopy:
                     self._say(f"from the neighbour: stalled at {sigma:.3f}")
                     return None
             self.params = p1
+            if last is None:
+                return None
+            sh, sol = last
             if not self._accept(sh, sol, _scaled(tol, v)):
                 return None
-            J = self.objective(sh, sol.v)
+            cost = self.objective(sh, sol.v)
         except _FAILURES:
             return None
         finally:
             self.params = p1
         self._say(f"from the neighbour in {steps} steps")
-        return HomotopyResult(sol, sh, tuple(arcs), True, J, sh.params,
+        return HomotopyResult(sol, sh, tuple(arcs), True, cost, sh.params,
                               [Step(1.0, np.nan, np.zeros(0), sol.residual_norm)], 0,
                               f"exact from a neighbour in {steps} steps")
 
-    def _regularized_cost(self, shoot, v):
+    def _regularized_cost(self, shoot: SingleShooting, v: NDArray[np.float64]) -> float:
         x0, lam0, _, tf = shoot.unpack(v)
         r = shoot.kernels.propagate(shoot.t0, np.concatenate([x0, lam0]), tf, shoot.params,
                                     cost=True, **self.options)
         xf = r["z"][:shoot.kernels.N_STATES]
-        return float(r["cost"]) + float(self._terminal(tf, list(xf), list(self.params)))
+        return running_cost([r]) + float(self._terminal(tf, list(xf), list(self.params)))
 
     @staticmethod
-    def _entries(shoot):
+    def _entries(shoot: MultiArcShooting | SingleShooting) -> "tuple[NamedEntry, ...]":
         """The structure as MultiArcShooting would be given it."""
         if not isinstance(shoot, MultiArcShooting):
             return ()
         k = shoot.kernels
         if not shoot._legacy and shoot._nested:
-            out = []
+            nested: list[NamedEntry] = []
             for ev, i in shoot.events:
                 kind, c, _ = shoot.arcs[i]
-                out.append(({"in": "enter", "out": "exit"}.get(ev, ev), k.CONSTRAINT_NAMES[c]))
-            return tuple(out)
-        out = []
-        for kind, c, extra in shoot.arcs:
+                nested.append(({"in": "enter", "out": "exit"}.get(ev, ev), k.CONSTRAINT_NAMES[c]))
+            return tuple(nested)
+        out: list[NamedEntry] = []
+        for (kind, c, _), extra in zip(shoot.arcs, shoot.held_sides, strict=True):
             if kind in ("boundary", "touch"):
                 out.append((kind, k.CONSTRAINT_NAMES[c]))
                 continue
@@ -5730,7 +6366,10 @@ class Homotopy:
         return tuple(out)
 
 
-def _hermite(s0, v0, t0, s1, v1, t1, s):
+def _hermite(
+    s0: float, v0: NDArray[np.float64], t0: NDArray[np.float64], s1: float, v1: NDArray[np.float64],
+    t1: NDArray[np.float64], s: float,
+) -> NDArray[np.float64]:
     """The cubic Hermite through ``(s0, v0)`` and ``(s1, v1)`` with tangents ``t0``, ``t1``,
     at ``s`` (beyond ``s1``: an extrapolation, with error O(h^4))."""
     hh = s1 - s0
@@ -5740,7 +6379,7 @@ def _hermite(s0, v0, t0, s1, v1, t1, s):
     return h00 * v0 + h10 * hh * t0 + h01 * v1 + h11 * hh * t1
 
 
-def _vertex(t, g):
+def _vertex(t: NDArray[np.float64], g: NDArray[np.float64]) -> float:
     """The time of the vertex of the parabola through three samples ``(t, g)`` (the middle
     one the largest), kept between the outer two."""
     (t0, t1, t2), (g0, g1, g2) = (float(x) for x in t), (float(x) for x in g)
@@ -5751,7 +6390,13 @@ def _vertex(t, g):
     return float(np.clip(t1 - 0.5 * num / den, t0, t2))
 
 
-def _newton(system, guess, tol, steps=10, accept=0.0):
+def _newton(
+    system: Callable[[NDArray[np.float64], bool], "Equations"],
+    guess: ArrayLike,
+    tol: float,
+    steps: int = 10,
+    accept: float = 0.0,
+) -> NDArray[np.float64] | None:
     """Damped Newton on ``system(v, with_jacobian)``: the root, or None.
 
     The step length is tried on residuals alone, and the Jacobian found where it lands.
@@ -5760,33 +6405,35 @@ def _newton(system, guess, tol, steps=10, accept=0.0):
     """
     v = np.asarray(guess, dtype=float)
     try:
-        R = system(v, False)
+        res = system(v, False)
     except _FAILURES:
         return None
-    best = float(np.linalg.norm(R))
+    best = float(np.linalg.norm(res))
     for _ in range(steps):
         if best < tol:
             return v
         try:
-            _, J = system(v, True)
-            delta = np.linalg.lstsq(J, R, rcond=None)[0]
+            _, jac = system(v, True)
+            delta = np.linalg.lstsq(jac, res, rcond=None)[0]
         except (*_FAILURES, np.linalg.LinAlgError):
             return None
         for scale in (1.0, 0.5, 0.25, 0.125, 0.0625):
             w = v - scale * delta
             try:
-                Rw = system(w, False)
+                rw = system(w, False)
             except _FAILURES:
                 continue
-            if np.linalg.norm(Rw) < best:
-                v, R, best = w, Rw, float(np.linalg.norm(Rw))
+            if np.linalg.norm(rw) < best:
+                v, res, best = w, rw, float(np.linalg.norm(rw))
                 break
         else:
             return v if best < accept else None
     return v if best < max(tol, accept) else None
 
 
-def _draw(spec, rng):
+def _draw(
+    spec: tuple[ArrayLike, ArrayLike] | Sampler, rng: "Generator",
+) -> float | NDArray[np.float64]:
     """One sample of a distribution: a function of ``rng``, or ``(low, high)``."""
     if callable(spec):
         return spec(rng)
@@ -5794,21 +6441,30 @@ def _draw(spec, rng):
     return rng.uniform(lo, hi)
 
 
-def _scaled(tol, v):
+def _scaled(tol: float, v: NDArray[np.float64]) -> float:
     """``tol`` relative to the size of the unknowns (absolute while they are below 1):
     costates in the thousands cannot be resolved to 1e-10 absolutely."""
     return tol * max(1.0, float(np.abs(np.asarray(v, dtype=float)).max(initial=0.0)))
 
 
-def _budget(method, n):
+def _budget(method: str, n: int) -> dict[str, float]:
     """MINPACK options with an evaluation budget."""
     if method == "lm":
         return {"xtol": 1e-14, "ftol": 1e-14, "maxiter": int(n)}
     return {"xtol": 1e-13, "maxfev": int(n)}
 
 
-def solve(problem, params, costates, final_time=None, *, cache_dir=None, verbose=False,
-          policy="auto", **options):
+def solve(
+    problem: OptimalControlProblem,
+    params: ArrayLike,
+    costates: Costates,
+    final_time: FinalTime | None = None,
+    *,
+    cache_dir: "Path | None" = None,
+    verbose: bool = False,
+    policy: str | Lexicographic | SecondaryCost = "auto",
+    **options: Unpack[SolveOptions],
+) -> HomotopyResult:
     """:meth:`Homotopy.solve` in one call: see :class:`Homotopy` and the module docs."""
     return Homotopy(problem, cache_dir=cache_dir, verbose=verbose, policy=policy).solve(
         params, costates, final_time, **options)

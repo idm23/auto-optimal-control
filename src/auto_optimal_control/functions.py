@@ -9,7 +9,16 @@ differentiate into :class:`Step`, print as ``fmin``/``fmax`` in C and as
 ``numpy.minimum``/``numpy.maximum`` through ``lambdify``.
 """
 
+from typing import TYPE_CHECKING
+
 import sympy as sp
+
+from auto_optimal_control.expressions import applied, as_expr
+
+if TYPE_CHECKING:
+    from sympy.printing.printer import Printer
+
+    from auto_optimal_control.codegen import _Printer
 
 
 class Step(sp.Function):
@@ -18,14 +27,14 @@ class Step(sp.Function):
 
     nargs = 1
 
-    def fdiff(self, argindex=1):
+    def fdiff(self, argindex: int = 1) -> sp.Expr:
         return sp.S.Zero
 
-    def _ccode(self, printer):
+    def _ccode(self, printer: "_Printer") -> str:
         a = printer._print(self.args[0])
         return f"((({a}) > 0) ? 1.0 : ((({a}) < 0) ? 0.0 : 0.5))"
 
-    def _numpycode(self, printer):
+    def _numpycode(self, printer: "Printer") -> str:
         return f"numpy.heaviside({printer._print(self.args[0])}, 0.5)"
 
 
@@ -34,14 +43,14 @@ class Lesser(sp.Function):
 
     nargs = 2
 
-    def fdiff(self, argindex=1):
-        a, b = self.args
-        return Step(b - a) if argindex == 1 else Step(a - b)
+    def fdiff(self, argindex: int = 1) -> sp.Expr:
+        a, b = (as_expr(e) for e in self.args)
+        return applied(Step, b - a) if argindex == 1 else applied(Step, a - b)
 
-    def _ccode(self, printer):
+    def _ccode(self, printer: "_Printer") -> str:
         return f"fmin({printer._print(self.args[0])}, {printer._print(self.args[1])})"
 
-    def _numpycode(self, printer):
+    def _numpycode(self, printer: "Printer") -> str:
         return f"numpy.minimum({printer._print(self.args[0])}, {printer._print(self.args[1])})"
 
 
@@ -50,28 +59,28 @@ class Greater(sp.Function):
 
     nargs = 2
 
-    def fdiff(self, argindex=1):
-        a, b = self.args
-        return Step(a - b) if argindex == 1 else Step(b - a)
+    def fdiff(self, argindex: int = 1) -> sp.Expr:
+        a, b = (as_expr(e) for e in self.args)
+        return applied(Step, a - b) if argindex == 1 else applied(Step, b - a)
 
-    def _ccode(self, printer):
+    def _ccode(self, printer: "_Printer") -> str:
         return f"fmax({printer._print(self.args[0])}, {printer._print(self.args[1])})"
 
-    def _numpycode(self, printer):
+    def _numpycode(self, printer: "Printer") -> str:
         return f"numpy.maximum({printer._print(self.args[0])}, {printer._print(self.args[1])})"
 
 
-def lesser(*args):
+def lesser(*args: sp.Expr | float) -> sp.Expr:
     """The smallest of ``args``, as nested :class:`Lesser`."""
-    out = sp.sympify(args[0])
+    out = as_expr(sp.sympify(args[0]))
     for a in args[1:]:
-        out = Lesser(out, a)
+        out = applied(Lesser, out, a)
     return out
 
 
-def greater(*args):
+def greater(*args: sp.Expr | float) -> sp.Expr:
     """The largest of ``args``, as nested :class:`Greater`."""
-    out = sp.sympify(args[0])
+    out = as_expr(sp.sympify(args[0]))
     for a in args[1:]:
-        out = Greater(out, a)
+        out = applied(Greater, out, a)
     return out

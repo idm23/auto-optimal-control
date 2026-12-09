@@ -18,12 +18,21 @@ costates given the endpoints; the polish and its checks stay the same.
 
 import json
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.generation import Extremal
-from auto_optimal_control.shooting import MultiArcShooting, ShootingError
+from auto_optimal_control.shooting import MultiArcShooting, ShootingError, ShootingSolution, arc_values
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from auto_optimal_control.generation import ExtremalGenerator
+    from auto_optimal_control.homotopy import Homotopy
 
 _FAILURES = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
 
@@ -38,17 +47,17 @@ class ExtremalSet:
     """
 
     t0: float
-    x0: np.ndarray
-    lam0: np.ndarray
-    tf: np.ndarray
-    xf: np.ndarray
-    lamf: np.ndarray
-    cost: np.ndarray
-    arcs: list = field(default_factory=list)
-    values: list = field(default_factory=list)
+    x0: NDArray[np.float64]
+    lam0: NDArray[np.float64]
+    tf: NDArray[np.float64]
+    xf: NDArray[np.float64]
+    lamf: NDArray[np.float64]
+    cost: NDArray[np.float64]
+    arcs: list[tuple[tuple[str, int], ...]] = field(default_factory=list)
+    values: list[tuple[tuple[float, ...], ...]] = field(default_factory=list)
 
     @classmethod
-    def from_extremals(cls, extremals):
+    def from_extremals(cls, extremals: Sequence[Extremal]) -> "ExtremalSet":
         ex = list(extremals)
         if not ex:
             raise ValueError("no extremals")
@@ -59,39 +68,40 @@ class ExtremalSet:
                    values=[tuple((float(a), float(b), float(p)) for a, b, p in e.values)
                            for e in ex])
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.tf)
 
-    def __add__(self, other):
+    def __add__(self, other: "ExtremalSet") -> "ExtremalSet":
         if self.t0 != other.t0:
             raise ValueError("the sets start at different times")
-        cat = lambda a, b: np.concatenate([a, b])
+        def cat(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.float64]:
+            return np.concatenate([a, b])
         return ExtremalSet(self.t0, cat(self.x0, other.x0), cat(self.lam0, other.lam0),
                            cat(self.tf, other.tf), cat(self.xf, other.xf),
                            cat(self.lamf, other.lamf), cat(self.cost, other.cost),
                            self.arcs + other.arcs, self.values + other.values)
 
-    def extremal(self, i):
+    def extremal(self, i: int | np.int64) -> Extremal:
         """Extremal ``i`` as an :class:`~auto_optimal_control.generation.Extremal`."""
         return Extremal(x0=self.x0[i], lam0=self.lam0[i], t0=self.t0, tf=float(self.tf[i]),
                         xf=self.xf[i], lamf=self.lamf[i], arcs=self.arcs[i],
                         values=self.values[i], cost=float(self.cost[i]), junction_residual=0.0)
 
-    def structures(self):
+    def structures(self) -> list[tuple[tuple[tuple[str, int], ...], int]]:
         """How many extremals have each structure, most common first."""
-        counts = {}
+        counts: dict[tuple[tuple[str, int], ...], int] = {}
         for a in self.arcs:
             counts[a] = counts.get(a, 0) + 1
         return sorted(counts.items(), key=lambda kv: -kv[1])
 
-    def save(self, path):
+    def save(self, path: "Path") -> None:
         np.savez_compressed(path, t0=self.t0, x0=self.x0, lam0=self.lam0, tf=self.tf,
                             xf=self.xf, lamf=self.lamf, cost=self.cost,
                             arcs=json.dumps([list(map(list, a)) for a in self.arcs]),
                             values=json.dumps([list(map(list, v)) for v in self.values]))
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path: "Path") -> "ExtremalSet":
         d = np.load(path)
         arcs = [tuple((str(e), int(c)) for e, c in a) for a in json.loads(str(d["arcs"]))]
         values = [tuple(tuple(v) for v in vals) for vals in json.loads(str(d["values"]))]
@@ -107,14 +117,14 @@ class EndpointIndex:
     axis, ``q1``): there only the difference ``xf - x0`` counts.
     """
 
-    def __init__(self, extremals, invariant=()):
+    def __init__(self, extremals: ExtremalSet, invariant: Sequence[int] = ()) -> None:
         self.set = extremals
         self.invariant = np.asarray(invariant, dtype=int)
-        F = self.features(extremals.x0, extremals.xf)
-        self.scale = np.maximum(F.std(axis=0), 1e-12)
-        self.F = F / self.scale
+        f = self.features(extremals.x0, extremals.xf)
+        self.scale = np.maximum(f.std(axis=0), 1e-12)
+        self.F = f / self.scale
 
-    def features(self, x0, xf):
+    def features(self, x0: NDArray[np.float64], xf: NDArray[np.float64]) -> NDArray[np.float64]:
         x0, xf = np.atleast_2d(x0).astype(float), np.atleast_2d(xf).astype(float)
         a, b = x0.copy(), xf.copy()
         if len(self.invariant):
@@ -124,14 +134,18 @@ class EndpointIndex:
         keep[self.invariant] = False
         return np.hstack([a[:, keep], b])
 
-    def nearest(self, x0, xf, k=8):
+    def nearest(
+        self, x0: NDArray[np.float64], xf: NDArray[np.float64], k: int = 8,
+    ) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
         """Indices of the ``k`` nearest extremals, nearest first, and their distances."""
         q = self.features(x0, xf)[0] / self.scale
         d = np.sqrt(((self.F - q) ** 2).sum(axis=1))
         idx = np.argsort(d)[:k]
         return idx, d[idx]
 
-    def structures(self, x0, xf, k=15):
+    def structures(
+        self, x0: NDArray[np.float64], xf: NDArray[np.float64], k: int = 15,
+    ) -> list[tuple[tuple[tuple[str, int], ...], float]]:
         """The arc structures likely at ``(x0, xf)``, most likely first: ``[(arcs, p)]``.
 
         A vote of the ``k`` nearest stored extremals, each weighted by the
@@ -140,19 +154,26 @@ class EndpointIndex:
         six-joint arm the first structure is right about five times in six.
         """
         ids, d = self.nearest(x0, xf, k=k)
-        votes = {}
-        for i, di in zip(ids, d):
+        votes: dict[tuple[tuple[str, int], ...], float] = {}
+        for i, di in zip(ids, d, strict=True):
             arcs = tuple(self.set.arcs[i])
             votes[arcs] = votes.get(arcs, 0.0) + 1.0 / (di + 1e-12)
         total = sum(votes.values())
         return sorted(((a, w / total) for a, w in votes.items()), key=lambda item: -item[1])
 
-    def nearest_with(self, x0, xf, arcs, k=1, among=200):
+    def nearest_with(
+        self,
+        x0: NDArray[np.float64],
+        xf: NDArray[np.float64],
+        arcs: Sequence[tuple[str, int]],
+        k: int = 1,
+        among: int = 200,
+    ) -> list[np.int64]:
         """The ``k`` nearest stored extremals whose structure is ``arcs`` (indices)."""
         ids, _ = self.nearest(x0, xf, k=min(among, len(self.set)))
         return [i for i in ids if tuple(self.set.arcs[i]) == tuple(arcs)][:k]
 
-    def shifted(self, i, x0):
+    def shifted(self, i: np.int64, x0: NDArray[np.float64]) -> Extremal:
         """Extremal ``i`` as a guess from ``x0``: its start moved along the invariant directions."""
         e = self.set.extremal(i)
         if len(self.invariant):
@@ -167,12 +188,12 @@ class Polished:
     """A query's result: ``accepted`` when the exact solve converged and passed the checks."""
 
     accepted: bool
-    solution: object = None
-    shooting: object = None
-    arcs: tuple = ()
+    solution: ShootingSolution | None = None
+    shooting: MultiArcShooting | None = None
+    arcs: tuple[tuple[str, int], ...] = ()
     tf: float = np.nan
-    lam0: np.ndarray = None
-    checks: dict = field(default_factory=dict)
+    lam0: NDArray[np.float64] | None = None
+    checks: dict[str, float] = field(default_factory=dict)
     seconds: float = 0.0
     tried: int = 0
     message: str = ""
@@ -188,7 +209,15 @@ class Polisher:
     a query.
     """
 
-    def __init__(self, homotopy, params_of, *, tol=1e-10, evaluations=60, generator=None):
+    def __init__(
+        self,
+        homotopy: "Homotopy",
+        params_of: Callable[[NDArray[np.float64], NDArray[np.float64]], ArrayLike],
+        *,
+        tol: float = 1e-10,
+        evaluations: int = 60,
+        generator: "ExtremalGenerator | None" = None,
+    ) -> None:
         self.h = homotopy
         self.params_of = params_of
         self.tol = tol
@@ -205,7 +234,9 @@ class Polisher:
         self.nodes = 1
         self.solve_seconds = 60.0        # per damped solve, when nodes > 1
 
-    def _shooting(self, x0, xf, arcs):
+    def _shooting(
+        self, x0: NDArray[np.float64], xf: NDArray[np.float64], arcs: Sequence[tuple[str, int]],
+    ) -> MultiArcShooting:
         h = self.h
         h.params = np.asarray(self.params_of(x0, xf), dtype=float)
         kx, px = h.exact_kernels, h.exact_params()
@@ -215,23 +246,25 @@ class Polisher:
         shoot.max_nfev = h.attempt_nfev
         return shoot
 
-    def guess(self, shoot, e):
+    def guess(self, shoot: MultiArcShooting, e: Extremal) -> NDArray[np.float64]:
         """``v`` from extremal ``e``, integrated forward through any nodes."""
         return shoot.with_nodes(self._base_guess(shoot, e))
 
-    def _base_guess(self, shoot, e):
+    def _base_guess(self, shoot: MultiArcShooting, e: Extremal) -> NDArray[np.float64]:
         """``v`` from extremal ``e``, with the terminal multipliers fitted (they enter linearly)."""
         k = shoot.kernels
         base = shoot.pack(e.lam0, None, e.tf if k.FREE_FINAL_TIME else None)
         q = {i: shoot.arcs[i][2] for i in range(len(shoot.arcs))}
         v = shoot.pack_arcs(base, [(a, b, [p] * q[i]) for i, (a, b, p) in enumerate(e.values)])
         if k.N_MULTIPLIERS:
-            R, J = shoot.residual_jacobian(shoot.with_nodes(v))
+            res, jac = shoot.residual_jacobian(shoot.with_nodes(v))
             cols = slice(shoot.n_free + k.N_STATES, shoot.n_free + k.N_STATES + k.N_MULTIPLIERS)
-            v[cols] += np.linalg.lstsq(J[:, cols], -R, rcond=None)[0]
+            v[cols] += np.linalg.lstsq(jac[:, cols], -res, rcond=None)[0]
         return v
 
-    def carried(self, shoot, e, x0, xf):
+    def carried(
+        self, shoot: MultiArcShooting, e: Extremal, x0: NDArray[np.float64], xf: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
         """``v`` for a query's ``shoot`` from extremal ``e``: its costates, arcs and nodes.
 
         The nodes are ``e``'s own trajectory, solved at its own ends; their
@@ -244,42 +277,46 @@ class Polisher:
         v = own.with_nodes(self._base_guess(own, e))
         segs = own._evaluate(v, False)[2]
         times = [sg[3] for j, sg in enumerate(segs) if (j + 1) % self.nodes]
-        Z = own.nodes_of(v).copy()
+        z = own.nodes_of(v).copy()
         n = own.kernels.N_STATES
         for i, t in enumerate(times):
             frac = (t - segs[0][2]) / (segs[-1][3] - segs[0][2])
-            Z[i, :n] += (1 - frac) * (x0 - e.x0) + frac * (xf - e.xf)
-        return shoot.with_nodes(v, Z)
+            z[i, :n] += (1 - frac) * (x0 - e.x0) + frac * (xf - e.xf)
+        return shoot.with_nodes(v, z)
 
-    def extremal_of(self, polished, x0, xf):
+    def extremal_of(self, polished: Polished, x0: NDArray[np.float64], xf: NDArray[np.float64]) -> ExtremalSet:
         """An accepted answer as an :class:`ExtremalSet` of one, to add to the set it came from."""
-        shoot, v = polished.shooting, polished.solution.v
+        shoot, solution, lam0 = polished.shooting, polished.solution, polished.lam0
+        if shoot is None or solution is None or lam0 is None:
+            raise ValueError("only an accepted answer is an extremal")
+        v = solution.v
         zf = shoot._evaluate(v, False)[2][-1][-1]["z"]
         n = shoot.kernels.N_STATES
-        return ExtremalSet(shoot.t0, np.atleast_2d(x0), polished.lam0[None], np.array([polished.tf]),
+        return ExtremalSet(shoot.t0, np.atleast_2d(x0), lam0[None], np.array([polished.tf]),
                            np.atleast_2d(xf), zf[n:][None], np.array([polished.tf - shoot.t0]),
                            [tuple(polished.arcs)],
                            [tuple((float(a), float(b), float(np.atleast_1d(p)[0]))
-                                  for a, b, p in shoot.unpack_arcs(v))])
+                                  for a, b, p in map(arc_values, shoot.unpack_arcs(v)))])
 
-    def checks(self, shoot, v):
+    def checks(self, shoot: MultiArcShooting, v: NDArray[np.float64]) -> dict[str, float]:
         d = shoot.diagnostics(v)
         return {"violation": float(np.max(d["free_arc_violation"], initial=0.0)),
                 "multiplier_min": float(min([lo for lo, _ in d["boundary_mu"]], default=0.0)),
                 "pi_min": float(min([float(np.min(p)) for p in d["boundary_pi"]], default=0.0)),
                 "bound_violation": float(max(d["boundary_bound_violation"], default=0.0))}
 
-    def solve(self, x0, xf, guesses):
+    def solve(self, x0: NDArray[np.float64], xf: NDArray[np.float64], guesses: Sequence[Extremal]) -> Polished:
         """The first guess that polishes into an accepted extremal from ``x0`` to ``xf``."""
         t_start = time.perf_counter()
         x0, xf = np.asarray(x0, dtype=float), np.asarray(xf, dtype=float)
         last, tried = "no guesses", 0
         for tried, e in enumerate(guesses, 1):
-            attempts = [e]
+            attempts: list[Extremal | None] = [e]
             if self.generator is not None:
                 attempts.append(None)            # regenerated from x0, if the stored one fails
             for e_try in attempts:
                 if e_try is None:
+                    assert self.generator is not None
                     try:
                         e_try = self.generator.generate(x0, e.lam0, e.tf)
                     except Exception as exc:     # a draw the generator rejects
@@ -291,33 +328,46 @@ class Polisher:
                     return out
         return Polished(False, seconds=time.perf_counter() - t_start, tried=tried, message=last)
 
-    def _solve_at(self, x0, xf, arcs, v):
+    def _solve_at(
+        self, x0: NDArray[np.float64], xf: NDArray[np.float64], arcs: Sequence[tuple[str, int]], v: NDArray[np.float64],
+    ) -> "tuple[MultiArcShooting, ShootingSolution]":
         shoot = self._shooting(x0, xf, arcs)
         if self.nodes > 1:
             return shoot, shoot.solve_damped(v, tol=self.tol, max_seconds=self.solve_seconds)
         options = {"maxfev": self.evaluations} if not shoot.kernels.N_SWITCHING else None
         return shoot, shoot.solve(v, tol=self.tol, options=options)
 
-    def _continue(self, x0, xf, e, shoot, v):
+    def _continue(
+        self,
+        x0: NDArray[np.float64],
+        xf: NDArray[np.float64],
+        e: Extremal,
+        shoot: MultiArcShooting,
+        v: NDArray[np.float64],
+    ) -> "tuple[MultiArcShooting | None, ShootingSolution | None]":
         """From extremal ``e``'s own ends (where ``v`` is exact) to the query's, in steps.
 
         The ends move along the segment between them; each solve starts from
         the last. Succeeds when the arcs need not change on the way."""
         s, ds = 0.0, 0.25
+        sol: ShootingSolution | None = None
         while s < 1.0 and ds >= 1.0 / self.max_halvings:
             f = min(s + ds, 1.0)
             xs, xe = e.x0 + f * (x0 - e.x0), e.xf + f * (xf - e.xf)
             try:
-                shoot_t, sol = self._solve_at(xs, xe, e.arcs, v)
+                got = self._solve_at(xs, xe, e.arcs, v)
             except _FAILURES:
-                sol = None
-            if sol is None or not sol.success:
+                got = None
+            if got is None or not got[1].success:
                 ds /= 2
                 continue
-            shoot, v, s, ds = shoot_t, sol.v, f, min(2 * ds, 0.5)
+            shoot, sol = got
+            v, s, ds = sol.v, f, min(2 * ds, 0.5)
         return (shoot, sol) if s >= 1.0 else (None, None)
 
-    def _attempt(self, x0, xf, e, tried):
+    def _attempt(
+        self, x0: NDArray[np.float64], xf: NDArray[np.float64], e: Extremal, tried: int,
+    ) -> tuple[Polished | None, str]:
         last = f"guess {tried}: failed"
         try:
             at_query = self._shooting(x0, xf, e.arcs)
@@ -337,6 +387,7 @@ class Polisher:
             return None, last
         if not sol.success:
             return None, f"guess {tried}: residual {sol.residual_norm:.1e}"
+        assert shoot is not None, "a solution comes with its shooting"
         try:
             ch = self.checks(shoot, sol.v)
         except _FAILURES as exc:

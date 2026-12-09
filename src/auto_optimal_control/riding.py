@@ -21,22 +21,36 @@ in bounds and the bounds' multipliers have the right signs. A held control does 
 move with ``z``, so the rule for ``dy/dz`` is unchanged.
 
 Everything about the limits comes from steps of a
-:class:`hybrid_variational_compiler.Graph`, the tape of of their state parts, the *roots* (``tau`` for both ``tau - tau_max`` and
-``-tau - tau_max``): the rate along the dynamics in one forward pass, its
-gradient in one reverse pass, and the second derivatives of
+:class:`hybrid_variational_compiler.Graph`, the tape of of their state parts, the
+*roots* (``tau`` for both ``tau - tau_max`` and ``-tau - tau_max``): the rate along the dynamics in one forward pass,
+its gradient in one reverse pass, and the second derivatives of
 ``sum_k mu_k h_k^(q_k)``, one scalar however many limits are active.
 """
 
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
+
 import sympy as sp
 from hybrid_variational_compiler import cgen
+
+from auto_optimal_control.expressions import substitute
+from auto_optimal_control.problem import Box
+
+if TYPE_CHECKING:
+    from hybrid_variational_compiler.graph import Graph
+
+    from auto_optimal_control.codegen import _Function
+    from auto_optimal_control.pontryagin import PontryaginSystem
 
 # Slots in the riding's warm-start cache (per thread): see ``r_warm`` in the C.
 WARM_SLOTS = 64
 
 
-def _names(pmp, mapping, extra=()):
+def _names(
+    pmp: "PontryaginSystem", mapping: Mapping[sp.Symbol, sp.Symbol], extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     names = {s.name: str(c) for s, c in mapping.items()}
-    names.update(extra)
+    names.update(extra or {})
     return names
 
 
@@ -44,7 +58,14 @@ _HELPER_ARGS = [("double", "t"), ("const double*", "z"), ("const double*", "p"),
                 ("const double*", "u"), ("const double*", "mu")]
 
 
-def _tape_function(tape, name, args, outputs, names, zero=()):
+def _tape_function(
+    tape: "Graph",
+    name: str,
+    args: str,
+    outputs: Sequence[tuple[str, int]],
+    names: Mapping[str, str],
+    zero: Sequence[tuple[str, int]] = (),
+) -> str:
     """A C function of ``outputs``, pairs of a left-hand side and a tape step."""
     helpers, body, operand = cgen.block(tape, [s for _, s in outputs], names, f"h_{name}",
                                         _HELPER_ARGS)
@@ -55,10 +76,12 @@ def _tape_function(tape, name, args, outputs, names, zero=()):
     lines += [f"    {lhs} = {operand(s)};" for lhs, s in outputs
               if not (zero and s == tape.zero)]
     lines.append("}")
-    return "\n".join(helpers + ["\n".join(lines)])
+    return "\n".join([*helpers, "\n".join(lines)])
 
 
-def riding_kernels(pmp, P, make_function, mapping):
+def riding_kernels(
+    pmp: "PontryaginSystem", p: str, make_function: "type[_Function]", mapping: Mapping[sp.Symbol, sp.Symbol],
+) -> "tuple[list[_Function], str, str]":
     """The C of ``P_riding_*`` and the small symbolic functions it calls.
 
     ``make_function`` is :class:`~auto_optimal_control.codegen._Function`.
@@ -66,13 +89,14 @@ def riding_kernels(pmp, P, make_function, mapping):
     ``text`` to place after them.
     """
     system = pmp.riding
+    assert system is not None, "riding kernels for a system with a riding"
     tape = system.tape
     x, lam, u = pmp.states, pmp.costates, pmp.controls
     n, m, nr, nc = len(x), len(u), len(system.roots), len(pmp.path_constraints)
     nz = 2 * n
     problem = pmp.problem
     f = list(problem.dynamics)
-    H = problem.running_cost + sp.Add(*[l * e for l, e in zip(lam, f)])
+    h = problem.running_cost + sp.Add(*[lam_k * e for lam_k, e in zip(lam, f, strict=True)])
 
     # -- the small symbolic parts: only the problem's own H and f ---------------
     u_c = {s: sp.Symbol(f"u[{k}]") for k, s in enumerate(u)}
@@ -80,8 +104,8 @@ def riding_kernels(pmp, P, make_function, mapping):
     tzpu = "double t, const double* z, const double* p, const double* u"
     functions = []
 
-    def small(name, args, outs, zero=()):
-        fn = make_function(f"int {P}r_{name}({args})", ["t", "z", "p", *name_args(args)],
+    def small(name: str, args: str, outs: Sequence[tuple[str, sp.Expr]], zero: Sequence[tuple[str, int]] = ()) -> None:
+        fn = make_function(f"int {p}r_{name}({args})", ["t", "z", "p", *name_args(args)],
                            mapping=mapped)
         for array, size in zero:
             fn.zero_fill(array, size)
@@ -89,137 +113,137 @@ def riding_kernels(pmp, P, make_function, mapping):
             fn.out(lhs, e)
         functions.append(fn)
 
-    def name_args(args):
+    def name_args(args: str) -> list[str]:
         return [a.split("*")[-1].split()[-1] for a in args.split(",")][3:]
 
-    at0 = {s: 0 for s in u}
+    at0 = dict.fromkeys(u, 0)
     small("quadratic", "double t, const double* z, const double* p, double* R, double* c",
-          [(f"R[{i * m + j}]", sp.diff(H, a, b)) for i, a in enumerate(u) for j, b in enumerate(u)]
-          + [(f"c[{i}]", sp.diff(H, a).subs(at0)) for i, a in enumerate(u)])
+          [(f"R[{i * m + j}]", sp.diff(h, a, b)) for i, a in enumerate(u) for j, b in enumerate(u)]
+          + [(f"c[{i}]", substitute(sp.diff(h, a), at0)) for i, a in enumerate(u)])
     small("flow", f"{tzpu}, double* dx, double* Hx",
           [(f"dx[{i}]", e) for i, e in enumerate(f)]
-          + [(f"Hx[{i}]", sp.diff(H, s)) for i, s in enumerate(x)])
+          + [(f"Hx[{i}]", sp.diff(h, s)) for i, s in enumerate(x)])
     small("value", f"{tzpu}, double* H, double* L",
-          [("H[0]", H), ("L[0]", problem.running_cost)])
+          [("H[0]", h), ("L[0]", problem.running_cost)])
     small("derivatives", f"{tzpu}, double* Fx, double* Fu, double* Hxx, double* Hxu",
           [(f"Fx[{i * n + j}]", sp.diff(e, s)) for i, e in enumerate(f) for j, s in enumerate(x)]
           + [(f"Fu[{i * m + j}]", sp.diff(e, a)) for i, e in enumerate(f) for j, a in enumerate(u)]
-          + [(f"Hxx[{i * n + j}]", sp.diff(H, a, b))
+          + [(f"Hxx[{i * n + j}]", sp.diff(h, a, b))
              for i, a in enumerate(x) for j, b in enumerate(x)]
-          + [(f"Hxu[{i * m + j}]", sp.diff(H, a, b))
+          + [(f"Hxu[{i * m + j}]", sp.diff(h, a, b))
              for i, a in enumerate(x) for j, b in enumerate(u)],
           zero=[("Fx", n * n), ("Fu", n * m), ("Hxx", n * n), ("Hxu", n * m)])
     # The parameters' parts (riding_dfdp): f_p, (H_x)_p, (H_u)_p at u, and the bounds'; and
     # the time's, as one more column after them (riding_dfdt: a rate row's t-derivative).
     params = list(pmp.params)
-    NP = len(params)
-    NP1 = max(NP, 1)
-    qs = params + [problem.time]
-    NQ = NP + 1
-    boxes = {cs.control: cs for cs in problem.control_sets if hasattr(cs, "lower")}
+    np = len(params)
+    np1 = max(np, 1)
+    qs = [*params, problem.time]
+    nq = np + 1
+    boxes = {cs.control: cs for cs in problem.control_sets if isinstance(cs, Box)}
 
-    def bound_p(u_, side):
+    def bound_p(u_: sp.Symbol, side: str) -> list[sp.Expr]:
         cs = boxes.get(u_)
         e = None if cs is None else sp.sympify(getattr(cs, side))
         if e is None or e.has(sp.oo, -sp.oo, sp.zoo):
-            return [sp.Integer(0)] * NQ
+            return [sp.Integer(0)] * nq
         return [sp.diff(e, q) for q in qs]
 
     small("pderivatives",
           f"{tzpu}, double* Fp, double* Hxp, double* Hup, double* lop, double* hip, double* Hq",
-          [(f"Fp[{i * NQ + j}]", sp.diff(e, q)) for i, e in enumerate(f) for j, q in enumerate(qs)]
-          + [(f"Hxp[{i * NQ + j}]", sp.diff(H, s, q))
+          [(f"Fp[{i * nq + j}]", sp.diff(e, q)) for i, e in enumerate(f) for j, q in enumerate(qs)]
+          + [(f"Hxp[{i * nq + j}]", sp.diff(h, s, q))
              for i, s in enumerate(x) for j, q in enumerate(qs)]
-          + [(f"Hup[{i * NQ + j}]", sp.diff(H, a, q))
+          + [(f"Hup[{i * nq + j}]", sp.diff(h, a, q))
              for i, a in enumerate(u) for j, q in enumerate(qs)]
-          + [(f"lop[{i * NQ + j}]", d) for i, a in enumerate(u)
+          + [(f"lop[{i * nq + j}]", d) for i, a in enumerate(u)
              for j, d in enumerate(bound_p(a, "lower"))]
-          + [(f"hip[{i * NQ + j}]", d) for i, a in enumerate(u)
+          + [(f"hip[{i * nq + j}]", d) for i, a in enumerate(u)
              for j, d in enumerate(bound_p(a, "upper"))]
-          + [(f"Hq[{j}]", sp.diff(H, q)) for j, q in enumerate(qs)],
-          zero=[("Fp", n * NQ), ("Hxp", n * NQ), ("Hup", m * NQ), ("lop", m * NQ),
-                ("hip", m * NQ), ("Hq", NQ)])
+          + [(f"Hq[{j}]", sp.diff(h, q)) for j, q in enumerate(qs)],
+          zero=[("Fp", n * nq), ("Hxp", n * nq), ("Hup", m * nq), ("lop", m * nq),
+                ("hip", m * nq), ("Hq", nq)])
 
     # -- the tape parts ----------------------------------------------------------
     names = _names(pmp, mapping, {s.name: f"u[{k}]" for k, s in enumerate(u)})
     names.update({f"mu_root_{k}": f"mu[{k}]" for k in range(nr)})
     xn = [s.name for s in x]
     un = [s.name for s in u]
-    seeds = {s.name: tape.from_sympy(e) for s, e in zip(x, f)}
-    seeds0 = {s.name: tape.from_sympy(e.subs(at0)) for s, e in zip(x, f)}
+    seeds = {s.name: tape.from_sympy(e) for s, e in zip(x, f, strict=True)}
+    seeds0 = {s.name: tape.from_sympy(substitute(e, at0)) for s, e in zip(x, f, strict=True)}
     # A root of order q is ridden through g^(q): its first q - 1 derivatives are free
     # of the controls (taken at u = 0, which is the same), the q-th is affine in them.
     lowered = []
-    for r, q in zip(system.roots, system.orders or (1,) * nr):
+    for r, q in zip(system.roots, system.orders or (1,) * nr, strict=True):
         for _ in range(q - 1):
             r = tape.directional(r, seeds0)
         lowered.append(r)
     rates = [tape.directional(r, seeds) for r in lowered]
     b = [tape.directional(r, seeds0) for r in lowered]
-    A = []
+    a_mat = []
     for a in u:
-        slope = {s.name: tape.from_sympy(sp.diff(e, a)) for s, e in zip(x, f)}
-        A.append([tape.directional(r, slope) for r in lowered])
+        slope = {s.name: tape.from_sympy(sp.diff(e, a)) for s, e in zip(x, f, strict=True)}
+        a_mat.append([tape.directional(r, slope) for r in lowered])
 
     # sum_k mu_k h_k^(q_k): one scalar, so its gradient is one reverse pass.
     total = tape.zero
     for k, rate in enumerate(rates):
         total = tape.add(total, tape.mul(tape.input(f"mu_root_{k}"), rate))
-    Lx = tape.gradient(total, xn)
-    Lxx = {}
+    lx = tape.gradient(total, xn)
+    lxx = {}
     for i in range(n):
         for j in range(i, n):
-            Lxx[i, j] = tape.diff(Lx[i], xn[j])
-    Lxu = [[tape.diff(Lx[i], a) for a in un] for i in range(n)]
-    Gx = [tape.gradient(rate, xn) for rate in rates]
+            lxx[i, j] = tape.diff(lx[i], xn[j])
+    lxu = [[tape.diff(lx[i], a) for a in un] for i in range(n)]
+    gx = [tape.gradient(rate, xn) for rate in rates]
     # Their parameters' parts (riding_dfdp): (L_x)_p, (L_u)_p and the rates' own.
     pn = [s.name for s in qs]
-    Lu = [tape.diff(total, a) for a in un]
-    Lxp = [[tape.diff(Lx[i], q) for q in pn] for i in range(n)]
-    Lup = [[tape.diff(Lu[i], q) for q in pn] for i in range(m)]
-    Gp = [[tape.diff(rate, q) for q in pn] for rate in rates]
+    lu = [tape.diff(total, a) for a in un]
+    lxp = [[tape.diff(lx[i], q) for q in pn] for i in range(n)]
+    lup = [[tape.diff(lu[i], q) for q in pn] for i in range(m)]
+    gp = [[tape.diff(rate, q) for q in pn] for rate in rates]
 
     args = ("double t, const double* z, const double* p, const double* u, const double* mu, "
             "double* restrict o")
     parts = [
-        _tape_function(tape, f"{P}r_limits", args,
-                       [(f"o[{k * m + j}]", A[j][k]) for k in range(nr) for j in range(m)]
+        _tape_function(tape, f"{p}r_limits", args,
+                       [(f"o[{k * m + j}]", a_mat[j][k]) for k in range(nr) for j in range(m)]
                        + [(f"o[{nr * m + k}]", b[k]) for k in range(nr)],
                        names, zero=[("o", nr * m + nr)]),
-        _tape_function(tape, f"{P}r_lagrangian_x", args,
-                       [(f"o[{i}]", Lx[i]) for i in range(n)], names, zero=[("o", n)]),
-        _tape_function(tape, f"{P}r_rate_grad", args,
-                       [(f"o[{k * n + i}]", Gx[k][i]) for k in range(nr) for i in range(n)],
+        _tape_function(tape, f"{p}r_lagrangian_x", args,
+                       [(f"o[{i}]", lx[i]) for i in range(n)], names, zero=[("o", n)]),
+        _tape_function(tape, f"{p}r_rate_grad", args,
+                       [(f"o[{k * n + i}]", gx[k][i]) for k in range(nr) for i in range(n)],
                        names, zero=[("o", nr * n)]),
-        _tape_function(tape, f"{P}r_lagrangian_p", args,
-                       [(f"o[{i * NQ + j}]", Lxp[i][j]) for i in range(n) for j in range(NQ)]
-                       + [(f"o[{(n + i) * NQ + j}]", Lup[i][j]) for i in range(m)
-                          for j in range(NQ)],
-                       names, zero=[("o", (n + m) * NQ)]),
-        _tape_function(tape, f"{P}r_rate_p", args,
-                       [(f"o[{k * NQ + j}]", Gp[k][j]) for k in range(nr) for j in range(NQ)],
-                       names, zero=[("o", nr * NQ)]),
-        _tape_function(tape, f"{P}r_lagrangian_hess", args,
-                       [(f"o[{i * n + j}]", s) for (i, j), s in Lxx.items()]
-                       + [(f"o[{j * n + i}]", s) for (i, j), s in Lxx.items() if i != j]
-                       + [(f"o[{n * n + i * m + j}]", Lxu[i][j]) for i in range(n)
+        _tape_function(tape, f"{p}r_lagrangian_p", args,
+                       [(f"o[{i * nq + j}]", lxp[i][j]) for i in range(n) for j in range(nq)]
+                       + [(f"o[{(n + i) * nq + j}]", lup[i][j]) for i in range(m)
+                          for j in range(nq)],
+                       names, zero=[("o", (n + m) * nq)]),
+        _tape_function(tape, f"{p}r_rate_p", args,
+                       [(f"o[{k * nq + j}]", gp[k][j]) for k in range(nr) for j in range(nq)],
+                       names, zero=[("o", nr * nq)]),
+        _tape_function(tape, f"{p}r_lagrangian_hess", args,
+                       [(f"o[{i * n + j}]", s) for (i, j), s in lxx.items()]
+                       + [(f"o[{j * n + i}]", s) for (i, j), s in lxx.items() if i != j]
+                       + [(f"o[{n * n + i * m + j}]", lxu[i][j]) for i in range(n)
                           for j in range(m)],
                        names, zero=[("o", n * n + n * m)]),
     ]
     # Lemma SP2: a set's riding needs only its own roots' rows and gradients (mu_k = 0
     # off the set). Each root gets its own functions; a set uses them where the tape says
     # its roots' parts are cheaper than the whole (the roots share the arm's recursion).
-    lim_steps = [len(tape.reachable([A[j][k] for j in range(m)] + [b[k]])) for k in range(nr)]
-    grad_steps = [len(tape.reachable(Gx[k])) for k in range(nr)]
-    lim_all = len(tape.reachable([A[j][k] for k in range(nr) for j in range(m)] + b))
-    lx_all = len(tape.reachable(Lx))
-    gx_all = len(tape.reachable([g for row in Gx for g in row]))
+    lim_steps = [len(tape.reachable([a_mat[j][k] for j in range(m)] + [b[k]])) for k in range(nr)]
+    grad_steps = [len(tape.reachable(gx[k])) for k in range(nr)]
+    lim_all = len(tape.reachable([a_mat[j][k] for k in range(nr) for j in range(m)] + b))
+    lx_all = len(tape.reachable(lx))
+    gx_all = len(tape.reachable([g for row in gx for g in row]))
     for k in range(nr):
-        parts.append(_tape_function(tape, f"{P}r_limits_root{k}", args,
-                                    [(f"o[{k * m + j}]", A[j][k]) for j in range(m)]
+        parts.append(_tape_function(tape, f"{p}r_limits_root{k}", args,
+                                    [(f"o[{k * m + j}]", a_mat[j][k]) for j in range(m)]
                                     + [(f"o[{nr * m + k}]", b[k])], names))
-        parts.append(_tape_function(tape, f"{P}r_grad_root{k}", args,
-                                    [(f"o[{k * n + i}]", Gx[k][i]) for i in range(n)], names))
+        parts.append(_tape_function(tape, f"{p}r_grad_root{k}", args,
+                                    [(f"o[{k * n + i}]", gx[k][i]) for i in range(n)], names))
 
     # -- the sets ---------------------------------------------------------------
     sets = [(c,) for c in range(nc)] + [idx for idx, _ in pmp.boundary_sets]
@@ -233,65 +257,65 @@ def riding_kernels(pmp, P, make_function, mapping):
     dim = m + mset + (m if bounded else 0)
     # Lemma KD: with d2H/du2 diagonal, the riding system is solved by eliminating the
     # free controls (an s x s system for the multipliers) instead of a dense LU.
-    diagonal = m > 0 and all(sp.simplify(sp.diff(H, a, b)) == 0
+    diagonal = m > 0 and all(sp.simplify(sp.diff(h, a, b)) == 0
                              for i, a in enumerate(u) for b in u[i + 1:])
 
-    def roots_of(s):
+    def roots_of(s: Sequence[int]) -> list[int]:
         return sorted({system.root_of[c] for c in s})
 
-    def local(s, steps, whole):
+    def local(s: Sequence[int], steps: Sequence[int], whole: int) -> int:
         return int(sum(steps[k] for k in roots_of(s)) < 0.8 * whole)
 
     local_lim = ", ".join(str(local(s, lim_steps, lim_all)) for s in sets)
     local_lx = ", ".join(str(local(s, grad_steps, lx_all)) for s in sets)
     local_gx = ", ".join(str(local(s, grad_steps, gx_all)) for s in sets)
-    lim_fns = ", ".join(f"{P}r_limits_root{k}" for k in range(nr))
-    grad_fns = ", ".join(f"{P}r_grad_root{k}" for k in range(nr))
+    lim_fns = ", ".join(f"{p}r_limits_root{k}" for k in range(nr))
+    grad_fns = ", ".join(f"{p}r_grad_root{k}" for k in range(nr))
 
     text = f"""
-static const signed char {P}r_set[{len(sets)}][{mset}] = {{
+static const signed char {p}r_set[{len(sets)}][{mset}] = {{
     {table}
 }};
-static const signed char {P}r_size[{len(sets)}] = {{{sizes}}};
-static const signed char {P}r_root[{nc}] = {{{roots}}};
-static const double {P}r_sign[{nc}] = {{{signs}}};
+static const signed char {p}r_size[{len(sets)}] = {{{sizes}}};
+static const signed char {p}r_root[{nc}] = {{{roots}}};
+static const double {p}r_sign[{nc}] = {{{signs}}};
 
 /* Lemma SP2: per set, whether its rows, its Lx and its gradients come from its own roots'
    functions (1) or from the whole (0), by the tape's count of steps. */
-static const signed char {P}r_local_lim[{len(sets)}] = {{{local_lim}}};
-static const signed char {P}r_local_lx[{len(sets)}] = {{{local_lx}}};
-static const signed char {P}r_local_gx[{len(sets)}] = {{{local_gx}}};
-typedef void (*{P}r_part_fn)(double, const double*, const double*, const double*, const double*,
+static const signed char {p}r_local_lim[{len(sets)}] = {{{local_lim}}};
+static const signed char {p}r_local_lx[{len(sets)}] = {{{local_lx}}};
+static const signed char {p}r_local_gx[{len(sets)}] = {{{local_gx}}};
+typedef void (*{p}r_part_fn)(double, const double*, const double*, const double*, const double*,
                             double* restrict);
-static const {P}r_part_fn {P}r_lim_fn[{nr}] = {{{lim_fns}}};
-static const {P}r_part_fn {P}r_grad_fn[{nr}] = {{{grad_fns}}};
+static const {p}r_part_fn {p}r_lim_fn[{nr}] = {{{lim_fns}}};
+static const {p}r_part_fn {p}r_grad_fn[{nr}] = {{{grad_fns}}};
 
 /* The limits' rows (A, b) of set id: those of its roots, or every root's. */
-static void {P}r_limits_of(int id, double t, const double* z, const double* p, double* limits) {{
-    if (!{P}r_local_lim[id]) {{ {P}r_limits(t, z, p, 0, 0, limits); return; }}
-    for (int i = 0; i < {P}r_size[id]; ++i)
-        {P}r_lim_fn[{P}r_root[{P}r_set[id][i]]](t, z, p, 0, 0, limits);
+static void {p}r_limits_of(int id, double t, const double* z, const double* p, double* limits) {{
+    if (!{p}r_local_lim[id]) {{ {p}r_limits(t, z, p, 0, 0, limits); return; }}
+    for (int i = 0; i < {p}r_size[id]; ++i)
+        {p}r_lim_fn[{p}r_root[{p}r_set[id][i]]](t, z, p, 0, 0, limits);
 }}
 
 /* The gradients of the rates of set id's roots (rows root * n of Gx; others unset). */
-static void {P}r_gx_of(int id, double t, const double* z, const double* p, const double* u,
+static void {p}r_gx_of(int id, double t, const double* z, const double* p, const double* u,
                        const double* mr, double* Gx) {{
-    if (!{P}r_local_gx[id]) {{ {P}r_rate_grad(t, z, p, u, mr, Gx); return; }}
-    for (int i = 0; i < {P}r_size[id]; ++i)
-        {P}r_grad_fn[{P}r_root[{P}r_set[id][i]]](t, z, p, u, mr, Gx);
+    if (!{p}r_local_gx[id]) {{ {p}r_rate_grad(t, z, p, u, mr, Gx); return; }}
+    for (int i = 0; i < {p}r_size[id]; ++i)
+        {p}r_grad_fn[{p}r_root[{p}r_set[id][i]]](t, z, p, u, mr, Gx);
 }}
 
 /* Lx = grad_x sum_k mu_k g_k^(q_k): from set id's roots' gradients (Gx, if computed),
    or by the whole tape's reverse pass. */
-static void {P}r_lx_of(int id, double t, const double* z, const double* p, const double* u,
+static void {p}r_lx_of(int id, double t, const double* z, const double* p, const double* u,
                        const double* mr, double* Lx, double* Gx, int have_gx) {{
-    if (!{P}r_local_lx[id]) {{ {P}r_lagrangian_x(t, z, p, u, mr, Lx); return; }}
+    if (!{p}r_local_lx[id]) {{ {p}r_lagrangian_x(t, z, p, u, mr, Lx); return; }}
     if (!have_gx)
-        for (int i = 0; i < {P}r_size[id]; ++i)
-            {P}r_grad_fn[{P}r_root[{P}r_set[id][i]]](t, z, p, u, mr, Gx);
+        for (int i = 0; i < {p}r_size[id]; ++i)
+            {p}r_grad_fn[{p}r_root[{p}r_set[id][i]]](t, z, p, u, mr, Gx);
     for (int i = 0; i < {n}; ++i) Lx[i] = 0.0;
-    for (int q = 0; q < {P}r_size[id]; ++q) {{
-        const int k = {P}r_root[{P}r_set[id][q]];
+    for (int q = 0; q < {p}r_size[id]; ++q) {{
+        const int k = {p}r_root[{p}r_set[id][q]];
         for (int i = 0; i < {n}; ++i) Lx[i] += mr[k] * Gx[k * {n} + i];
     }}
 }}
@@ -304,7 +328,7 @@ static void {P}r_lx_of(int id, double t, const double* z, const double* p, const
    in the same order (u, mu, nu), as the dense system. The factors are kept in K:
    R's diagonal (m), the signed rows (s x m) and S's LU (s x s); in piv: which controls
    are held (m), then S's pivots (s). */
-static void {P}r_kd_solve(const double* K, int d, const int* piv, double* v) {{
+static void {p}r_kd_solve(const double* K, int d, const int* piv, double* v) {{
     int nh = 0;
     for (int i = 0; i < {m}; ++i) if (piv[i]) ++nh;
     const int s = d - {m} - nh;
@@ -344,10 +368,10 @@ static void {P}r_kd_solve(const double* K, int d, const int* piv, double* v) {{
 }}
 
 /* One system: the limits of the set, and the controls held at bounds (held[i] = -1, +1). */
-static int {P}r_system_kd(int id, const double* R, const double* limits, const double* c0,
+static int {p}r_system_kd(int id, const double* R, const double* limits, const double* c0,
                        const double* lo, const double* hi, const int* held, double* K, int* piv,
                        double* v, int* dout) {{
-    const int s = {P}r_size[id];
+    const int s = {p}r_size[id];
     int d = {m} + s;
     for (int i = 0; i < {m}; ++i) if (held[i]) ++d;
     if (d > {dim}) return 4;
@@ -362,9 +386,9 @@ static int {P}r_system_kd(int id, const double* R, const double* limits, const d
         v[i] = -c0[i];
     }}
     for (int i = 0; i < s; ++i) {{
-        const int c = {P}r_set[id][i];
-        const int k = {P}r_root[c];
-        const double sign = {P}r_sign[c];
+        const int c = {p}r_set[id][i];
+        const int k = {p}r_root[c];
+        const double sign = {p}r_sign[c];
         for (int j = 0; j < {m}; ++j) {{
             a[i * {m} + j] = sign * limits[k * {m} + j];
         }}
@@ -404,12 +428,12 @@ static int {P}r_system_kd(int id, const double* R, const double* limits, const d
         }}
     }}
     *dout = d;
-    {P}r_kd_solve(K, d, piv, v);
+    {p}r_kd_solve(K, d, piv, v);
     return 0;
 }}
 #endif
 /* Dense LU with partial pivoting; K has d rows of stride {dim}. */
-static int {P}r_lu(double* K, int d, int* piv) {{
+static int {p}r_lu(double* K, int d, int* piv) {{
     double largest = 0.0;
     for (int i = 0; i < d * {dim}; ++i) if (fabs(K[i]) > largest) largest = fabs(K[i]);
     for (int c = 0; c < d; ++c) {{
@@ -433,7 +457,7 @@ static int {P}r_lu(double* K, int d, int* piv) {{
     return 0;
 }}
 
-static void {P}r_lu_solve(const double* K, int d, const int* piv, double* v) {{
+static void {p}r_lu_solve(const double* K, int d, const int* piv, double* v) {{
     for (int c = 0; c < d; ++c) {{
         double s = v[piv[c]];
         v[piv[c]] = v[c];
@@ -447,10 +471,10 @@ static void {P}r_lu_solve(const double* K, int d, const int* piv, double* v) {{
 }}
 
 /* One system: the limits of the set, and the controls held at bounds (held[i] = -1, +1). */
-static int {P}r_system_dense(int id, const double* R, const double* limits, const double* c0,
+static int {p}r_system_dense(int id, const double* R, const double* limits, const double* c0,
                        const double* lo, const double* hi, const int* held, double* K, int* piv,
                        double* v, int* dout) {{
-    const int s = {P}r_size[id];
+    const int s = {p}r_size[id];
     int d = {m} + s;
     for (int i = 0; i < {m}; ++i) if (held[i]) ++d;
     if (d > {dim}) return 4;
@@ -460,9 +484,9 @@ static int {P}r_system_dense(int id, const double* R, const double* limits, cons
         v[i] = -c0[i];
     }}
     for (int i = 0; i < s; ++i) {{
-        const int c = {P}r_set[id][i];
-        const int k = {P}r_root[c];
-        const double sign = {P}r_sign[c];
+        const int c = {p}r_set[id][i];
+        const int k = {p}r_root[c];
+        const double sign = {p}r_sign[c];
         for (int j = 0; j < {m}; ++j) {{
             K[({m} + i) * {dim} + j] = sign * limits[k * {m} + j];
             K[j * {dim} + {m} + i] = sign * limits[k * {m} + j];
@@ -478,38 +502,38 @@ static int {P}r_system_dense(int id, const double* R, const double* limits, cons
         ++row;
     }}
     *dout = d;
-    int rc = {P}r_lu(K, d, piv);
+    int rc = {p}r_lu(K, d, piv);
     if (rc) return rc;
-    {P}r_lu_solve(K, d, piv, v);
+    {p}r_lu_solve(K, d, piv, v);
     return 0;
 }}
 
 /* Rule R86 (Lemma KD) for a set of one limit, where S is a scalar; a larger set keeps
    the dense LU, since S = A_F R_F^-1 A_F^T squares the conditioning of the limits' rows,
    which nearly dependent torque limits make poor. */
-static int {P}r_system(int id, const double* R, const double* limits, const double* c0,
+static int {p}r_system(int id, const double* R, const double* limits, const double* c0,
                        const double* lo, const double* hi, const int* held, double* K, int* piv,
                        double* v, int* dout) {{
 #if {int(diagonal)}
-    if ({P}r_size[id] == 1)
-        return {P}r_system_kd(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
+    if ({p}r_size[id] == 1)
+        return {p}r_system_kd(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
 #endif
-    return {P}r_system_dense(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
+    return {p}r_system_dense(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
 }}
 
 /* A further right-hand side of the system r_system factored for set id. */
-static void {P}r_solve_set(int id, const double* K, int d, const int* piv, double* v) {{
+static void {p}r_solve_set(int id, const double* K, int d, const int* piv, double* v) {{
 #if {int(diagonal)}
-    if ({P}r_size[id] == 1) {{ {P}r_kd_solve(K, d, piv, v); return; }}
+    if ({p}r_size[id] == 1) {{ {p}r_kd_solve(K, d, piv, v); return; }}
 #endif
-    {P}r_lu_solve(K, d, piv, v);
+    {p}r_lu_solve(K, d, piv, v);
 }}
 
 /* Whether the solution of a system is the one: controls within bounds, and multipliers
    of the bounds with the right signs. If not, which and to say what to change next. */
-static int {P}r_check(int id, const double* v, const double* lo, const double* hi,
+static int {p}r_check(int id, const double* v, const double* lo, const double* hi,
                       const int* held, int* which, int* to) {{
-    const int s = {P}r_size[id];
+    const int s = {p}r_size[id];
     double worst = 0.0;
     *which = -1;
     int row = {m} + s;
@@ -538,42 +562,42 @@ static int {P}r_check(int id, const double* v, const double* lo, const double* h
 /* The last held set found per set of limits, as a warm start: a small direct-mapped
    cache (per thread), so its size does not grow with the number of sets. A slot holds
    one set's (id + 1, held set); another set mapping to it only costs a cold start. */
-#define {P}R_WARM_SLOTS {WARM_SLOTS}
-static _Thread_local int {P}r_warm[{P}R_WARM_SLOTS][{max(m, 1)}];
-static _Thread_local int {P}r_warm_id[{P}R_WARM_SLOTS];
+#define {p}R_WARM_SLOTS {WARM_SLOTS}
+static _Thread_local int {p}r_warm[{p}R_WARM_SLOTS][{max(m, 1)}];
+static _Thread_local int {p}r_warm_id[{p}R_WARM_SLOTS];
 /* A held set fixed by the integrator between held-set events (boundary_held_fix): the
    riding law is then one linear system, smooth in z, with no search. */
-static _Thread_local int {P}r_fixed_on = 0;
-static _Thread_local int {P}r_fixed[{max(m, 1)}];
+static _Thread_local int {p}r_fixed_on = 0;
+static _Thread_local int {p}r_fixed[{max(m, 1)}];
 
-static int {P}r_solve(int id, double t, const double* z, const double* p, double* u, double* ms,
+static int {p}r_solve(int id, double t, const double* z, const double* p, double* u, double* ms,
                       double* mr, double* K, int* piv, double* c0, int* dout) {{
     if (id < 0 || id >= {len(sets)}) return 3;
-    const int s = {P}r_size[id];
+    const int s = {p}r_size[id];
     double R[{m * m}], limits[{nr * m + nr}], v[{dim}], lo[{m}], hi[{m}];
     int held[{m}], rc = 0, solved = 0;
-    {P}r_quadratic(t, z, p, R, c0);
-    {P}r_limits_of(id, t, z, p, limits);
-    {P}control_bounds(t, z, p, lo, hi);
+    {p}r_quadratic(t, z, p, R, c0);
+    {p}r_limits_of(id, t, z, p, limits);
+    {p}control_bounds(t, z, p, lo, hi);
     /* The program is strictly convex, so its solution is unique and does not depend on
        where the active-set search starts. Along an integration the held set rarely
        changes between calls, so the search starts from the last one found for this set
        of limits (per thread), and from nothing held if that does not converge. */
-    if ({P}r_fixed_on) {{
-        for (int i = 0; i < {m}; ++i) held[i] = {P}r_fixed[i];
-        rc = {P}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
+    if ({p}r_fixed_on) {{
+        for (int i = 0; i < {m}; ++i) held[i] = {p}r_fixed[i];
+        rc = {p}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
         if (rc) return rc;
         solved = 1;
     }}
     for (int start = 0; start < 2 && !solved; ++start) {{
-        if (start == 0 && {P}r_warm_id[id % {P}R_WARM_SLOTS] != id + 1) continue;
-        for (int i = 0; i < {m}; ++i) held[i] = start == 0 ? {P}r_warm[id % {P}R_WARM_SLOTS][i] : 0;
+        if (start == 0 && {p}r_warm_id[id % {p}R_WARM_SLOTS] != id + 1) continue;
+        for (int i = 0; i < {m}; ++i) held[i] = start == 0 ? {p}r_warm[id % {p}R_WARM_SLOTS][i] : 0;
         rc = 0;
         for (int iter = 0; iter < {4 * m + 8} && !solved; ++iter) {{
             int which, to;
-            rc = {P}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
+            rc = {p}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout);
             if (rc) break;
-            if ({P}r_check(id, v, lo, hi, held, &which, &to)) solved = 1;
+            if ({p}r_check(id, v, lo, hi, held, &which, &to)) solved = 1;
             else held[which] = to;
         }}
     }}
@@ -583,8 +607,8 @@ static int {P}r_solve(int id, double t, const double* z, const double* p, double
         for (int code = 0; code < pow3 && !solved; ++code) {{
             int c_ = code, which, to;
             for (int i = 0; i < {m}; ++i) {{ held[i] = c_ % 3 - 1; c_ /= 3; }}
-            if ({P}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout)) continue;
-            if ({P}r_check(id, v, lo, hi, held, &which, &to)) solved = 1;
+            if ({p}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout)) continue;
+            if ({p}r_check(id, v, lo, hi, held, &which, &to)) solved = 1;
         }}
         if (!solved && s == 1) {{
             /* Rule R14: on the edge of the holdable set, up to rounding (Lemma I), the only
@@ -592,8 +616,8 @@ static int {P}r_solve(int id, double t, const double* z, const double* p, double
                so mu is not fixed by the equations (Lemma B fails). It is fixed by continuity
                from the holdable side, where the control with the largest |a_k| is the last
                still interior: its own equation gives mu. */
-            const int c = {P}r_set[id][0];
-            const int kr = {P}r_root[c];
+            const int c = {p}r_set[id][0];
+            const int kr = {p}r_root[c];
             double base = limits[{nr * m} + kr], reach = 0.0, amax = 0.0;
             int best = 0;
             for (int i = 0; i < {m}; ++i) {{
@@ -609,18 +633,18 @@ static int {P}r_solve(int id, double t, const double* z, const double* p, double
                     const double ai = limits[kr * {m} + i];
                     held[i] = (i == best) ? 0 : ((ai * base > 0.0) ? -1 : (ai * base < 0.0 ? 1 : 0));
                 }}
-                if (!{P}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout)) solved = 1;
+                if (!{p}r_system(id, R, limits, c0, lo, hi, held, K, piv, v, dout)) solved = 1;
             }}
         }}
         if (!solved) return 4;     /* these limits cannot be ridden within the bounds */
     }}
-    for (int i = 0; i < {m}; ++i) {{ u[i] = v[i]; {P}r_warm[id % {P}R_WARM_SLOTS][i] = held[i]; }}
-    {P}r_warm_id[id % {P}R_WARM_SLOTS] = id + 1;
+    for (int i = 0; i < {m}; ++i) {{ u[i] = v[i]; {p}r_warm[id % {p}R_WARM_SLOTS][i] = held[i]; }}
+    {p}r_warm_id[id % {p}R_WARM_SLOTS] = id + 1;
     for (int k = 0; k < {nr}; ++k) mr[k] = 0.0;
     for (int i = 0; i < s; ++i) {{
-        const int c = {P}r_set[id][i];
+        const int c = {p}r_set[id][i];
         ms[i] = v[{m} + i];
-        mr[{P}r_root[c]] += {P}r_sign[c] * v[{m} + i];
+        mr[{p}r_root[c]] += {p}r_sign[c] * v[{m} + i];
     }}
     return 0;
 }}
@@ -633,43 +657,43 @@ static int {P}r_solve(int id, double t, const double* z, const double* p, double
    kink (the flow is continuous through it: no jump in z or the STM). Each guard is
    offset by a little more than the active-set check's own tolerance, so the set the
    full solve accepts starts every guard positive. */
-int {P}boundary_held_start(int c, double t, const double* z, const double* p, int* held) {{
+int {p}boundary_held_start(int c, double t, const double* z, const double* p, int* held) {{
     double u[{m}], ms[{mset}], mr[{max(nr, 1)}], K[{dim * dim}], c0[{m}];
     int piv[{dim}], d;
-    const int saved = {P}r_fixed_on;
-    {P}r_fixed_on = 0;
-    int rc = {P}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
-    {P}r_fixed_on = saved;
+    const int saved = {p}r_fixed_on;
+    {p}r_fixed_on = 0;
+    int rc = {p}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
+    {p}r_fixed_on = saved;
     if (rc) return rc;
-    for (int i = 0; i < {m}; ++i) held[i] = {P}r_warm[c % {P}R_WARM_SLOTS][i];
+    for (int i = 0; i < {m}; ++i) held[i] = {p}r_warm[c % {p}R_WARM_SLOTS][i];
     return 0;
 }}
 
-int {P}boundary_held_fix(int c, const int* held) {{
+int {p}boundary_held_fix(int c, const int* held) {{
     (void)c;
-    if (held == 0) {{ {P}r_fixed_on = 0; return 0; }}
-    for (int i = 0; i < {m}; ++i) {P}r_fixed[i] = held[i];
-    {P}r_fixed_on = 1;
+    if (held == 0) {{ {p}r_fixed_on = 0; return 0; }}
+    for (int i = 0; i < {m}; ++i) {p}r_fixed[i] = held[i];
+    {p}r_fixed_on = 1;
     return 0;
 }}
 
-int {P}boundary_held_guards(int c, double t, const double* z, const double* p, double* g) {{
+int {p}boundary_held_guards(int c, double t, const double* z, const double* p, double* g) {{
     if (c < 0 || c >= {len(sets)}) return 3;
-    const int s = {P}r_size[c];
+    const int s = {p}r_size[c];
     double R[{m * m}], limits[{nr * m + nr}], v[{dim}], lo[{m}], hi[{m}], K[{dim * dim}], c0[{m}];
     int piv[{dim}], d;
-    {P}r_quadratic(t, z, p, R, c0);
-    {P}r_limits_of(c, t, z, p, limits);
-    {P}control_bounds(t, z, p, lo, hi);
-    int rc = {P}r_system(c, R, limits, c0, lo, hi, {P}r_fixed, K, piv, v, &d);
+    {p}r_quadratic(t, z, p, R, c0);
+    {p}r_limits_of(c, t, z, p, limits);
+    {p}control_bounds(t, z, p, lo, hi);
+    int rc = {p}r_system(c, R, limits, c0, lo, hi, {p}r_fixed, K, piv, v, &d);
     if (rc) return rc;
     int row = {m} + s;
     for (int i = 0; i < {m}; ++i) {{
-        if (!{P}r_fixed[i]) {{
+        if (!{p}r_fixed[i]) {{
             const double up = hi[i] - v[i], down = v[i] - lo[i];
             g[i] = (up < down ? up : down) + 1e-11 * (1.0 + fabs(v[i]));
         }} else {{
-            g[i] = ({P}r_fixed[i] > 0 ? v[row] : -v[row]) + 1e-11 * (1.0 + fabs(v[row]));
+            g[i] = ({p}r_fixed[i] > 0 ? v[row] : -v[row]) + 1e-11 * (1.0 + fabs(v[row]));
             ++row;
         }}
     }}
@@ -679,49 +703,49 @@ int {P}boundary_held_guards(int c, double t, const double* z, const double* p, d
 /* The held set just past guard k's root: the search starts from the fixed set with
    control k flipped (freed, or held at the bound it reached), and must end on a set
    other than the fixed one. It becomes the fixed set. */
-int {P}boundary_held_flip(int c, double t, const double* z, const double* p, int k, int* held) {{
+int {p}boundary_held_flip(int c, double t, const double* z, const double* p, int k, int* held) {{
     if (c < 0 || c >= {len(sets)} || k < 0 || k >= {m}) return 3;
     double lo[{m}], hi[{m}], u[{m}], ms[{mset}], mr[{max(nr, 1)}], K[{dim * dim}], c0[{m}];
     int piv[{dim}], d, old[{m}];
-    for (int i = 0; i < {m}; ++i) old[i] = {P}r_fixed[i];
-    {P}control_bounds(t, z, p, lo, hi);
+    for (int i = 0; i < {m}; ++i) old[i] = {p}r_fixed[i];
+    {p}control_bounds(t, z, p, lo, hi);
     int start[{m}];
     for (int i = 0; i < {m}; ++i) start[i] = old[i];
     if (start[k]) start[k] = 0;
     else {{
         double R[{m * m}], limits[{nr * m + nr}], v[{dim}];
-        {P}r_quadratic(t, z, p, R, c0);
-        {P}r_limits_of(c, t, z, p, limits);
-        int rc = {P}r_system(c, R, limits, c0, lo, hi, old, K, piv, v, &d);
+        {p}r_quadratic(t, z, p, R, c0);
+        {p}r_limits_of(c, t, z, p, limits);
+        int rc = {p}r_system(c, R, limits, c0, lo, hi, old, K, piv, v, &d);
         if (rc) return rc;
         start[k] = (hi[k] - v[k] < v[k] - lo[k]) ? 1 : -1;
     }}
-    for (int i = 0; i < {m}; ++i) {P}r_warm[c % {P}R_WARM_SLOTS][i] = start[i];
-    {P}r_warm_id[c % {P}R_WARM_SLOTS] = c + 1;
-    {P}r_fixed_on = 0;
-    int rc = {P}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
+    for (int i = 0; i < {m}; ++i) {p}r_warm[c % {p}R_WARM_SLOTS][i] = start[i];
+    {p}r_warm_id[c % {p}R_WARM_SLOTS] = c + 1;
+    {p}r_fixed_on = 0;
+    int rc = {p}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
     if (rc) return rc;
     int same = 1;
     for (int i = 0; i < {m}; ++i) {{
-        held[i] = {P}r_warm[c % {P}R_WARM_SLOTS][i];
+        held[i] = {p}r_warm[c % {p}R_WARM_SLOTS][i];
         if (held[i] != old[i]) same = 0;
     }}
     if (same) return 5;              /* no change: the caller integrates without events */
-    for (int i = 0; i < {m}; ++i) {P}r_fixed[i] = held[i];
-    {P}r_fixed_on = 1;
+    for (int i = 0; i < {m}; ++i) {p}r_fixed[i] = held[i];
+    {p}r_fixed_on = 1;
     return 0;
 }}
 
-#define {P}R_LOCALS \\
+#define {p}R_LOCALS \\
     double u[{m}], ms[{mset}], mr[{max(nr, 1)}], K[{dim * dim}], c0[{m}]; int piv[{dim}], d; \\
-    int rc = {P}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d); \\
+    int rc = {p}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d); \\
     if (rc) return rc
 
-int {P}riding_rhs(int c, double t, const double* z, const double* p, double* dz) {{
-    {P}R_LOCALS;
+int {p}riding_rhs(int c, double t, const double* z, const double* p, double* dz) {{
+    {p}R_LOCALS;
     double Hx[{n}], Lx[{n}], G[{nr * n}];
-    {P}r_flow(t, z, p, u, dz, Hx);
-    {P}r_lx_of(c, t, z, p, u, mr, Lx, G, 0);
+    {p}r_flow(t, z, p, u, dz, Hx);
+    {p}r_lx_of(c, t, z, p, u, mr, Lx, G, 0);
     for (int i = 0; i < {n}; ++i) dz[{n} + i] = -Hx[i] - Lx[i];
     return 0;
 }}
@@ -729,11 +753,11 @@ int {P}riding_rhs(int c, double t, const double* z, const double* p, double* dz)
 /* dy/dz, y = (u, ms), as a {dim} x {nz} array, from the system already factored.
    Lemma SP: a column whose right-hand side is zero (a costate that does not enter the
    law, a row of Fu that is zero) has dy/dz_j = 0; it is not solved, and zero[j] says so. */
-static int {P}r_sensitivity(int c, double t, const double* z, const double* p, const double* u,
+static int {p}r_sensitivity(int c, double t, const double* z, const double* p, const double* u,
                             const double* mr, const double* K, const int* piv, int d, double* D,
                             const double* Fu, const double* Hxu, const double* Lxu, double* Gx,
                             unsigned char* zero) {{
-    const int s = {P}r_size[c];
+    const int s = {p}r_size[c];
     double v[{dim}];
     (void)t; (void)z; (void)p; (void)u; (void)mr;     /* Gx: the caller's (r_gx_of) */
     for (int j = 0; j < {nz}; ++j) {{
@@ -743,8 +767,8 @@ static int {P}r_sensitivity(int c, double t, const double* z, const double* p, c
             any |= v[i] != 0.0;
         }}
         for (int i = 0; i < s; ++i) {{
-            const int l = {P}r_set[c][i];
-            v[{m} + i] = j < {n} ? -{P}r_sign[l] * Gx[{P}r_root[l] * {n} + j] : 0.0;
+            const int l = {p}r_set[c][i];
+            v[{m} + i] = j < {n} ? -{p}r_sign[l] * Gx[{p}r_root[l] * {n} + j] : 0.0;
             any |= v[{m} + i] != 0.0;
         }}
         zero[j] = !any;
@@ -753,24 +777,24 @@ static int {P}r_sensitivity(int c, double t, const double* z, const double* p, c
             continue;
         }}
         for (int i = {m} + s; i < d; ++i) v[i] = 0.0;   /* a held control does not move */
-        {P}r_solve_set(c, K, d, piv, v);
+        {p}r_solve_set(c, K, d, piv, v);
         for (int i = 0; i < d; ++i) D[i * {nz} + j] = v[i];
     }}
     return 0;
 }}
 
-int {P}riding_jac(int c, double t, const double* z, const double* p, double* A) {{
-    {P}R_LOCALS;
+int {p}riding_jac(int c, double t, const double* z, const double* p, double* A) {{
+    {p}R_LOCALS;
     double Fx[{n * n}], Fu[{n * m}], Hxx[{n * n}], Hxu[{n * m}];
     double L2[{n * n + n * m}], Gx[{nr * n}], D[{dim * nz}];
     const double* Lxx = L2;
     const double* Lxu = L2 + {n * n};
-    const int s = {P}r_size[c];
-    {P}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
-    {P}r_lagrangian_hess(t, z, p, u, mr, L2);
-    {P}r_gx_of(c, t, z, p, u, mr, Gx);
+    const int s = {p}r_size[c];
+    {p}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
+    {p}r_lagrangian_hess(t, z, p, u, mr, L2);
+    {p}r_gx_of(c, t, z, p, u, mr, Gx);
     unsigned char zero[{nz}];
-    {P}r_sensitivity(c, t, z, p, u, mr, K, piv, d, D, Fu, Hxu, Lxu, Gx, zero);
+    {p}r_sensitivity(c, t, z, p, u, mr, K, piv, d, D, Fu, Hxu, Lxu, Gx, zero);
     for (int j = 0; j < {nz}; ++j) {{
         for (int i = 0; i < {n}; ++i) {{
             double a = j < {n} ? Fx[i * {n} + j] : 0.0;
@@ -785,8 +809,8 @@ int {P}riding_jac(int c, double t, const double* z, const double* p, double* A) 
                 b -= (Hxu[i * {m} + q] + Lxu[i * {m} + q]) * D[q * {nz} + j];
             }}
             for (int q = 0; q < s; ++q) {{
-                const int l = {P}r_set[c][q];
-                b -= {P}r_sign[l] * Gx[{P}r_root[l] * {n} + i] * D[({m} + q) * {nz} + j];
+                const int l = {p}r_set[c][q];
+                b -= {p}r_sign[l] * Gx[{p}r_root[l] * {n} + i] * D[({m} + q) * {nz} + j];
             }}
             A[i * {nz} + j] = a;
             A[({n} + i) * {nz} + j] = b;
@@ -797,22 +821,22 @@ int {P}riding_jac(int c, double t, const double* z, const double* p, double* A) 
 
 /* The right-hand side and its Jacobian from one riding solve (the STM right-hand side
    needs both at the same point). Same results as riding_rhs and riding_jac. */
-int {P}riding_rhs_jac(int c, double t, const double* z, const double* p, double* dz, double* A) {{
-    {P}R_LOCALS;
+int {p}riding_rhs_jac(int c, double t, const double* z, const double* p, double* dz, double* A) {{
+    {p}R_LOCALS;
     double Hx[{n}], Lx[{n}], Gx[{nr * n}];
-    {P}r_flow(t, z, p, u, dz, Hx);
-    {P}r_gx_of(c, t, z, p, u, mr, Gx);
-    {P}r_lx_of(c, t, z, p, u, mr, Lx, Gx, 1);
+    {p}r_flow(t, z, p, u, dz, Hx);
+    {p}r_gx_of(c, t, z, p, u, mr, Gx);
+    {p}r_lx_of(c, t, z, p, u, mr, Lx, Gx, 1);
     for (int i = 0; i < {n}; ++i) dz[{n} + i] = -Hx[i] - Lx[i];
     double Fx[{n * n}], Fu[{n * m}], Hxx[{n * n}], Hxu[{n * m}];
     double L2[{n * n + n * m}], D[{dim * nz}];
     const double* Lxx = L2;
     const double* Lxu = L2 + {n * n};
-    const int s = {P}r_size[c];
-    {P}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
-    {P}r_lagrangian_hess(t, z, p, u, mr, L2);
+    const int s = {p}r_size[c];
+    {p}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
+    {p}r_lagrangian_hess(t, z, p, u, mr, L2);
     unsigned char zero[{nz}];
-    {P}r_sensitivity(c, t, z, p, u, mr, K, piv, d, D, Fu, Hxu, Lxu, Gx, zero);
+    {p}r_sensitivity(c, t, z, p, u, mr, K, piv, d, D, Fu, Hxu, Lxu, Gx, zero);
     for (int j = 0; j < {nz}; ++j) {{
         for (int i = 0; i < {n}; ++i) {{
             double a = j < {n} ? Fx[i * {n} + j] : 0.0;
@@ -827,8 +851,8 @@ int {P}riding_rhs_jac(int c, double t, const double* z, const double* p, double*
                 b -= (Hxu[i * {m} + q] + Lxu[i * {m} + q]) * D[q * {nz} + j];
             }}
             for (int q = 0; q < s; ++q) {{
-                const int l = {P}r_set[c][q];
-                b -= {P}r_sign[l] * Gx[{P}r_root[l] * {n} + i] * D[({m} + q) * {nz} + j];
+                const int l = {p}r_set[c][q];
+                b -= {p}r_sign[l] * Gx[{p}r_root[l] * {n} + i] * D[({m} + q) * {nz} + j];
             }}
             A[i * {nz} + j] = a;
             A[({n} + i) * {nz} + j] = b;
@@ -837,71 +861,71 @@ int {P}riding_rhs_jac(int c, double t, const double* z, const double* p, double*
     return 0;
 }}
 
-/* dy/dq (Lemma RP), y = (u, ms, nu), q = (p, t): a {dim} x {NQ} array Y, the parameters'
+/* dy/dq (Lemma RP), y = (u, ms, nu), q = (p, t): a {dim} x {nq} array Y, the parameters'
    columns and then the time's. The riding law's sensitivity, from the system its solve
    already factored, one more right-hand side per column: K dy/dq = -dr/dq, with dr/dq =
    ((H_u + L_u)_q; sign (rate)_q; the held bounds' own). The solve's u, ms and mr are
    returned too. */
-static int {P}r_dydp(int c, double t, const double* z, const double* p, double* u, double* ms,
+static int {p}r_dydp(int c, double t, const double* z, const double* p, double* u, double* ms,
                      double* mr, double* Y) {{
     double K[{dim * dim}], c0[{m}], v[{dim}];
     int piv[{dim}], d;
-    int rc = {P}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
+    int rc = {p}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
     if (rc) return rc;
-    double Fp[{n * NQ}], Hxp[{n * NQ}], Hup[{m * NQ}], lop[{m * NQ}], hip[{m * NQ}];
-    double Hq[{NQ}], LP[{(n + m) * NQ}], Gp[{nr * NQ}];
-    const int s = {P}r_size[c];
-    const int* held = {P}r_warm[c % {P}R_WARM_SLOTS];
-    {P}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip, Hq);
-    {P}r_lagrangian_p(t, z, p, u, mr, LP);
-    {P}r_rate_p(t, z, p, u, mr, Gp);
-    for (int i = 0; i < {dim * NQ}; ++i) Y[i] = 0.0;
-    for (int j = 0; j < {NQ}; ++j) {{
-        for (int i = 0; i < {m}; ++i) v[i] = -(Hup[i * {NQ} + j] + LP[({n} + i) * {NQ} + j]);
+    double Fp[{n * nq}], Hxp[{n * nq}], Hup[{m * nq}], lop[{m * nq}], hip[{m * nq}];
+    double Hq[{nq}], LP[{(n + m) * nq}], Gp[{nr * nq}];
+    const int s = {p}r_size[c];
+    const int* held = {p}r_warm[c % {p}R_WARM_SLOTS];
+    {p}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip, Hq);
+    {p}r_lagrangian_p(t, z, p, u, mr, LP);
+    {p}r_rate_p(t, z, p, u, mr, Gp);
+    for (int i = 0; i < {dim * nq}; ++i) Y[i] = 0.0;
+    for (int j = 0; j < {nq}; ++j) {{
+        for (int i = 0; i < {m}; ++i) v[i] = -(Hup[i * {nq} + j] + LP[({n} + i) * {nq} + j]);
         for (int q = 0; q < s; ++q) {{
-            const int l = {P}r_set[c][q];
-            v[{m} + q] = -{P}r_sign[l] * Gp[{P}r_root[l] * {NQ} + j];
+            const int l = {p}r_set[c][q];
+            v[{m} + q] = -{p}r_sign[l] * Gp[{p}r_root[l] * {nq} + j];
         }}
         int row = {m} + s;
         for (int i = 0; i < {m}; ++i) {{
             if (!held[i]) continue;
-            v[row++] = held[i] > 0 ? hip[i * {NQ} + j] : lop[i * {NQ} + j];
+            v[row++] = held[i] > 0 ? hip[i * {nq} + j] : lop[i * {nq} + j];
         }}
-        {P}r_solve_set(c, K, d, piv, v);
-        for (int i = 0; i < d; ++i) Y[i * {NQ} + j] = v[i];
+        {p}r_solve_set(c, K, d, piv, v);
+        for (int i = 0; i < d; ++i) Y[i * {nq} + j] = v[i];
     }}
     return 0;
 }}
 
 /* Columns j0..j1 of dF_b/dq into out (stride `stride`): f_q + f_u u_q, and the costates'
    -((H_x + L_x)_q + (H_xu + L_xu) u_q + sum sign Gx ms_q). */
-static int {P}r_flow_q(int c, double t, const double* z, const double* p, int j0, int j1,
+static int {p}r_flow_q(int c, double t, const double* z, const double* p, int j0, int j1,
                        int stride, double* out) {{
-    double u[{m}], ms[{mset}], mr[{max(nr, 1)}], Y[{dim * NQ}];
-    int rc = {P}r_dydp(c, t, z, p, u, ms, mr, Y);
+    double u[{m}], ms[{mset}], mr[{max(nr, 1)}], Y[{dim * nq}];
+    int rc = {p}r_dydp(c, t, z, p, u, ms, mr, Y);
     if (rc) return rc;
     double Fx[{n * n}], Fu[{n * m}], Hxx[{n * n}], Hxu[{n * m}];
     double L2[{n * n + n * m}], Gx[{nr * n}];
-    double Fp[{n * NQ}], Hxp[{n * NQ}], Hup[{m * NQ}], lop[{m * NQ}], hip[{m * NQ}];
-    double Hq[{NQ}], LP[{(n + m) * NQ}];
+    double Fp[{n * nq}], Hxp[{n * nq}], Hup[{m * nq}], lop[{m * nq}], hip[{m * nq}];
+    double Hq[{nq}], LP[{(n + m) * nq}];
     const double* Lxu = L2 + {n * n};
-    const int s = {P}r_size[c];
-    {P}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
-    {P}r_lagrangian_hess(t, z, p, u, mr, L2);
-    {P}r_gx_of(c, t, z, p, u, mr, Gx);
-    {P}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip, Hq);
-    {P}r_lagrangian_p(t, z, p, u, mr, LP);
+    const int s = {p}r_size[c];
+    {p}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
+    {p}r_lagrangian_hess(t, z, p, u, mr, L2);
+    {p}r_gx_of(c, t, z, p, u, mr, Gx);
+    {p}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip, Hq);
+    {p}r_lagrangian_p(t, z, p, u, mr, LP);
     for (int j = j0; j < j1; ++j) {{
         for (int i = 0; i < {n}; ++i) {{
-            double a = Fp[i * {NQ} + j];
-            double b = -(Hxp[i * {NQ} + j] + LP[i * {NQ} + j]);
+            double a = Fp[i * {nq} + j];
+            double b = -(Hxp[i * {nq} + j] + LP[i * {nq} + j]);
             for (int q = 0; q < {m}; ++q) {{
-                a += Fu[i * {m} + q] * Y[q * {NQ} + j];
-                b -= (Hxu[i * {m} + q] + Lxu[i * {m} + q]) * Y[q * {NQ} + j];
+                a += Fu[i * {m} + q] * Y[q * {nq} + j];
+                b -= (Hxu[i * {m} + q] + Lxu[i * {m} + q]) * Y[q * {nq} + j];
             }}
             for (int q = 0; q < s; ++q) {{
-                const int l = {P}r_set[c][q];
-                b -= {P}r_sign[l] * Gx[{P}r_root[l] * {n} + i] * Y[({m} + q) * {NQ} + j];
+                const int l = {p}r_set[c][q];
+                b -= {p}r_sign[l] * Gx[{p}r_root[l] * {n} + i] * Y[({m} + q) * {nq} + j];
             }}
             out[i * stride + (j - j0)] = a;
             out[({n} + i) * stride + (j - j0)] = b;
@@ -912,109 +936,109 @@ static int {P}r_flow_q(int c, double t, const double* z, const double* p, int j0
 }}
 
 /* dF_b/dp (NZ x NP1). */
-int {P}riding_dfdp(int c, double t, const double* z, const double* p, double* B) {{
-    for (int i = 0; i < {nz * NP1}; ++i) B[i] = 0.0;
-    return {P}r_flow_q(c, t, z, p, 0, {NP}, {NP1}, B);
+int {p}riding_dfdp(int c, double t, const double* z, const double* p, double* B) {{
+    for (int i = 0; i < {nz * np1}; ++i) B[i] = 0.0;
+    return {p}r_flow_q(c, t, z, p, 0, {np}, {np1}, B);
 }}
 
 /* dF_b/dt at fixed z (NZ): the time's column. */
-int {P}riding_dfdt(int c, double t, const double* z, const double* p, double* Ft) {{
-    return {P}r_flow_q(c, t, z, p, {NP}, {NP} + 1, 1, Ft);
+int {p}riding_dfdt(int c, double t, const double* z, const double* p, double* Ft) {{
+    return {p}r_flow_q(c, t, z, p, {np}, {np} + 1, 1, Ft);
 }}
 
 /* dH_b/dp: H_p at the riding control, and H_u u_p (H_u = R u + c is not zero on the arc). */
-int {P}riding_hamiltonian_pgrad(int c, double t, const double* z, const double* p, double* Hp) {{
-    double u[{m}], ms[{mset}], mr[{max(nr, 1)}], Y[{dim * NQ}];
-    int rc = {P}r_dydp(c, t, z, p, u, ms, mr, Y);
+int {p}riding_hamiltonian_pgrad(int c, double t, const double* z, const double* p, double* Hp) {{
+    double u[{m}], ms[{mset}], mr[{max(nr, 1)}], Y[{dim * nq}];
+    int rc = {p}r_dydp(c, t, z, p, u, ms, mr, Y);
     if (rc) return rc;
-    double Fp[{n * NQ}], Hxp[{n * NQ}], Hup[{m * NQ}], lop[{m * NQ}], hip[{m * NQ}];
-    double Hq[{NQ}], R[{m * m}], c1[{m}], Huv[{m}];
-    {P}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip, Hq);
-    {P}r_quadratic(t, z, p, R, c1);
+    double Fp[{n * nq}], Hxp[{n * nq}], Hup[{m * nq}], lop[{m * nq}], hip[{m * nq}];
+    double Hq[{nq}], R[{m * m}], c1[{m}], Huv[{m}];
+    {p}r_pderivatives(t, z, p, u, Fp, Hxp, Hup, lop, hip, Hq);
+    {p}r_quadratic(t, z, p, R, c1);
     for (int i = 0; i < {m}; ++i) {{
         Huv[i] = c1[i];
         for (int j = 0; j < {m}; ++j) Huv[i] += R[i * {m} + j] * u[j];
     }}
-    for (int j = 0; j < {NP1}; ++j) Hp[j] = 0.0;
-    for (int j = 0; j < {NP}; ++j) {{
+    for (int j = 0; j < {np1}; ++j) Hp[j] = 0.0;
+    for (int j = 0; j < {np}; ++j) {{
         double g = Hq[j];
-        for (int i = 0; i < {m}; ++i) g += Huv[i] * Y[i * {NQ} + j];
+        for (int i = 0; i < {m}; ++i) g += Huv[i] * Y[i * {nq} + j];
         Hp[j] = g;
     }}
     return 0;
 }}
 
 /* dmu/dp of the set's multipliers (MSET x NP1): their rows of dy/dp. */
-int {P}riding_multiplier_pgrad(int c, double t, const double* z, const double* p, double* Mp) {{
-    double u[{m}], ms[{mset}], mr[{max(nr, 1)}], Y[{dim * NQ}];
-    int rc = {P}r_dydp(c, t, z, p, u, ms, mr, Y);
+int {p}riding_multiplier_pgrad(int c, double t, const double* z, const double* p, double* Mp) {{
+    double u[{m}], ms[{mset}], mr[{max(nr, 1)}], Y[{dim * nq}];
+    int rc = {p}r_dydp(c, t, z, p, u, ms, mr, Y);
     if (rc) return rc;
-    for (int i = 0; i < {mset * NP1}; ++i) Mp[i] = 0.0;
-    for (int i = 0; i < {P}r_size[c]; ++i)
-        for (int j = 0; j < {NP}; ++j) Mp[i * {NP1} + j] = Y[({m} + i) * {NQ} + j];
+    for (int i = 0; i < {mset * np1}; ++i) Mp[i] = 0.0;
+    for (int i = 0; i < {p}r_size[c]; ++i)
+        for (int j = 0; j < {np}; ++j) Mp[i * {np1} + j] = Y[({m} + i) * {nq} + j];
     return 0;
 }}
 
-int {P}riding_hamiltonian(int c, double t, const double* z, const double* p, double* H) {{
-    {P}R_LOCALS;
+int {p}riding_hamiltonian(int c, double t, const double* z, const double* p, double* H) {{
+    {p}R_LOCALS;
     double L;
-    {P}r_value(t, z, p, u, H, &L);
+    {p}r_value(t, z, p, u, H, &L);
     return 0;
 }}
 
-int {P}riding_cost_rate(int c, double t, const double* z, const double* p, double* L) {{
-    {P}R_LOCALS;
+int {p}riding_cost_rate(int c, double t, const double* z, const double* p, double* L) {{
+    {p}R_LOCALS;
     double H;
-    {P}r_value(t, z, p, u, &H, L);
+    {p}r_value(t, z, p, u, &H, L);
     return 0;
 }}
 
-int {P}riding_control(int c, double t, const double* z, const double* p, double* out) {{
-    {P}R_LOCALS;
+int {p}riding_control(int c, double t, const double* z, const double* p, double* out) {{
+    {p}R_LOCALS;
     for (int i = 0; i < {m}; ++i) out[i] = u[i];
     return 0;
 }}
 
-int {P}riding_multiplier(int c, double t, const double* z, const double* p, double* mu) {{
-    {P}R_LOCALS;
-    for (int i = 0; i < {P}r_size[c]; ++i) mu[i] = ms[i];
+int {p}riding_multiplier(int c, double t, const double* z, const double* p, double* mu) {{
+    {p}R_LOCALS;
+    for (int i = 0; i < {p}r_size[c]; ++i) mu[i] = ms[i];
     return 0;
 }}
 
-static int {P}r_gradients(int c, double t, const double* z, const double* p, double* u,
+static int {p}r_gradients(int c, double t, const double* z, const double* p, double* u,
                           double* ms, double* c0, double* D, double* Fu) {{
     double mr[{max(nr, 1)}], K[{dim * dim}], Fx[{n * n}], Hxx[{n * n}], Hxu[{n * m}];
     double L2[{n * n + n * m}], Gx[{nr * n}];
     int piv[{dim}], d;
-    int rc = {P}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
+    int rc = {p}r_solve(c, t, z, p, u, ms, mr, K, piv, c0, &d);
     if (rc) return rc;
-    {P}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
-    {P}r_lagrangian_hess(t, z, p, u, mr, L2);
-    {P}r_gx_of(c, t, z, p, u, mr, Gx);
+    {p}r_derivatives(t, z, p, u, Fx, Fu, Hxx, Hxu);
+    {p}r_lagrangian_hess(t, z, p, u, mr, L2);
+    {p}r_gx_of(c, t, z, p, u, mr, Gx);
     unsigned char zero[{nz}];
-    return {P}r_sensitivity(c, t, z, p, u, mr, K, piv, d, D, Fu, Hxu, L2 + {n * n}, Gx, zero);
+    return {p}r_sensitivity(c, t, z, p, u, mr, K, piv, d, D, Fu, Hxu, L2 + {n * n}, Gx, zero);
 }}
 
-int {P}riding_multiplier_grad(int c, double t, const double* z, const double* p, double* Mt,
+int {p}riding_multiplier_grad(int c, double t, const double* z, const double* p, double* Mt,
                               double* Mz) {{
     double u[{m}], ms[{mset}], c0[{m}], D[{dim * nz}], Fu[{n * m}];
-    int rc = {P}r_gradients(c, t, z, p, u, ms, c0, D, Fu);
+    int rc = {p}r_gradients(c, t, z, p, u, ms, c0, D, Fu);
     if (rc) return rc;
     for (int i = 0; i < {mset}; ++i) Mt[i] = 0.0;
     for (int i = 0; i < {mset * nz}; ++i) Mz[i] = 0.0;
-    for (int i = 0; i < {P}r_size[c]; ++i)
+    for (int i = 0; i < {p}r_size[c]; ++i)
         for (int j = 0; j < {nz}; ++j) Mz[i * {nz} + j] = D[({m} + i) * {nz} + j];
     return 0;
 }}
 
-int {P}riding_hamiltonian_grad(int c, double t, const double* z, const double* p, double* Ht,
+int {p}riding_hamiltonian_grad(int c, double t, const double* z, const double* p, double* Ht,
                                double* Hz) {{
     double u[{m}], ms[{mset}], c0[{m}], D[{dim * nz}], Fu[{n * m}];
     double dx[{n}], Hx[{n}], Huv[{m}], R[{m * m}], c1[{m}];
-    int rc = {P}r_gradients(c, t, z, p, u, ms, c0, D, Fu);
+    int rc = {p}r_gradients(c, t, z, p, u, ms, c0, D, Fu);
     if (rc) return rc;
-    {P}r_flow(t, z, p, u, dx, Hx);
-    {P}r_quadratic(t, z, p, R, c1);
+    {p}r_flow(t, z, p, u, dx, Hx);
+    {p}r_quadratic(t, z, p, R, c1);
     for (int i = 0; i < {m}; ++i) {{
         Huv[i] = c1[i];
         for (int j = 0; j < {m}; ++j) Huv[i] += R[i * {m} + j] * u[j];

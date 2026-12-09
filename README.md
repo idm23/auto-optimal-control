@@ -292,7 +292,7 @@ to return. `Homotopy(problem, policy=...)` takes:
   minimized. Only for pure minimum-time problems whose components no path
   constraint links;
 - `"as_stated"` to solve the problem anyway, or `"strict"` to raise
-  `IllPosedProblem` instead.
+  `IllPosedProblemError` instead.
 
 `r.policy` records what was applied. On Lecture 18's two axes,
 `Lexicographic` recovers `T* = 6.8399037867` exactly and the slack axis as

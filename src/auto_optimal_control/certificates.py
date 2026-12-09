@@ -14,62 +14,105 @@ The properties and the rules they license are set out in
 ``docs/notes/structure_certificates.md``.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Generic, NotRequired, TypedDict, TypeVar
 
 import sympy as sp
 
+if TYPE_CHECKING:
+    from auto_optimal_control.problem import OptimalControlProblem
+
+D = TypeVar("D")
+
+
+class ControlAffineDetail(TypedDict):
+    """C1's evidence: the control matrix ``G`` and its rank (None unless constant)."""
+
+    G: sp.Matrix
+    rank: int | None
+
+
+class ConvexDetail(TypedDict):
+    """C2's evidence: the running cost's Hessian in the controls."""
+
+    R: sp.Matrix
+
+
+class SaturationDetail(TypedDict):
+    """C5's evidence: the controls a bound clips, by name."""
+
+    clipped: list[str]
+
+
+class ReversalDetail(TypedDict):
+    """C6's evidence: the reversal's signs, and with them how the limits map."""
+
+    state_signs: list[int] | None
+    control_signs: list[int] | None
+    lemma: NotRequired[str]
+    limit_map: NotRequired[list[int | None]]
+
 
 @dataclass(frozen=True)
-class Certificate:
+class Certificate(Generic[D]):
     """One property of a problem: whether it holds, how that is known, and details."""
 
     name: str
-    holds: object                 # True, False or None (undecided)
+    holds: bool | None            # None: undecided
     how: str                      # "exact", "by construction" or "unknown"
-    detail: object = None
+    detail: D
 
-    def __bool__(self):
+    def __bool__(self) -> bool:
         return self.holds is True
 
 
-def _free_of(expr, symbols):
+def _free_of(expr: sp.Expr, symbols: Sequence[sp.Symbol]) -> bool:
     return not (sp.sympify(expr).free_symbols & set(symbols))
 
 
-def certify(problem):
+class Certificates(TypedDict):
+    """Every certificate :func:`certify` gives, by name, each with its own evidence."""
+
+    control_affine: Certificate[ControlAffineDetail]
+    strictly_convex_in_control: Certificate[ConvexDetail]
+    smooth_except_saturation: Certificate[SaturationDetail]
+    cyclic_states: Certificate[list[sp.Symbol]]
+    time_reversible: Certificate[ReversalDetail]
+    mass_matrix_positive_definite: Certificate[str | None]
+    limit_control_rows: Certificate[dict[str, tuple[int, int]] | None]
+
+
+def certify(problem: "OptimalControlProblem") -> Certificates:
     """The certificates of ``problem``, by name (see the module docstring)."""
     t, x, u = problem.time, list(problem.states), list(problem.controls)
     f = sp.Matrix(problem.dynamics)
-    out = {}
-
-    def put(c):
-        out[c.name] = c
 
     # C1: dynamics affine in the controls, with a constant control matrix of full column rank.
-    G = f.jacobian(u) if u else sp.zeros(len(x), 0)
-    affine = all(_free_of(e, u) for e in G)
-    constant = affine and all(_free_of(e, [t, *x]) for e in G)
-    rank = G.rank() if constant else None
-    put(Certificate("control_affine", affine and constant and rank == len(u), "exact",
-                    {"G": G, "rank": rank}))
+    g_mat = f.jacobian(u) if u else sp.zeros(len(x), 0)
+    affine = all(_free_of(e, u) for e in g_mat)
+    constant = affine and all(_free_of(e, [t, *x]) for e in g_mat)
+    rank = g_mat.rank() if constant else None
+    control_affine = Certificate("control_affine", affine and constant and rank == len(u), "exact",
+                                 ControlAffineDetail(G=g_mat, rank=rank))
 
     # C2: Hessian of the running cost in the controls constant and positive definite.
-    L = sp.sympify(problem.running_cost)
-    R = sp.hessian(L, u) if u else sp.zeros(0, 0)
-    const_R = all(_free_of(e, [t, *x, *u]) for e in R)
+    ell = sp.sympify(problem.running_cost)
+    hess = sp.hessian(ell, u) if u else sp.zeros(0, 0)
+    const_r = all(_free_of(e, [t, *x, *u]) for e in hess)
     pd = None
-    if const_R and u:
-        if R.is_diagonal():
-            signs = [sp.sympify(d).is_positive for d in R.diagonal()]
+    if const_r and u:
+        if hess.is_diagonal():
+            signs = [sp.sympify(d).is_positive for d in hess.diagonal()]
             pd = True if all(s is True for s in signs) else (False if any(s is False for s in signs) else None)
         else:
-            pd = R.is_positive_definite
-    put(Certificate("strictly_convex_in_control", (const_R and pd) if pd is not None else None,
-                    "exact" if pd is not None else "unknown", {"R": R}))
+            pd = hess.is_positive_definite
+    convex = Certificate("strictly_convex_in_control", (const_r and pd) if pd is not None else None,
+                         "exact" if pd is not None else "unknown", ConvexDetail(R=hess))
 
     # C5: the control law is smooth except where a bounded control saturates.
     bounded = [str(getattr(cs, "control", cs)) for cs in problem.control_sets]
-    put(Certificate("smooth_except_saturation", True, "exact", {"clipped": bounded}))
+    smooth = Certificate("smooth_except_saturation", True, "exact", SaturationDetail(clipped=bounded))
 
     # C7: cyclic coordinates, in no dynamics, cost or limit: their costates are constant.
     used = set()
@@ -77,18 +120,21 @@ def certify(problem):
               *[c.expr if hasattr(c, "expr") else c for c in problem.path_constraints]]:
         used |= sp.sympify(e).free_symbols
     cyclic = [s for s in x if s not in used]
-    put(Certificate("cyclic_states", bool(cyclic), "exact", cyclic))
+    cyclic_states = Certificate("cyclic_states", bool(cyclic), "exact", cyclic)
 
     # C6: time reversal. Signs r on the states and s on the controls with
     # f(r x, s u) = -r f(x, u), found along chains x_i' = x_k and x_i' = u_k.
-    signs, controls_sign = _reversal_signs(problem)
-    rev = signs is not None
-    detail = {"state_signs": signs, "control_signs": controls_sign}
+    found = _reversal_signs(problem)
+    signs, controls_sign = found if found is not None else (None, None)
+    detail = ReversalDetail(state_signs=signs, control_signs=controls_sign)
     how = "exact"
-    if rev:
-        sub = {**{s: r * s for s, r in zip(x, signs)}, **{v: c * v for v, c in zip(u, controls_sign)}}
-        rev = all(sp.expand(fe.xreplace(sub) + r * fe) == 0 for fe, r in zip(problem.dynamics, signs))
-        rev = rev and sp.expand(L.xreplace(sub) - L) == 0 and _free_of(L, [t]) and \
+    rev = False
+    sub: dict[sp.Basic, sp.Basic] = {}
+    if signs is not None and controls_sign is not None:
+        sub = {**{s: r * s for s, r in zip(x, signs, strict=True)},
+               **{v: c * v for v, c in zip(u, controls_sign, strict=True)}}
+        rev = all(sp.expand(fe.xreplace(sub) + r * fe) == 0 for fe, r in zip(problem.dynamics, signs, strict=True))
+        rev = rev and sp.expand(ell.xreplace(sub) - ell) == 0 and _free_of(ell, [t]) and \
             all(_free_of(e, [t]) for e in problem.dynamics)
     if rev:
         limits = [c.expr if hasattr(c, "expr") else c for c in problem.path_constraints]
@@ -114,32 +160,41 @@ def certify(problem):
         else:
             rev, how = None, "unknown"
         detail["limit_map"] = [image.get(i) for i in range(len(limits))]
-    put(Certificate("time_reversible", rev, how if rev is not None else "unknown", detail))
+    reversible = Certificate("time_reversible", rev, how if rev is not None else "unknown", detail)
 
     # C3/C4 by construction, from the constructor.
-    for name in ("mass_matrix_positive_definite", "limit_control_rows"):
-        if name in problem.certified:
-            holds, lemma = problem.certified[name]
-            put(Certificate(name, holds, "by construction", lemma))
-        else:
-            put(Certificate(name, None, "unknown"))
-    return out
+    mass = problem.certified.get("mass_matrix_positive_definite")
+    rows = problem.certified.get("limit_control_rows")
+    return Certificates(
+        control_affine=control_affine,
+        strictly_convex_in_control=convex,
+        smooth_except_saturation=smooth,
+        cyclic_states=cyclic_states,
+        time_reversible=reversible,
+        mass_matrix_positive_definite=(
+            Certificate("mass_matrix_positive_definite", mass[0], "by construction", mass[1])
+            if mass is not None else Certificate("mass_matrix_positive_definite", None, "unknown", None)),
+        limit_control_rows=(
+            Certificate("limit_control_rows", rows[0], "by construction", rows[1])
+            if rows is not None else Certificate("limit_control_rows", None, "unknown", None)),
+    )
 
 
-def _reversal_signs(problem):
+def _reversal_signs(problem: "OptimalControlProblem") -> tuple[list[int], list[int]] | None:
     """State and control signs for time reversal, from chains ``x_i' = +-x_k`` or ``+-u_k``.
 
-    Reversal maps ``x(t) -> r x(T - t)``, so ``x_i' = x_k`` needs ``r_k = -r_i``. States
-    whose derivative is not a single signed state or control get ``None``."""
+    Reversal maps ``x(t) -> r x(T - t)``, so ``x_i' = x_k`` needs ``r_k = -r_i``. None
+    when some state's derivative is not a single signed state or control, or the signs
+    conflict."""
     x, u = list(problem.states), list(problem.controls)
-    r = {s: None for s in x}
-    c = {v: None for v in u}
+    r: dict[sp.Basic, int | None] = dict.fromkeys(x)
+    c: dict[sp.Basic, int | None] = dict.fromkeys(u)
     links = []
-    for s, fe in zip(x, problem.dynamics):
+    for s, fe in zip(x, problem.dynamics, strict=True):
         fe = sp.sympify(fe)
         sign, var = (1, fe) if fe.is_Symbol else ((-1, -fe) if (-fe).is_Symbol else (None, None))
-        if var is None or var not in r and var not in c:
-            return None, None
+        if var is None or sign is None or (var not in r and var not in c):
+            return None
         links.append((s, var, sign))
     # Positions (states nothing else integrates into) take +1, then propagate.
     targets = {var for _, var, _ in links}
@@ -147,15 +202,18 @@ def _reversal_signs(problem):
         if s not in targets:
             r[s] = 1
     for _ in range(len(x) + len(u)):
-        for s, var, sign in links:
-            if r[s] is None:
+        for s, var, _sign in links:
+            rs = r[s]
+            if rs is None:
                 continue
-            want = -r[s]                  # x~ = r x(T - t): x_i' = +-x_k needs r_k = -r_i
+            want = -rs                    # x~ = r x(T - t): x_i' = +-x_k needs r_k = -r_i
             book = r if var in r else c
             if book[var] is None:
                 book[var] = want
             elif book[var] != want:
-                return None, None
-    if any(v is None for v in r.values()) or any(v is None for v in c.values()):
-        return None, None
-    return [r[s] for s in x], [c[v] for v in u]
+                return None
+    state_signs = [v for v in (r[s] for s in x) if v is not None]
+    control_signs = [v for v in (c[w] for w in u) if v is not None]
+    if len(state_signs) != len(x) or len(control_signs) != len(u):
+        return None
+    return state_signs, control_signs

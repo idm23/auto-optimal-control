@@ -61,10 +61,18 @@ riding (evaluation)            ``riding.py`` (generated C)            R14
 =============================  =====================================  ==========================
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol, runtime_checkable
+import copy
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, fields
+from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypedDict, TypeVar
 
 import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.shooting import ArcEntry, MultiArcShooting, ShootingSolution, SingleShooting
 
 # -- the hooks ----------------------------------------------------------------
 
@@ -74,6 +82,99 @@ STEP_ACCEPTED_SIZE = "step accepted: size"
 STEP_ACCEPTED_CAP = "step accepted: cap"
 
 HOOKS = (PREDICT, STEP_FAILED_SIZE, STEP_ACCEPTED_SIZE, STEP_ACCEPTED_CAP)
+
+
+#: A leg of the route: ``(le0, off0, le1, off1)``, from its start to its target.
+Leg = tuple[float, NDArray[np.float64], float, NDArray[np.float64]]
+
+
+class SolveStructure(Protocol):
+    """A structure's solve on the path: ``(arcs, values, base, le, off) -> (shoot, sol)``."""
+
+    def __call__(
+        self,
+        arcs: Sequence[tuple[str, int]],
+        values: Sequence[Sequence[float | NDArray[np.float64]]],
+        base: NDArray[np.float64],
+        le: float,
+        off: NDArray[np.float64],
+        /,
+    ) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution]": ...
+
+#: An exact solve that was accepted: ``(J, shoot, sol)``.
+ExactHit: TypeAlias = "tuple[float, MultiArcShooting | SingleShooting, ShootingSolution]"
+
+class Settle(Protocol):
+    """Settle a solution at ``(le, off)``: bring in violated limits and retire dead arcs;
+    ``(shoot, sol)`` or None. ``changed``: the structure was just changed."""
+
+    def __call__(
+        self,
+        sh: "MultiArcShooting | SingleShooting",
+        r: "ShootingSolution",
+        le: float,
+        off: NDArray[np.float64],
+        /,
+        changed: bool = False,
+    ) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution] | None": ...
+
+
+class Fold(TypedDict):
+    """A fold of Lemma X found by R44: the other order's branch to turn back on."""
+
+    shoot: "MultiArcShooting"
+    v: NDArray[np.float64]
+    tangent: NDArray[np.float64]
+    gap: float
+    rate: float
+    key: tuple[tuple[str, ...], float]
+
+
+@dataclass
+class LegMemory:
+    """A leg's own state, kept from step to step for the rules that remember."""
+
+    #: R95: the exact tangents ``(s, v, dv/ds)`` computed on this leg.
+    tangents: list[tuple[float, NDArray[np.float64], NDArray[np.float64] | None]] = field(default_factory=list)
+    pred_order: int | None = None      # R95: the order of the last prediction
+    natural: float | None = None       # R65: the step before a cut or a cap
+    fail_ds: float | None = None       # R46: the step that last failed
+    since_fail: int = 0                # and the steps accepted since
+    margins: tuple[float, NDArray[np.float64], tuple[tuple[str, int], ...]] | None = None   # R64: the last margins
+
+
+@dataclass
+class RouteState:
+    """The active-set route's state, which its step, settle and rescue rules share:
+    the last accepted solution ``(shoot, v)`` at ``(le, off)``, the solves so far, and
+    what the rules leave for one another."""
+
+    shoot: "MultiArcShooting | SingleShooting"
+    v: NDArray[np.float64]
+    le: float
+    off: NDArray[np.float64]
+    solves: int = 0
+    best_tight: float = math.inf       # R15: the lowest offsets yet
+    progress_at: float = 0.0           # and when they were reached
+    leg_dir: tuple[float, NDArray[np.float64]] | None = None
+    why: str | None = None             # the last settle's verdict
+    backward: bool = False             # R44: no second fold test inside this settle
+    overshoot: dict[int, float] | None = None   # V1: each limit's violation, in its scale
+    split_at: float | None = None      # R25: the split's fraction of the step
+    fold: Fold | None = None           # R44: the fold to turn at
+    fold_count: int = 0
+    folds_seen: set[tuple[tuple[str, ...], float]] = field(default_factory=set)
+
+    def snapshot(self) -> "RouteState":
+        """A copy to come back to (the arrays are replaced, never changed in place)."""
+        return copy.copy(self)
+
+    def restore(self, saved: "RouteState") -> None:
+        """Back to ``saved``, keeping the count of solves."""
+        solves = self.solves
+        for f in fields(self):
+            setattr(self, f.name, getattr(saved, f.name))
+        self.solves = solves
 
 
 @dataclass
@@ -87,74 +188,84 @@ class StepContext:
     rules that remember (R46), kept from step to step.
     """
 
-    homotopy: Any
+    homotopy: "Homotopy"
     frac: float
     f: float
     ds: float
     ds_min: float
-    v0: Any
-    arcs: Any
-    prev: Optional[tuple] = None
-    prev2: Optional[tuple] = None
+    v0: NDArray[np.float64]
+    arcs: Sequence[tuple[str, int]]
+    prev: tuple[float, NDArray[np.float64], Sequence[tuple[str, int]]] | None = None
+    prev2: tuple[float, NDArray[np.float64], Sequence[tuple[str, int]]] | None = None
     moves_weight: bool = False      # the leg moves the secondary weight (R48)
     steered: bool = False           # R37 steers this step (above its floor)
-    located: Optional[float] = None    # R16: the birth's fraction of the step
-    theta_far: Optional[tuple] = None  # R37: (theta, order) of a step too long
-    theta_done: Optional[tuple] = None  # (theta, order) of the step that settled
+    located: float | None = None    # R16: the birth's fraction of the step
+    theta_far: tuple[float | None, int] | None = None  # R37: (theta, order) of a step too long
+    theta_done: tuple[float | None, int] | None = None  # (theta, order) of the step that settled
     changed: bool = False           # the accepted step changed the structure
-    memory: dict = field(default_factory=dict)
+    memory: LegMemory = field(default_factory=lambda: LegMemory())
     # the leg, for the failed step's rescues
-    outcome: Optional[str] = None
-    sh0: Any = None
-    leg: Any = None                 # (le0, off_start, target_le, target_off)
-    path_tol: float = 0.0
-    state: Optional[dict] = None
-    solve_structure: Any = None
-    settle: Any = None
-    ended: Optional[set] = None
+    outcome: str | None = None
+    sh0: "MultiArcShooting | SingleShooting" = field(kw_only=True)
+    leg: Leg = field(kw_only=True)                # (le0, off_start, target_le, target_off)
+    path_tol: float = field(kw_only=True)
+    state: RouteState = field(kw_only=True)
+    solve_structure: SolveStructure = field(kw_only=True)
+    settle: Settle = field(kw_only=True)
+    ended: set[tuple[tuple[str | int, ...], ...]] = field(kw_only=True)
 
 
-@runtime_checkable
-class PathRule(Protocol):
-    """A rule acting at one hook of the path step.
+C = TypeVar("C", bound="StepContext | SettleContext | ExactContext", contravariant=True)
+R = TypeVar("R", covariant=True)
+CtxT = TypeVar("CtxT", bound="StepContext | SettleContext | ExactContext")
+AnsT = TypeVar("AnsT")
+
+
+class PathRule(Protocol[C, R]):
+    """A rule acting at one hook of the path step, on that hook's context ``C``.
 
     ``name`` is the rule's name in :mod:`auto_optimal_control.rules` (None for
-    the solver's defaults, always on). ``act`` returns the hook's value, or
-    None to leave the step to the next rule of the pipeline.
+    the solver's defaults, always on). ``act`` returns the hook's value, an ``R``,
+    or None to leave the step to the next rule of the pipeline.
     """
 
-    name: Optional[str]
-    hook: str
+    @property
+    def name(self) -> str | None: ...
 
-    def act(self, ctx: StepContext) -> Any:
-        ...
+    @property
+    def hook(self) -> str: ...
+
+    @property
+    def fires(self) -> bool: ...
+
+    def act(self, ctx: C) -> R | None: ...
 
 
-def is_on(rule, h):
+def is_on(rule: "PathRule[CtxT, AnsT]", h: "Homotopy") -> bool:
     """Whether ``rule`` is on for Homotopy ``h``, by its specification's switch."""
     if rule.name is None:
         return True
-    from .rules import BY_NAME, enabled
+    from auto_optimal_control.rules import BY_NAME, enabled
     if rule.name not in BY_NAME:
         return True
     return enabled(h)[rule.name]
 
 
-class Pipeline:
+class Pipeline(Generic[CtxT, AnsT]):
     """A hook's rules in order. ``first`` asks each rule that is on in turn and
     returns the first answer; ``collect`` gathers every answer (for hooks whose
     value is a list, as the predictor's guesses)."""
 
-    def __init__(self, hook, rules):
+    def __init__(self, hook: str, rules: "Sequence[PathRule[CtxT, AnsT]]") -> None:
         self.hook = hook
         self.rules = list(rules)
         for r in self.rules:
             assert r.hook == hook, (r, hook)
 
-    def active(self, h):
+    def active(self, h: "Homotopy") -> "list[PathRule[CtxT, AnsT]]":
         return [r for r in self.rules if is_on(r, h)]
 
-    def first(self, ctx):
+    def first(self, ctx: CtxT) -> AnsT | None:
         for r in self.active(ctx.homotopy):
             out = r.act(ctx)
             if out is not None:
@@ -163,13 +274,15 @@ class Pipeline:
                 return out
         return None
 
-    def collect(self, ctx):
-        out = []
-        for r in self.active(ctx.homotopy):
-            got = r.act(ctx)
-            if got is not None:
-                out.extend(got)
+    def answer(self, ctx: CtxT) -> AnsT:
+        """:meth:`first`, at a hook whose last rule always answers."""
+        out = self.first(ctx)
+        if out is None:
+            raise RuntimeError(f"no rule answered at {self.hook}")
         return out
+
+    def collect(self, ctx: CtxT) -> list[AnsT]:
+        return [got for r in self.active(ctx.homotopy) if (got := r.act(ctx)) is not None]
 
 
 # -- predict -------------------------------------------------------------------
@@ -181,7 +294,7 @@ class QuadraticPredictor:
 
     name, hook, fires = "R48", PREDICT, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         prev, prev2, f = ctx.prev, ctx.prev2, ctx.f
         if not (ctx.moves_weight and prev is not None and prev2 is not None
                 and prev[2] == ctx.arcs and prev2[2] == ctx.arcs
@@ -199,17 +312,19 @@ class SecantPredictor:
 
     name, hook, fires = None, PREDICT, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         prev = ctx.prev
         if prev is None or prev[2] != ctx.arcs or not ctx.frac > prev[0]:
             return None
         return [ctx.v0 + (ctx.v0 - prev[1]) * (ctx.f - ctx.frac) / (ctx.frac - prev[0])]
 
 
-def exact_tangent_at(ctx, s, sh, v):
+def exact_tangent_at(
+    ctx: "StepContext", s: float, sh: "MultiArcShooting | SingleShooting", v: NDArray[np.float64],
+) -> NDArray[np.float64] | None:
     """R95's ``dv/ds`` at the leg's point ``s`` (solution ``v`` of ``sh``), computed once
     per point and kept in the leg's memory (None where it cannot be had)."""
-    mem = ctx.memory.setdefault("tangents", [])
+    mem = ctx.memory.tangents
     for s_, v_, t_ in mem:
         if s_ == s and np.array_equal(v_, v):
             return t_
@@ -221,10 +336,13 @@ def exact_tangent_at(ctx, s, sh, v):
     return t
 
 
-def _exact_margins(ctx, sh, v, tangent):
+def _exact_margins(
+    ctx: "StepContext", sh: "MultiArcShooting | SingleShooting", v: NDArray[np.float64],
+    tangent: NDArray[np.float64] | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
     """The margins at the solution ``v`` of ``sh`` and their exact rates along the leg
     (Lemmas WS and OF, the envelope theorem: :meth:`Homotopy._margin_rates`), or None."""
-    from .homotopy import _FAILURES
+    from auto_optimal_control.homotopy import _FAILURES
     if tangent is None or ctx.leg is None:
         return None
     h = ctx.homotopy
@@ -244,7 +362,7 @@ class ExactTangentPredictor:
 
     name, hook, fires = "R95", PREDICT, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         h = ctx.homotopy
         if ctx.leg is None or ctx.sh0 is None or not ctx.f > ctx.frac:
             return None
@@ -257,18 +375,18 @@ class ExactTangentPredictor:
         if prev is not None and prev[2] == ctx.arcs and s1 > prev[0]:
             s0, v0 = prev[0], np.asarray(prev[1], dtype=float)
             hh = s1 - s0
-            t0 = next((t_ for s_, v_, t_ in ctx.memory.get("tangents", [])
+            t0 = next((t_ for s_, v_, t_ in ctx.memory.tangents
                        if s_ == s0 and t_ is not None and np.array_equal(v_, v0)), None)
             if t0 is not None:
                 tau = (f - s0) / hh
                 h00, h10 = 2 * tau ** 3 - 3 * tau ** 2 + 1, tau ** 3 - 2 * tau ** 2 + tau
                 h01, h11 = -2 * tau ** 3 + 3 * tau ** 2, tau ** 3 - tau ** 2
-                ctx.memory["pred_order"] = 4
+                ctx.memory.pred_order = 4
                 return [h00 * v0 + h10 * hh * t0 + h01 * v1 + h11 * hh * t1]
             a = (v0 - v1 + t1 * hh) / hh ** 2
-            ctx.memory["pred_order"] = 3
+            ctx.memory.pred_order = 3
             return [v1 + t1 * (f - s1) + a * (f - s1) ** 2]
-        ctx.memory["pred_order"] = 2
+        ctx.memory.pred_order = 2
         return [v1 + t1 * (f - s1)]
 
 
@@ -281,15 +399,15 @@ class TangentPredictor:
 
     name, hook, fires = "R93", PREDICT, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         prev, h = ctx.prev, ctx.homotopy
-        if ctx.memory.get("pred_order") is not None:
+        if ctx.memory.pred_order is not None:
             return None                    # R95's exact tangent is there
         if prev is not None and prev[2] == ctx.arcs and ctx.frac > prev[0]:
             return None                    # the secant is there
         if not ctx.arcs or ctx.f - ctx.frac <= 0 or ctx.leg is None:
             return None
-        from .shooting import MultiArcShooting
+        from auto_optimal_control.shooting import MultiArcShooting
         sh0, v0 = ctx.sh0, ctx.v0
         if not isinstance(sh0, MultiArcShooting):
             return None
@@ -307,7 +425,7 @@ class LastSolution:
 
     name, hook, fires = None, PREDICT, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         return [ctx.v0]
 
 
@@ -318,11 +436,11 @@ class LocatedBirth:
 
     name, hook, fires = "R16", STEP_FAILED_SIZE, True
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> float | None:
         if ctx.located is None:
             return None
         ctx.homotopy._detail(f"    birth located at {ctx.located:.2f} of the step")
-        ctx.memory["natural"] = ctx.f - ctx.frac       # R65: the step before the cut
+        ctx.memory.natural = ctx.f - ctx.frac       # R65: the step before the cut
         return (ctx.f - ctx.frac) * ctx.located
 
 
@@ -332,9 +450,9 @@ class ContractionCut:
 
     name, hook, fires = None, STEP_FAILED_SIZE, False   # R37 counted where it rejects
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> float | None:
         tf = ctx.theta_far
-        if tf is None or not np.isfinite(tf[0]):
+        if tf is None or tf[0] is None or not np.isfinite(tf[0]):
             return None
         h = ctx.homotopy
         return (ctx.f - ctx.frac) * float(np.clip(
@@ -346,9 +464,9 @@ class Halve:
 
     name, hook, fires = None, STEP_FAILED_SIZE, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> float | None:
         if getattr(ctx.homotopy, "step_memory", False):
-            ctx.memory["fail_ds"], ctx.memory["since_fail"] = ctx.f - ctx.frac, 0
+            ctx.memory.fail_ds, ctx.memory.since_fail = ctx.f - ctx.frac, 0
         return ctx.ds * 0.5
 
 
@@ -361,8 +479,8 @@ class Resume:
 
     name, hook, fires = "R65", STEP_ACCEPTED_SIZE, True
 
-    def act(self, ctx):
-        natural = ctx.memory.pop("natural", None)
+    def act(self, ctx: StepContext) -> float | None:
+        natural, ctx.memory.natural = ctx.memory.natural, None
         if natural is None or not natural > ctx.ds * 1.5 / 0.5:
             return None
         return min(0.5 * natural, 0.25)
@@ -376,22 +494,22 @@ class Grow:
 
     name, hook, fires = None, STEP_ACCEPTED_SIZE, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> float | None:
         h, mem = ctx.homotopy, ctx.memory
         nxt = ctx.ds * 1.5
         if getattr(h, "step_memory", False):
             if ctx.changed:
-                mem["fail_ds"] = None
-            elif mem.get("fail_ds") is not None:
-                mem["since_fail"] = mem.get("since_fail", 0) + 1
-                if mem["since_fail"] <= 3:
-                    nxt = min(nxt, 0.9 * mem["fail_ds"])
+                mem.fail_ds = None
+            elif mem.fail_ds is not None:
+                mem.since_fail += 1
+                if mem.since_fail <= 3:
+                    nxt = min(nxt, 0.9 * mem.fail_ds)
                 else:
-                    mem["fail_ds"] = None
+                    mem.fail_ds = None
         td = ctx.theta_done
         if not ctx.changed and td is not None and td[0] is not None and ctx.steered:
             h.diagnostics.fired("R37")
-            th, order = td
+            th, order = td[0], td[1]
             nxt = (ctx.f - ctx.frac) * float(np.clip(
                 (h.contraction_target / max(th, 1e-12)) ** (1.0 / order), 0.5, 2.0))
         return min(nxt, 0.25)
@@ -412,13 +530,13 @@ class BirthAhead:
 
     name, hook, fires = "R64", STEP_ACCEPTED_CAP, True
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> float | None:
         h, mem, st = ctx.homotopy, ctx.memory, ctx.state
         scale = getattr(h, "_route_scale", None)
         if st is None or scale is None:
             return None
-        sh, v = st["shoot"], st["v"]
-        arcs = h._arcs_of(sh, v)[0]
+        sh, v = st.shoot, st.v
+        arcs = tuple(h._arcs_of(sh, v)[0])
         if getattr(h, "exact_tangents", False) and ctx.leg is not None:
             vv = np.asarray(v, dtype=float)
             got = _exact_margins(ctx, sh, vv, exact_tangent_at(ctx, ctx.f, sh, vv))
@@ -431,8 +549,8 @@ class BirthAhead:
                     cap = float(np.min(-m[ok] / slope[ok] + 0.2 * h.locate_tol / slope[ok]))
                 return cap if cap < ctx.ds else None
         m = h._margins(sh, v, arcs) / scale
-        last = mem.get("margins")
-        mem["margins"] = (ctx.f, m, arcs)
+        last = mem.margins
+        mem.margins = (ctx.f, m, arcs)
         if last is None or ctx.changed or last[2] != arcs:
             return None
         f0, m0, _ = last
@@ -456,14 +574,14 @@ class DegeneratePoints:
 
     name, hook, fires = "R101", STEP_ACCEPTED_CAP, False    # counted where it decides
 
-    def act(self, ctx):
-        from .homotopy import _FAILURES
+    def act(self, ctx: StepContext) -> float | None:
+        from auto_optimal_control.homotopy import _FAILURES
         h, st = ctx.homotopy, ctx.state
         if st is None or ctx.leg is None or not ctx.ds > 0:
             return None
-        tol = 1e-8 * max(1.0, float(np.abs(np.asarray(st["v"], dtype=float)).max()))
+        tol = 1e-8 * max(1.0, float(np.abs(np.asarray(st.v, dtype=float)).max()))
         try:
-            got = h._degenerate_point(st["shoot"], np.asarray(st["v"], dtype=float), ctx.f,
+            got = h._degenerate_point(st.shoot, np.asarray(st.v, dtype=float), ctx.f,
                                       ctx.leg, ctx.ds, tol)
         except _FAILURES:
             return None
@@ -490,26 +608,25 @@ class EventsAhead:
 
     name, hook, fires = "R97", STEP_ACCEPTED_CAP, True
 
-    def act(self, ctx):
-        from .homotopy import _FAILURES
-        from .shooting import MultiArcShooting
+    def act(self, ctx: StepContext) -> float | None:
+        from auto_optimal_control.shooting import MultiArcShooting
         h, st = ctx.homotopy, ctx.state
         if st is None or ctx.leg is None or not ctx.ds > 0:
             return None
-        sh, v, s = st["shoot"], np.asarray(st["v"], dtype=float), ctx.f
+        sh, v, s = st.shoot, np.asarray(st.v, dtype=float), ctx.f
         t = exact_tangent_at(ctx, s, sh, v)
         if t is None:
             return None
         caps = []
-        T = sh.unpack(v)[3] - sh.t0
-        if isinstance(sh, MultiArcShooting) and sh.arcs and T > 0:
+        duration = sh.unpack(v)[3] - sh.t0
+        if isinstance(sh, MultiArcShooting) and sh.arcs and duration > 0:
             times = np.array([sh.t0, *sh.event_times(v), sh.unpack(v)[3]])
             moved = np.array([sh.t0, *sh.event_times(v + t), sh.unpack(v + t)[3]])
             gap, rate = np.diff(times), np.diff(moved) - np.diff(times)
-            near = h._coincide() * T
-            for g_, r_ in zip(gap, rate):
+            near = h._coincide() * duration
+            for g_, r_ in zip(gap, rate, strict=True):
                 if g_ > near and r_ < 0:
-                    caps.append(g_ / -r_ + 1e-6 * T / -r_)
+                    caps.append(g_ / -r_ + 1e-6 * duration / -r_)
         scale = getattr(h, "_route_scale", None)
         if scale is not None and getattr(h, "events_ahead_births", False):
             got = _exact_margins(ctx, sh, v, t)
@@ -524,16 +641,6 @@ class EventsAhead:
         return cap if cap < ctx.ds else None
 
 
-def default_pipelines():
-    """The path step's pipelines, in the order the solver has always used."""
-    return {
-        PREDICT: Pipeline(PREDICT, [ExactTangentPredictor(), QuadraticPredictor(),
-                                    SecantPredictor(), TangentPredictor(), LastSolution()]),
-        STEP_FAILED_SIZE: Pipeline(STEP_FAILED_SIZE, [LocatedBirth(), ContractionCut(), Halve()]),
-        STEP_ACCEPTED_SIZE: Pipeline(STEP_ACCEPTED_SIZE, [Resume(), Grow()]),
-        STEP_ACCEPTED_CAP: Pipeline(STEP_ACCEPTED_CAP, [DegeneratePoints(), BirthAhead(),
-                                                        EventsAhead()]),
-    }
 
 
 # -- settle: the monitors of a solved step ----------------------------------------
@@ -544,7 +651,7 @@ SETTLE = "settle"
 
 @dataclass
 class Reject:
-    """The step is not taken; ``why`` is the settle's verdict (``state["why"]``)."""
+    """The step is not taken; ``why`` is the settle's verdict (``state.why``)."""
 
     why: str
 
@@ -558,7 +665,7 @@ class Accept:
 class Repair:
     """Structures to try, in order; ``optional``: if none solves, the step stands."""
 
-    options: list
+    options: Sequence[tuple[Sequence[tuple[str, int]], Sequence[Sequence[float | NDArray[np.float64]]]]]
     optional: bool = False
 
 
@@ -567,18 +674,18 @@ class SettleContext:
     """What a settle monitor sees: the step's solution ``(sh, r)`` at ``(le, off)``,
     the route's ``state``, and the settle's own memory across its rounds."""
 
-    homotopy: Any
-    state: dict
-    sh: Any
-    r: Any
+    homotopy: "Homotopy"
+    state: RouteState
+    sh: "MultiArcShooting | SingleShooting"
+    r: "ShootingSolution"
     le: float
-    off: Any
+    off: NDArray[np.float64]
     changed: bool
-    scale: Any
-    tried_splits: dict
-    key: Any
-    history: list = field(default_factory=list)
-    last: Optional[tuple] = None
+    scale: NDArray[np.float64]
+    tried_splits: "dict[tuple[ArcEntry, ...], int]"
+    key: "Callable[[Sequence[tuple[str, int]], Sequence[Sequence[float | NDArray[np.float64]]]], tuple[ArcEntry, ...]]"
+    history: "list[tuple[MultiArcShooting | SingleShooting, ShootingSolution]]" = field(default_factory=list)
+    last: tuple[Sequence[tuple[str, int]], float] | None = None
     reorders: int = 0
     crossed: bool = False
 
@@ -589,15 +696,15 @@ class SplitLocation:
 
     name, hook, fires = "R25", SETTLE_START, False   # counted where the step is cut
 
-    def act(self, ctx):
+    def act(self, ctx: SettleContext) -> "Verdict | None":
         h, state = ctx.homotopy, ctx.state
         if ctx.changed:
             return None
-        theta = h._split_fraction(state["shoot"], state["v"], ctx.sh, ctx.r.v,
+        theta = h._split_fraction(state.shoot, state.v, ctx.sh, ctx.r.v,
                                   too_far=h.locate_tol)
         if theta is None:
             return None
-        state["split_at"] = theta
+        state.split_at = theta
         return Reject("density negative")
 
 
@@ -607,7 +714,7 @@ class OrderMonitor:
 
     name, hook, fires = None, SETTLE, False
 
-    def act(self, ctx):
+    def act(self, ctx: SettleContext) -> "Verdict | None":
         h, sh, r = ctx.homotopy, ctx.sh, ctx.r
         back = h._order_crossing(sh, r.v) if h.watch_order else 0.0
         if 0.0 < back <= h._coincide():
@@ -634,16 +741,16 @@ class FoldMonitor:
 
     name, hook, fires = "R44", SETTLE, True
 
-    def act(self, ctx):
-        from .shooting import MultiArcShooting
+    def act(self, ctx: SettleContext) -> "Verdict | None":
+        from auto_optimal_control.shooting import MultiArcShooting
         h, sh, r, state = ctx.homotopy, ctx.sh, ctx.r, ctx.state
-        if (state.get("backward") or not isinstance(sh, MultiArcShooting)
+        if (state.backward or not isinstance(sh, MultiArcShooting)
                 or sh.in_order(r.v, h._coincide())):
             return None
-        fold = h._fold_check(ctx.history, sh, r, ctx.le, ctx.off, state.get("leg_dir"))
-        if fold is None or fold["key"] in state.setdefault("folds_seen", set()):
+        fold = h._fold_check(ctx.history, sh, r, ctx.le, ctx.off, state.leg_dir)
+        if fold is None or fold["key"] in state.folds_seen:
             return None
-        state["fold"] = fold
+        state.fold = fold
         return Reject("fold (Lemma X)")
 
 
@@ -652,7 +759,7 @@ class History:
 
     name, hook, fires = None, SETTLE, False
 
-    def act(self, ctx):
+    def act(self, ctx: SettleContext) -> "Verdict | None":
         ctx.history.append((ctx.sh, ctx.r))
         return None
 
@@ -664,7 +771,7 @@ class ViolationMonitor:
 
     name, hook, fires = None, SETTLE, False
 
-    def act(self, ctx):
+    def act(self, ctx: SettleContext) -> "Verdict | None":
         h, sh, r = ctx.homotopy, ctx.sh, ctx.r
         if ctx.crossed:
             return None
@@ -680,7 +787,7 @@ class ViolationMonitor:
             over = {}
             for c, _, _, peak in viol:
                 over[c] = max(over.get(c, -np.inf), peak / scale[c])
-            ctx.state["overshoot"] = over
+            ctx.state.overshoot = over
             return Reject("violation too large")
         arcs_now = h._arcs_of(sh, r.v)[0]
         if ctx.last is not None and ctx.last[0] == arcs_now and 1e-4 > worst > 0.5 * ctx.last[1]:
@@ -697,7 +804,7 @@ class DeadArcMonitor:
 
     name, hook, fires = None, SETTLE, False
 
-    def act(self, ctx):
+    def act(self, ctx: SettleContext) -> "Verdict | None":
         h, sh, r = ctx.homotopy, ctx.sh, ctx.r
         dead = h._retire(sh, r.v)
         if dead is not None:
@@ -720,18 +827,11 @@ class BoundMonitor:
 
     name, hook, fires = None, SETTLE, False
 
-    def act(self, ctx):
+    def act(self, ctx: SettleContext) -> "Verdict | None":
         options = ctx.homotopy._bound_options(ctx.sh, ctx.r.v)
         return Accept() if options is None else Repair(options)
 
 
-def settle_pipelines():
-    """The settle's monitors, in the order the solver has always used."""
-    return {
-        SETTLE_START: Pipeline(SETTLE_START, [SplitLocation()]),
-        SETTLE: Pipeline(SETTLE, [OrderMonitor(), FoldMonitor(), History(), ViolationMonitor(),
-                                  DeadArcMonitor(), BoundMonitor()]),
-    }
 
 
 # -- step failed: split and rescues -------------------------------------------------
@@ -751,10 +851,10 @@ class Retry:
 class Rescued:
     """A solution elsewhere on the leg: ``done = (shoot, sol)`` at ``f`` (``le, off``)."""
 
-    done: tuple
+    done: "tuple[MultiArcShooting | SingleShooting, ShootingSolution]"
     f: float
     le: float
-    off: Any
+    off: NDArray[np.float64]
 
 
 @dataclass
@@ -762,7 +862,7 @@ class Turn:
     """Rule R44: the curve turns back at a fold (``advance`` follows it)."""
 
 
-def _point(ctx, s):
+def _point(ctx: "StepContext", s: float) -> tuple[float, NDArray[np.float64]]:
     le0, off0, le1, off1 = ctx.leg
     return le0 + s * (le1 - le0), off0 + s * (np.asarray(off1) - off0)
 
@@ -772,12 +872,15 @@ class SplitStep:
 
     name, hook, fires = None, STEP_FAILED_SPLIT, False   # R25's switch is checked by the settle
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> "Retry | None":
         if ctx.outcome != "settle failed: density negative":
             return None
+        split_at = ctx.state.split_at
+        if split_at is None:
+            return None
         ctx.homotopy.diagnostics.fired("R25")
-        ctx.homotopy._detail(f"    split located at {ctx.state['split_at']:.2f} of the step")
-        return Retry((ctx.f - ctx.frac) * ctx.state["split_at"])
+        ctx.homotopy._detail(f"    split located at {split_at:.2f} of the step")
+        return Retry((ctx.f - ctx.frac) * split_at)
 
 
 class ArcsToTheEnds:
@@ -786,7 +889,7 @@ class ArcsToTheEnds:
 
     name, hook, fires = None, STEP_FAILED_RESCUE, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> "Rescue | None":
         h = ctx.homotopy
         key_ = tuple(map(tuple, ctx.arcs))
         if ctx.f < 1.0 or np.any(ctx.leg[3]) or key_ in ctx.ended:
@@ -796,7 +899,7 @@ class ArcsToTheEnds:
         if converted is None:
             return None
         le, off = _point(ctx, ctx.f)
-        from .homotopy import _FAILURES
+        from auto_optimal_control.homotopy import _FAILURES
         try:
             sh, r = ctx.solve_structure(*converted, ctx.v0[:ctx.sh0.n_base], le, off)
             h._detail(f"  arcs run out to the ends: residual {r.residual_norm:.1e}")
@@ -813,11 +916,11 @@ class DeathSteps:
 
     name, hook, fires = "R17", STEP_FAILED_RESCUE, True
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> "Rescue | None":
         h, prev = ctx.homotopy, ctx.prev
         if prev is None or prev[2] != ctx.arcs or ctx.theta_far is not None:
             return None
-        from .homotopy import _FAILURES
+        from auto_optimal_control.homotopy import _FAILURES
         for drop, s_star in h._death_points(ctx.sh0, prev[1], ctx.v0, prev[0], ctx.frac, ctx.f):
             fd = min(s_star + 0.25 * (s_star - ctx.frac), ctx.f)
             le_d, off_d = _point(ctx, fd)
@@ -842,12 +945,13 @@ class WidthSteps:
 
     name, hook, fires = "R2", STEP_FAILED_RESCUE, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> "Rescue | None":
         h = ctx.homotopy
         if not ctx.ds < 1e-3:
             return None
-        from .homotopy import _FAILURES
-        point = lambda sv: _point(ctx, sv)
+        from auto_optimal_control.homotopy import _FAILURES
+        def point(sv: float) -> tuple[float, NDArray[np.float64]]:
+            return _point(ctx, sv)
         for vw, fw, drop in h._width_moves(ctx.sh0, ctx.v0, ctx.frac, point, ctx.path_tol):
             le_w, off_w = point(fw)
             try:
@@ -869,7 +973,7 @@ class TieRetry:
 
     name, hook, fires = "R39", STEP_FAILED_RESCUE, False
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> "Rescue | None":
         return Retry(ctx.ds) if ctx.homotopy._tie_locked(ctx.sh0, ctx.v0) else None
 
 
@@ -879,26 +983,19 @@ class FoldTurn:
 
     name, hook, fires = None, STEP_FAILED_RESCUE, False   # the fold is taken from state always
 
-    def act(self, ctx):
+    def act(self, ctx: StepContext) -> "Rescue | None":
         h, state = ctx.homotopy, ctx.state
-        fold = state.pop("fold", None)
-        if fold is None or state.setdefault("fold_count", 0) >= h.fold_turn_limit:
+        fold, state.fold = state.fold, None
+        if fold is None or state.fold_count >= h.fold_turn_limit:
             return None
-        state["fold_count"] += 1
-        state.setdefault("folds_seen", set()).add(fold["key"])
+        state.fold_count += 1
+        state.folds_seen.add(fold["key"])
         le0, off0, le1, off1 = ctx.leg
         turned = h._turn_back(fold, ctx.frac, ctx.f, le0, off0, le1, off1,
                               ctx.solve_structure, ctx.settle, state)
         return Turn() if turned else None
 
 
-def failure_pipelines():
-    """The failed step's pipelines, in the order the solver has always used."""
-    return {
-        STEP_FAILED_SPLIT: Pipeline(STEP_FAILED_SPLIT, [SplitStep()]),
-        STEP_FAILED_RESCUE: Pipeline(STEP_FAILED_RESCUE, [ArcsToTheEnds(), DeathSteps(),
-                                                          WidthSteps(), TieRetry(), FoldTurn()]),
-    }
 
 
 # -- exact rejected -------------------------------------------------------------------
@@ -911,13 +1008,13 @@ class ExactContext:
     """The route's last solution ``(sh, v)``, whose exact solve was rejected; ``depth``
     of R21's recursion; ``split_exact`` the route's R21/R32 step (a closure)."""
 
-    homotopy: Any
-    state: dict
-    sh: Any
-    v: Any
+    homotopy: "Homotopy"
+    state: RouteState
+    sh: "MultiArcShooting | SingleShooting"
+    v: NDArray[np.float64]
     tol: float
     depth: int
-    split_exact: Any
+    split_exact: "Callable[[int], ExactHit | None]"
 
 
 class CollapsedTouches:
@@ -927,13 +1024,13 @@ class CollapsedTouches:
 
     name, hook, fires = None, EXACT_REJECTED, False   # counted as "R20 exact" below
 
-    def act(self, ctx):
+    def act(self, ctx: ExactContext) -> "tuple[ExactHit, Sequence[tuple[str, int]] | None] | None":
         h, sh, v = ctx.homotopy, ctx.sh, ctx.v
         if not h.collapsed_touches:
             return None
         for arcs_x, values_x in h._touch_arcs(sh, v):
             entries_x, vals_x = h._mas_entries(arcs_x, values_x)
-            v_x = h._smoothed(entries_x, None, ctx.state["off"]).pack_arcs(v[:sh.n_base], vals_x)
+            v_x = h._smoothed(entries_x, None, ctx.state.off).pack_arcs(v[:sh.n_base], vals_x)
             hit = h._exact_jump(entries_x, v_x, ctx.tol)
             if hit is not None:
                 h.diagnostics.fired("R20 exact")
@@ -948,13 +1045,47 @@ class ExactSplitsAndBirths:
 
     name, hook, fires = None, EXACT_REJECTED, False
 
-    def act(self, ctx):
+    def act(self, ctx: ExactContext) -> "tuple[ExactHit, Sequence[tuple[str, int]] | None] | None":
         h = ctx.homotopy
-        if ctx.depth >= 2 or not (h.exact_splits and h.split_rising or h.exact_births):
+        if ctx.depth >= 2 or not ((h.exact_splits and h.split_rising) or h.exact_births):
             return None
         hit = ctx.split_exact(ctx.depth)
         return None if hit is None else (hit, None)
 
 
-def exact_pipelines():
-    return {EXACT_REJECTED: Pipeline(EXACT_REJECTED, [CollapsedTouches(), ExactSplitsAndBirths()])}
+#: What a settle monitor answers: accept the step, reject it, or repair its structure.
+Verdict = Accept | Reject | Repair
+#: What a failed step's rescue answers: a solution elsewhere, a turn at a fold, or a retry.
+Rescue = Rescued | Turn | Retry
+
+
+@dataclass
+class Pipelines:
+    """Every hook's pipeline, in the order the solver has always used."""
+
+    predict: "Pipeline[StepContext, list[NDArray[np.float64]]]" = field(default_factory=lambda: Pipeline(
+        PREDICT, [ExactTangentPredictor(), QuadraticPredictor(), SecantPredictor(), TangentPredictor(),
+                  LastSolution()]))
+    step_failed_size: "Pipeline[StepContext, float]" = field(default_factory=lambda: Pipeline(
+        STEP_FAILED_SIZE, [LocatedBirth(), ContractionCut(), Halve()]))
+    step_accepted_size: "Pipeline[StepContext, float]" = field(default_factory=lambda: Pipeline(
+        STEP_ACCEPTED_SIZE, [Resume(), Grow()]))
+    step_accepted_cap: "Pipeline[StepContext, float]" = field(default_factory=lambda: Pipeline(
+        STEP_ACCEPTED_CAP, [DegeneratePoints(), BirthAhead(), EventsAhead()]))
+    settle_start: "Pipeline[SettleContext, Verdict]" = field(default_factory=lambda: Pipeline(
+        SETTLE_START, [SplitLocation()]))
+    settle: "Pipeline[SettleContext, Verdict]" = field(default_factory=lambda: Pipeline(
+        SETTLE, [OrderMonitor(), FoldMonitor(), History(), ViolationMonitor(), DeadArcMonitor(),
+                 BoundMonitor()]))
+    step_failed_split: "Pipeline[StepContext, Retry]" = field(default_factory=lambda: Pipeline(
+        STEP_FAILED_SPLIT, [SplitStep()]))
+    step_failed_rescue: "Pipeline[StepContext, Rescue]" = field(default_factory=lambda: Pipeline(
+        STEP_FAILED_RESCUE, [ArcsToTheEnds(), DeathSteps(), WidthSteps(), TieRetry(), FoldTurn()]))
+    exact_rejected: "Pipeline[ExactContext, tuple[ExactHit, Sequence[tuple[str, int]] | None]]" = field(
+        default_factory=lambda: Pipeline(EXACT_REJECTED, [CollapsedTouches(), ExactSplitsAndBirths()]))
+
+
+def default_pipelines() -> Pipelines:
+    """The solver's pipelines, every hook's rules in the order it has always used."""
+    return Pipelines()
+

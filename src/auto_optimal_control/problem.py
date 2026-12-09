@@ -28,12 +28,21 @@ locates every crossing of ``g = 0``; it can stop there (see
 exterior penalty ``penalty / 2 * max(0, g)**2`` to the running cost.
 """
 
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeAlias, TypedDict
 
 import sympy as sp
 
+if TYPE_CHECKING:
+    from hybrid_variational_compiler.graph import Graph
 
-def _as_symbols(items, what):
+#: A number or a SymPy expression; plain numbers are sympified.
+Value: TypeAlias = int | float | sp.Expr
+
+
+def _as_symbols(items: Sequence[sp.Symbol], what: str) -> tuple[sp.Symbol, ...]:
     symbols = tuple(items)
     for s in symbols:
         if not isinstance(s, sp.Symbol):
@@ -51,13 +60,13 @@ class Box:
     lower: sp.Expr
     upper: sp.Expr
 
-    def __init__(self, control, lower=-sp.oo, upper=sp.oo):
+    def __init__(self, control: sp.Symbol, lower: Value = -sp.oo, upper: Value = sp.oo) -> None:
         object.__setattr__(self, "control", control)
         object.__setattr__(self, "lower", sp.sympify(lower))
         object.__setattr__(self, "upper", sp.sympify(upper))
 
     @property
-    def controls(self):
+    def controls(self) -> tuple[sp.Symbol]:
         return (self.control,)
 
 
@@ -65,9 +74,9 @@ class Box:
 class UnitVector:
     """The controls form a unit vector: ``sum(u_i**2) == 1``."""
 
-    controls: tuple
+    controls: tuple[sp.Symbol, ...]
 
-    def __init__(self, controls):
+    def __init__(self, controls: Sequence[sp.Symbol]) -> None:
         object.__setattr__(self, "controls", _as_symbols(controls, "UnitVector controls"))
         if len(self.controls) < 2:
             raise ValueError("a UnitVector needs at least two components")
@@ -89,14 +98,30 @@ class PathConstraint:
 
     expr: sp.Expr
     name: str
-    penalty: sp.Expr
-    barrier: sp.Expr
+    penalty: sp.Expr | None
+    barrier: sp.Expr | None
 
-    def __init__(self, expr, name="", penalty=None, barrier=None):
+    def __init__(
+        self, expr: sp.Expr, name: str = "", penalty: sp.Expr | float | None = None,
+        barrier: sp.Expr | float | None = None,
+    ) -> None:
         object.__setattr__(self, "expr", sp.sympify(expr))
         object.__setattr__(self, "name", str(name))
         object.__setattr__(self, "penalty", None if penalty is None else sp.sympify(penalty))
         object.__setattr__(self, "barrier", None if barrier is None else sp.sympify(barrier))
+
+
+class Certified(TypedDict, total=False):
+    """What a constructor has proved about its own expressions, each with its lemma.
+
+    ``mass_matrix_positive_definite`` and ``limit_control_rows`` are ``(holds, evidence)``:
+    the lemma's text, and each torque limit's ``(joint, sign)`` by name.
+    ``limits_time_reversible`` is ``(lemma, image)``: each limit's name and the name of
+    the limit reversal maps it to."""
+
+    mass_matrix_positive_definite: tuple[bool, str]
+    limit_control_rows: tuple[bool, dict[str, tuple[int, int]]]
+    limits_time_reversible: tuple[str, dict[str, str]]
 
 
 class OptimalControlProblem:
@@ -146,10 +171,27 @@ class OptimalControlProblem:
         name, each ``(holds, lemma)``; read by :func:`~auto_optimal_control.certificates.certify`.
     """
 
-    def __init__(self, *, time, states, controls, dynamics, running_cost=0, terminal_cost=0,
-                 initial_state=None, final_state=None, terminal_constraints=(),
-                 initial_time=0, final_time=None, params=(), control_sets=(), path_constraints=(),
-                 kinks=(), name="", certified=None):
+    def __init__(
+        self,
+        *,
+        time: sp.Symbol,
+        states: Sequence[sp.Symbol],
+        controls: Sequence[sp.Symbol],
+        dynamics: Sequence[Value],
+        running_cost: Value = 0,
+        terminal_cost: Value = 0,
+        initial_state: Sequence[Value] | Mapping[sp.Symbol, Value] | None = None,
+        final_state: Mapping[sp.Symbol, Value] | None = None,
+        terminal_constraints: Sequence[sp.Expr] = (),
+        initial_time: Value = 0,
+        final_time: Value | None = None,
+        params: Sequence[sp.Symbol] = (),
+        control_sets: Sequence[Box | UnitVector] = (),
+        path_constraints: Sequence[PathConstraint | sp.Expr] = (),
+        kinks: Sequence[sp.Expr] = (),
+        name: str = "",
+        certified: "Certified | None" = None,
+    ) -> None:
         if not isinstance(time, sp.Symbol):
             raise TypeError("time must be a SymPy Symbol")
         self.time = time
@@ -157,8 +199,11 @@ class OptimalControlProblem:
         self.controls = _as_symbols(controls, "controls")
         self.params = _as_symbols(params, "params")
         self.name = name
+        #: The graph the expressions' outlined steps live on, when they have one
+        #: (:func:`~auto_optimal_control.averaged.averaged_transfer`).
+        self.graph: Graph | None = None
         # Properties proved by the constructor (see auto_optimal_control.certificates).
-        self.certified = dict(certified or {})
+        self.certified: Certified = Certified(**certified) if certified else Certified()
         if not self.states:
             raise ValueError("at least one state is required")
 
@@ -216,10 +261,10 @@ class OptimalControlProblem:
         self._check_symbols()
 
     @property
-    def free_final_time(self):
+    def free_final_time(self) -> bool:
         return self.final_time is None
 
-    def _as_state_dict(self, values, what):
+    def _as_state_dict(self, values: Mapping[sp.Symbol, Value], what: str) -> dict[sp.Symbol, sp.Expr]:
         out = {}
         for s, v in dict(values).items():
             if s not in self.states:
@@ -227,7 +272,9 @@ class OptimalControlProblem:
             out[s] = sp.sympify(v)
         return out
 
-    def _initial_values(self, initial_state):
+    def _initial_values(
+        self, initial_state: Sequence[Value] | Mapping[sp.Symbol, Value] | None,
+    ) -> dict[sp.Symbol, sp.Expr]:
         if initial_state is None:
             return {}
         if isinstance(initial_state, dict):
@@ -235,12 +282,12 @@ class OptimalControlProblem:
         values = list(initial_state)
         if len(values) != len(self.states):
             raise ValueError(f"initial_state has {len(values)} entries for {len(self.states)} states")
-        return {s: sp.sympify(v) for s, v in zip(self.states, values) if v is not None}
+        return {s: sp.sympify(v) for s, v in zip(self.states, values, strict=True) if v is not None}
 
-    def _check_symbols(self):
+    def _check_symbols(self) -> None:
         t, x, u, p = {self.time}, set(self.states), set(self.controls), set(self.params)
 
-        def check(expr, allowed, what):
+        def check(expr: sp.Expr, allowed: AbstractSet[sp.Symbol], what: str) -> None:
             extra = expr.free_symbols - allowed
             if extra:
                 raise ValueError(f"{what} depends on undeclared symbols {sorted(map(str, extra))}")
@@ -267,7 +314,7 @@ class OptimalControlProblem:
         if self.final_time is not None:
             check(self.final_time, p, "final_time")
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         label = f" {self.name!r}" if self.name else ""
         limits = (f"{len(self.path_constraints)} path constraints, "
                   if self.path_constraints else "")
