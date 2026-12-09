@@ -6,11 +6,11 @@ import sympy as sp
 
 pytest.importorskip("casadi")
 
-from auto_optimal_control import direct  # noqa: E402
-from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint  # noqa: E402
+from auto_optimal_control import direct
+from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
 
 
-def double_integrator(speed_limit=None):
+def double_integrator(speed_limit: float | None = None) -> OptimalControlProblem:
     t, x, v, u = sp.symbols("t x v u", real=True)
     limits = [PathConstraint(v - speed_limit, "v_max")] if speed_limit else []
     return OptimalControlProblem(time=t, states=[x, v], controls=[u], dynamics=[v, u],
@@ -18,7 +18,7 @@ def double_integrator(speed_limit=None):
                                  control_sets=[Box(u, -1, 1)], path_constraints=limits)
 
 
-def test_minimum_time_double_integrator_is_bang_bang():
+def test_minimum_time_double_integrator_is_bang_bang() -> None:
     sol = direct.solve(double_integrator(), [], intervals=40, tf_guess=3.0)
     assert sol.success
     assert sol.tf == pytest.approx(2.0, abs=1e-6)
@@ -27,7 +27,7 @@ def test_minimum_time_double_integrator_is_bang_bang():
     assert held[0][1] == pytest.approx(1.0, abs=1e-6)
 
 
-def test_speed_limit_gives_an_arc_and_a_nonnegative_multiplier():
+def test_speed_limit_gives_an_arc_and_a_nonnegative_multiplier() -> None:
     # Accelerate to v = 0.5, cruise, brake: tf = 0.5 + 1.5 + 0.5 = 2.5 for distance 1.
     sol = direct.solve(double_integrator(0.5), [], intervals=50, tf_guess=3.0)
     assert sol.success

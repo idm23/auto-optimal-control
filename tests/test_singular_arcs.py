@@ -9,39 +9,52 @@
   vanishing penalty).
 """
 
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 import sympy as sp
+from numpy.typing import NDArray
 
 from auto_optimal_control import examples
+from auto_optimal_control.expressions import substitute
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem
-from auto_optimal_control.shooting import (MultiArcShooting, SingleShooting,
-                                           parameter_continuation)
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, arc_values, parameter_continuation
+
+if TYPE_CHECKING:
+    from auto_optimal_control.build import Kernels
+    from auto_optimal_control.numeric import NumericSystem
+    from auto_optimal_control.pontryagin import PontryaginSystem
+    from auto_optimal_control.shooting import ShootingSolution
 
 GODDARD = list(examples.GODDARD_PARAMS)
 
 
-def fd_jacobian(f, v, h=1e-7):
+def fd_jacobian(
+    f: Callable[[NDArray[np.float64]], NDArray[np.float64]], v: NDArray[np.float64], h: float = 1e-7,
+) -> NDArray[np.float64]:
     return np.array([(f(v + h * e) - f(v - h * e)) / (2 * h) for e in np.eye(len(v))]).T
 
 
 @pytest.fixture(scope="module")
-def reg(compiled):
+def reg(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
     return compiled["singular_regulator"][2]
 
 
 @pytest.fixture(scope="module")
-def god(compiled):
+def god(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
     return compiled["goddard"][2]
 
 
 # -- derivation ---------------------------------------------------------------
 
-def test_regulator_singular_arc():
+def test_regulator_singular_arc() -> None:
     s = derive(examples.singular_regulator(), singular=True)
     (arc,) = s.singular_arcs
     x, lam, u = s.states[0], s.costates[0], s.controls[0]
+    assert arc is not None
     assert arc.derivatives == (lam, -2 * x, -2 * u)
     assert arc.law == {u: 0}
     assert arc.legendre_clebsch == 2
@@ -49,44 +62,46 @@ def test_regulator_singular_arc():
     assert arc.junction == (lam, -2 * x)
 
 
-def test_goddard_singular_control_keeps_the_junction_conditions():
+def test_goddard_singular_control_keeps_the_junction_conditions() -> None:
     """Along F(u_s), d/dt (S, S') = (S', S''(u_s)) = (S', 0) at any point."""
     s = derive(examples.goddard(), singular=True)
     (arc,) = s.singular_arcs
     z = s.z
     rng = np.random.default_rng(1)
-    params = dict(zip(s.params, GODDARD))
+    params = dict(zip(s.params, GODDARD, strict=True))
     for _ in range(3):
-        point = dict(zip(z, [1.01, 0.1, 0.8, -1.0, -0.3, -0.5] + rng.normal(0, 0.05, 6)))
+        base = np.array([1.01, 0.1, 0.8, -1.0, -0.3, -0.5])
+        point = dict(zip(z, (base + rng.normal(0, 0.05, base.size)).tolist(), strict=True))
         point.update(params)
-        S, S1 = arc.junction
-        F = [e.subs(point) for e in arc.dynamics]
-        d0 = sum(sp.diff(S, zi).subs(point) * fi for zi, fi in zip(z, F))
-        d1 = sum(sp.diff(S1, zi).subs(point) * fi for zi, fi in zip(z, F))
-        assert float(d0) == pytest.approx(float(S1.subs(point)), rel=1e-12)
+        assert arc is not None
+        s_mat, s1 = arc.junction
+        rhs = [substitute(e, point) for e in arc.dynamics]
+        d0 = sum(substitute(sp.diff(s_mat, zi), point) * fi for zi, fi in zip(z, rhs, strict=True))
+        d1 = sum(substitute(sp.diff(s1, zi), point) * fi for zi, fi in zip(z, rhs, strict=True))
+        assert float(d0) == pytest.approx(float(substitute(s1, point)), rel=1e-12)
         assert abs(float(d1)) < 1e-9
 
 
-def test_singular_arcs_are_opt_in():
+def test_singular_arcs_are_opt_in() -> None:
     s = derive(examples.singular_regulator())
     assert s.singular_arcs == (None,)
     assert "singular=True" in s.singular_unsupported[0]
 
 
-def test_order_two_is_unsupported():
+def test_order_two_is_unsupported() -> None:
     # Minimum-time double integrator: S = lam_v, S' = -lam_x, S'' = 0.
     s = derive(examples.double_integrator_min_time(), singular=True)
     assert s.singular_arcs == (None,)
     assert "order 2" in s.singular_unsupported[0]
 
 
-def test_unit_vector_is_unsupported():
+def test_unit_vector_is_unsupported() -> None:
     s = derive(examples.planar_low_thrust_fuel(), singular=True)
     assert s.singular_arcs == (None,)
     assert "unit-vector" in s.singular_unsupported[0]
 
 
-def test_other_bounded_controls_are_unsupported():
+def test_other_bounded_controls_are_unsupported() -> None:
     t, x, y, u, w = sp.symbols("t x y u w", real=True)
     prob = OptimalControlProblem(
         time=t, states=[x, y], controls=[u, w], dynamics=[u, w], running_cost=x ** 2 + w ** 2,
@@ -98,26 +113,26 @@ def test_other_bounded_controls_are_unsupported():
 
 # -- kernels ------------------------------------------------------------------
 
-def test_goddard_singular_kernels(god):
+def test_goddard_singular_kernels(god: "Kernels") -> None:
     rng = np.random.default_rng(2)
     z = np.array([1.01, 0.1, 0.8, -1.0, -0.3, -0.5]) + rng.normal(0, 0.05, 6)
-    F = god.singular_rhs(0, 0.0, z, GODDARD)
-    N, Nt, Nz = god.singular_junction(0, 0.0, z, GODDARD)
-    assert Nt[0] + Nz[0] @ F == pytest.approx(N[1], rel=1e-10)
-    assert abs(Nt[1] + Nz[1] @ F) < 1e-8 * np.abs(Nz[1] * F).max()
-    A = god.singular_jacobian(0, 0.0, z, GODDARD)
+    f = god.singular_rhs(0, 0.0, z, GODDARD)
+    n, n_t, n_z = god.singular_junction(0, 0.0, z, GODDARD)
+    assert n_t[0] + n_z[0] @ f == pytest.approx(n[1], rel=1e-10)
+    assert abs(n_t[1] + n_z[1] @ f) < 1e-8 * np.abs(n_z[1] * f).max()
+    a = god.singular_jacobian(0, 0.0, z, GODDARD)
     fd = fd_jacobian(lambda w: god.singular_rhs(0, 0.0, w, GODDARD), z)
-    assert np.allclose(A, fd, rtol=1e-6, atol=1e-6 * np.abs(A).max())
+    assert np.allclose(a, fd, rtol=1e-6, atol=1e-6 * np.abs(a).max())
     # The thrust is S'' = 0 solved for u: on the arc H does not depend on it.
     u_s = god.singular_control(0, 0.0, z, GODDARD)
     assert god.singular_hamiltonian(0, 0.0, z, GODDARD) == pytest.approx(
-        god.hamiltonian(0, z, GODDARD) + N[0] * (u_s[0] - god.control(0, z, GODDARD)[0]),
+        god.hamiltonian(0, z, GODDARD) + n[0] * (u_s[0] - god.control(0, z, GODDARD)[0]),
         rel=1e-12)
     with pytest.raises(ValueError, match="out of range"):
         god.singular_rhs(1, 0.0, z, GODDARD)
 
 
-def test_frozen_propagation(reg):
+def test_frozen_propagation(reg: "Kernels") -> None:
     # From x = 1 with lam = 1 (S > 0, the law picks u = -1), held at +1.
     r = reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], arc=[1], frozen=[0])
     assert r["z"][0] == pytest.approx(2.0, abs=1e-12)
@@ -126,7 +141,9 @@ def test_frozen_propagation(reg):
         reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], frozen=[1])
 
 
-def test_singular_kernels_need_derivation(compiled):
+def test_singular_kernels_need_derivation(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     k = compiled["min_time"][2]
     assert k.SINGULAR_ARCS == (False,)
     with pytest.raises(ValueError, match="no singular-arc kernels"):
@@ -135,15 +152,15 @@ def test_singular_kernels_need_derivation(compiled):
 
 # -- shooting -----------------------------------------------------------------
 
-@pytest.mark.parametrize("T, a", [(4.0, 1.0), (3.0, 0.5)])
-def test_regulator_exact(reg, T, a):
-    sh = MultiArcShooting(reg, [T, a], [("singular", "u", "lower", "upper")])
-    v = sh.pack_arcs(sh.pack([0.8 * a * a], [-0.5]), [(1.2 * a, T - 0.7 * a)])
-    R, J = sh.residual_jacobian(v)
-    assert np.allclose(J, fd_jacobian(sh.residual, v), atol=1e-6)
+@pytest.mark.parametrize("duration, a", [(4.0, 1.0), (3.0, 0.5)])
+def test_regulator_exact(reg: "Kernels", duration: float, a: float) -> None:
+    sh = MultiArcShooting(reg, [duration, a], [("singular", "u", "lower", "upper")])
+    v = sh.pack_arcs(sh.pack([0.8 * a * a], [-0.5]), [(1.2 * a, duration - 0.7 * a)])
+    _res, jac = sh.residual_jacobian(v)
+    assert np.allclose(jac, fd_jacobian(sh.residual, v), atol=1e-6)
     sol = sh.solve(v)
     assert sol.success and sol.max_violation == 0.0
-    assert sol.v == pytest.approx([a * a, -a * a, a, T - a], abs=1e-10)
+    assert sol.v == pytest.approx([a * a, -a * a, a, duration - a], abs=1e-10)
     assert sh.cost(sol.v) == pytest.approx(2 * a ** 3 / 3, abs=1e-12)
     d = sh.diagnostics(sol.v)
     assert d["singular_legendre"] == [(2.0, 2.0)]
@@ -154,20 +171,22 @@ def test_regulator_exact(reg, T, a):
     on = tr["singular"] == 0
     assert np.abs(tr["z"][on, 0]).max() < 1e-12
     assert set(tr["u"][~on, 0]) == {-1.0, 1.0}
-    assert tr["junctions"] == pytest.approx([a, T - a], abs=1e-10)
+    assert tr["junctions"] == pytest.approx([a, duration - a], abs=1e-10)
 
 
-def test_switch_jacobian(reg):
+def test_switch_jacobian(reg: "Kernels") -> None:
     """A switch time is an unknown: the Jacobian chains the jump in F through dz/dt_s."""
     sh = MultiArcShooting(reg, [4.0, 1.0], [("switch", "u"), ("singular", "u", "upper", "lower")])
     assert sh.frozen == {0: 0}
     v = sh.pack_arcs(sh.pack([0.5], [0.2]), [0.4, (0.9, 2.5)])
-    R, J = sh.residual_jacobian(v)
-    assert len(R) == len(v) == 5
-    assert np.allclose(J, fd_jacobian(sh.residual, v), atol=1e-6)
+    res, jac = sh.residual_jacobian(v)
+    assert len(res) == len(v) == 5
+    assert np.allclose(jac, fd_jacobian(sh.residual, v), atol=1e-6)
 
 
-def test_structure_errors(reg, compiled):
+def test_structure_errors(
+    reg: "Kernels", compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     with pytest.raises(ValueError, match="before, after"):
         MultiArcShooting(reg, [4.0, 1.0], [("singular", "u")])
     with pytest.raises(ValueError, match="entered from"):
@@ -182,7 +201,9 @@ def test_structure_errors(reg, compiled):
         MultiArcShooting(reg, [4.0, 1.0], [("bang", "u")])
 
 
-def test_regulator_from_smoothed(reg, compiled):
+def test_regulator_from_smoothed(
+    reg: "Kernels", compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """The smoothed regulator at eps = 0.1 seeds the exact solve.
 
     Smoothed single shooting does not get much lower: between the ramps
@@ -208,17 +229,17 @@ def test_regulator_from_smoothed(reg, compiled):
 
 # -- Goddard ------------------------------------------------------------------
 
-def test_goddard_exact(god):
+def test_goddard_exact(god: "Kernels") -> None:
     """Full thrust, singular, coast. With the thrust held at its bounds on the
     free arcs, the exact structure converges from a rough guess."""
     sh = MultiArcShooting(god, GODDARD, [("singular", "u", "upper", "lower")])
     v = sh.pack_arcs(sh.pack([-2.5, -0.18, 0.005], [-0.03], 0.2), [(0.03, 0.1)])
     exact = sh.solve(v)
     assert exact.success and exact.max_violation == 0.0
-    R, J = sh.residual_jacobian(exact.v)
-    assert np.allclose(J, fd_jacobian(sh.residual, exact.v, h=1e-8), rtol=1e-4,
-                       atol=1e-5 * np.abs(J).max())
-    t_in, t_out = sh.unpack_arcs(exact.v)[0]
+    _res, jac = sh.residual_jacobian(exact.v)
+    assert np.allclose(jac, fd_jacobian(sh.residual, exact.v, h=1e-8), rtol=1e-4,
+                       atol=1e-5 * np.abs(jac).max())
+    t_in, t_out = arc_values(sh.unpack_arcs(exact.v)[0])
     traj = sh.trajectory(exact.v)
     assert traj["z"][-1, 0] == pytest.approx(1.01283692, abs=1e-8)
     assert exact.tf == pytest.approx(0.19885626, abs=1e-8)
@@ -234,7 +255,9 @@ def test_goddard_exact(god):
 # -- Goddard with a dynamic-pressure limit ------------------------------------
 
 @pytest.fixture(scope="module")
-def god_q_solution(god, compiled):
+def god_q_solution(
+    god: "Kernels", compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> "tuple[MultiArcShooting, ShootingSolution]":
     """Full thrust, ride q = 10, singular, coast, seeded from the free solution."""
     kq = compiled["goddard_q"][2]
     free = MultiArcShooting(god, GODDARD, [("singular", "u", "upper", "lower")])
@@ -242,18 +265,20 @@ def god_q_solution(god, compiled):
     params = list(examples.GODDARD_Q_PARAMS)
     sh = MultiArcShooting(kq, params, [("boundary", "q_max"),
                                        ("singular", "u", "upper", "lower", "joined")])
-    t_out = free.unpack_arcs(fsol.v)[0][1]
+    t_out = arc_values(free.unpack_arcs(fsol.v)[0])[1]
     return sh, sh.solve(sh.pack_arcs(fsol.v, [(0.015, 0.05, [0.0]), t_out]))
 
 
-def test_goddard_dynamic_pressure(god_q_solution):
+def test_goddard_dynamic_pressure(god_q_solution: "tuple[MultiArcShooting, ShootingSolution]") -> None:
     sh, sol = god_q_solution
     assert sol.success and sol.max_violation < 1e-10
     assert len(sol.v) == 9               # base 5, boundary (t_in, t_out, pi), singular exit
-    R, J = sh.residual_jacobian(sol.v)
-    assert np.allclose(J, fd_jacobian(sh.residual, sol.v, h=1e-8), rtol=1e-4,
-                       atol=1e-5 * np.abs(J).max())
-    (b_in, b_out, pi), s_out = sh.unpack_arcs(sol.v)
+    _res, jac = sh.residual_jacobian(sol.v)
+    assert np.allclose(jac, fd_jacobian(sh.residual, sol.v, h=1e-8), rtol=1e-4,
+                       atol=1e-5 * np.abs(jac).max())
+    boundary, s_out = sh.unpack_arcs(sol.v)
+    b_in, b_out, pi = arc_values(boundary)
+    assert isinstance(s_out, float)              # the joined singular arc's exit
     assert 0 < b_in < b_out < s_out < sol.tf
     tr = sh.trajectory(sol.v, n_points=4001)
     # Graichen & Petit (2008) report 1.01271727, approaching the limit from
@@ -267,12 +292,12 @@ def test_goddard_dynamic_pressure(god_q_solution):
     on = tr["arc"] == 0
     assert np.abs(q[on] - 10).max() < 1e-9
     d = sh.diagnostics(sol.v)
-    assert pi[0] > 0 and d["boundary_mu"][0][0] > -1e-12
+    assert np.atleast_1d(pi)[0] > 0 and d["boundary_mu"][0][0] > -1e-12
     assert d["boundary_bound_violation"] == [0.0] and d["singular_bound_violation"] == [0.0]
     assert d["singular_legendre"][0][0] > 0
     assert d["held_sign_violation"][0] < 1e-10
 
 
-def test_joined_needs_a_boundary_arc(god):
+def test_joined_needs_a_boundary_arc(god: "Kernels") -> None:
     with pytest.raises(ValueError, match="must follow a boundary arc"):
         MultiArcShooting(god, GODDARD, [("singular", "u", "upper", "lower", "joined")])

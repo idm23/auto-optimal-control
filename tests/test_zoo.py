@@ -19,13 +19,18 @@ they need is written up in ``docs/zoo.md``:
 
 import sys
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 
-from zoo import ZOO, costate_sampler  # noqa: E402
+from zoo import ZOO, costate_sampler
+
+if TYPE_CHECKING:
+    from pytest import ParameterSet
 
 #: Relative agreement with the catalogue's objective, a discretization on 200 to 600
 #: steps (the first run's largest difference was 1.3e-4, on mountain_car).
@@ -54,7 +59,7 @@ TABLED = {
 }
 
 
-def _params():
+def _params() -> "Iterator[str | ParameterSet | None]":
     for name in ZOO:
         if name in TABLED:
             yield pytest.param(name, marks=pytest.mark.xfail(reason=TABLED[name], run=False))
@@ -64,15 +69,20 @@ def _params():
 
 @pytest.mark.slow
 @pytest.mark.parametrize("name", list(_params()))
-def test_zoo_problem_reaches_the_catalogue_objective(name, kernel_cache):
+def test_zoo_problem_reaches_the_catalogue_objective(name: str, kernel_cache: Path) -> None:
     from auto_optimal_control.homotopy import Homotopy
     case = ZOO[name]()
     problem = case.problem
+    assert problem is not None, case.unsupported
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         h = Homotopy(problem, cache_dir=kernel_cache)
     h.solve_seconds = h.active_set_seconds = 300.0
-    final = (case.tf_guess / 3, case.tf_guess * 3) if problem.free_final_time else None
+    tf_guess = case.tf_guess
+    final = None
+    if problem.free_final_time:
+        assert tf_guess is not None, "a free final time has the catalogue's guess"
+        final = (tf_guess / 3, tf_guess * 3)
     r = h.solve([], costate_sampler("box", len(problem.states), 10.0), final, seed=0)
     assert r.exact, r.message
     rel = abs(r.objective - case.reference) / abs(case.reference)

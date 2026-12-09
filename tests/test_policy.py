@@ -1,6 +1,8 @@
 """Degenerate problems found from the statement, and the policies that make them unique."""
 
 import warnings
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -8,20 +10,23 @@ import sympy as sp
 
 from auto_optimal_control import examples
 from auto_optimal_control.homotopy import Homotopy
-from auto_optimal_control.policy import (IllPosedProblem, Lexicographic, SecondaryCost,
-                                         analyze, resolve)
+from auto_optimal_control.policy import IllPosedProblemError, Lexicographic, SecondaryCost, analyze, resolve
+from auto_optimal_control.pontryagin import BoundaryArc
 from auto_optimal_control.problem import Box, OptimalControlProblem
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 DEGENERATE = {"two_link_arm_min_time", "two_axes_min_time"}
 
 
 @pytest.mark.parametrize("name", list(examples.all_examples()))
-def test_only_the_degenerate_examples_are_flagged(name):
+def test_only_the_degenerate_examples_are_flagged(name: str) -> None:
     a = analyze(examples.all_examples()[name])
     assert a.degenerate == (name in DEGENERATE), str(a)
 
 
-def test_two_axes_are_separable_and_both_slack():
+def test_two_axes_are_separable_and_both_slack() -> None:
     a = analyze(examples.two_axes_min_time())
     assert a.degenerate and a.separable and a.pure_minimum_time
     assert [c.controls for c in a.controlled] == [(sp.Symbol("j1", real=True),),
@@ -29,19 +34,23 @@ def test_two_axes_are_separable_and_both_slack():
     assert len(a.slack) == 2 and not a.linked_by
 
 
-def test_torque_limits_link_the_arm_joints_but_do_not_remove_the_freedom():
+def test_torque_limits_link_the_arm_joints_but_do_not_remove_the_freedom() -> None:
     a = analyze(examples.two_link_arm_min_time())
     assert a.degenerate and not a.separable
     assert set(a.linked_by) == {"tau1_max", "tau1_min", "tau2_max", "tau2_min"}
     assert "only while they are active" in str(a)
 
 
-def test_one_axis_in_minimum_time_is_fine():
+def test_one_axis_in_minimum_time_is_fine() -> None:
     a = analyze(examples.jerk_limited_move())
     assert not a.degenerate and len(a.controlled) == 1 and a.time_priced
 
 
-def _axes(cost, final_time=None, coupled=False):
+def _axes(
+    cost: Callable[[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol], int | sp.Expr],
+    final_time: int | None = None,
+    coupled: bool = False,
+) -> OptimalControlProblem:
     t = sp.Symbol("t", real=True)
     x1, v1, x2, v2, u1, u2 = sp.symbols("x1 v1 x2 v2 u1 u2", real=True)
     return OptimalControlProblem(
@@ -51,7 +60,7 @@ def _axes(cost, final_time=None, coupled=False):
         final_time=final_time, control_sets=[Box(u1, -1, 1), Box(u2, -1, 1)])
 
 
-def test_rules():
+def test_rules() -> None:
     # Coupled through the dynamics: one component, so minimum time is fine.
     assert not analyze(_axes(lambda u1, u2, x1, x2: 1, coupled=True)).degenerate
     # Each axis priced: unique.
@@ -64,7 +73,7 @@ def test_rules():
     assert not analyze(_axes(lambda u1, u2, x1, x2: (x1 - x2) ** 2, final_time=3)).degenerate
 
 
-def test_unbounded_linear_control_is_flagged():
+def test_unbounded_linear_control_is_flagged() -> None:
     t, x, v, u = sp.symbols("t x v u", real=True)
     p = OptimalControlProblem(time=t, states=[x, v], controls=[u], dynamics=[v, u],
                               running_cost=1, initial_state=[0, 0], final_state={x: 1, v: 0})
@@ -77,19 +86,19 @@ def test_unbounded_linear_control_is_flagged():
         Lexicographic().check(a)
 
 
-def test_secondary_cost_scales_each_control_by_its_bound():
+def test_secondary_cost_scales_each_control_by_its_bound() -> None:
     p = examples.two_link_arm_min_time()
     q = SecondaryCost(0.01).apply(p, analyze(p))
     j1, j2 = p.controls
-    jmax = [s for s in p.params if s.name == "j_max"][0]
+    jmax = next(s for s in p.params if s.name == "j_max")
     assert sp.simplify(q.running_cost - 1 - 0.01 * (j1 ** 2 + j2 ** 2) / jmax ** 2 / 2) == 0
 
 
-def test_resolve():
+def test_resolve() -> None:
     a = analyze(examples.two_axes_min_time())
     assert isinstance(resolve("auto", a), SecondaryCost)
     assert resolve("as_stated", a) is None
-    with pytest.raises(IllPosedProblem, match="Choose a policy"):
+    with pytest.raises(IllPosedProblemError, match="Choose a policy"):
         resolve("strict", a)
     with pytest.raises(ValueError, match="policy must be"):
         resolve("fastest", a)
@@ -97,11 +106,11 @@ def test_resolve():
     assert resolve("auto", fine) is None and resolve("strict", fine) is None
 
 
-def test_lexicographic_stages_split_the_axes():
+def test_lexicographic_stages_split_the_axes() -> None:
     p = examples.two_axes_min_time()
     parts, final = Lexicographic(0.05).stages(p, analyze(p))
     assert [idx for _, idx in parts] == [[0, 1, 2], [3, 4, 5]]
-    for sub, idx in parts:
+    for sub, _idx in parts:
         assert sub.free_final_time and len(sub.states) == 3 and len(sub.terminal_constraints) == 3
         assert not analyze(sub).degenerate
     assert not final.free_final_time and final.final_time == final.params[-1]
@@ -110,7 +119,7 @@ def test_lexicographic_stages_split_the_axes():
                                analyze(examples.two_link_arm_min_time()))
 
 
-def test_homotopy_warns_when_it_applies_the_default():
+def test_homotopy_warns_when_it_applies_the_default() -> None:
     with pytest.warns(UserWarning, match="Applied the default policy"):
         h = Homotopy(examples.two_axes_min_time())
     assert isinstance(h.policy, SecondaryCost) and h.problem is not h.stated
@@ -120,7 +129,7 @@ def test_homotopy_warns_when_it_applies_the_default():
         assert "0.1" in h.policy_text
         h = Homotopy(examples.jerk_limited_move())
         assert h.policy is None and h.problem is h.stated
-    with pytest.raises(IllPosedProblem):
+    with pytest.raises(IllPosedProblemError):
         Homotopy(examples.two_axes_min_time(), policy="strict")
 
 
@@ -128,21 +137,26 @@ T1 = (32 * 10.0) ** (1 / 3)        # axis 1 alone: (32 D1 / J)^(1/3)
 
 
 @pytest.mark.slow
-def test_two_axes_secondary_cost_approaches_the_minimum_time():
+def test_two_axes_secondary_cost_approaches_the_minimum_time() -> None:
     h = Homotopy(examples.two_axes_min_time(), policy=SecondaryCost(1e-3))
     r = h.solve([1.0, 10.0, 2.0], ([-3] * 6, [3] * 6), (2.0, 20.0))
     assert r.exact and "secondary cost" in r.policy
+    assert r.solution is not None
     assert 0 < r.solution.tf - T1 < 1e-5
 
 
 @pytest.mark.slow
-def test_two_axes_lexicographic_is_bang_bang_then_quintic():
+def test_two_axes_lexicographic_is_bang_bang_then_quintic() -> None:
     h = Homotopy(examples.two_axes_min_time(), policy=Lexicographic(0.01))
     r = h.solve([1.0, 10.0, 2.0], ([-3] * 6, [3] * 6), (2.0, 20.0))
     assert r.exact and len(r.stages) == 2
+    assert r.stages[0].solution is not None
     assert r.stages[0].solution.tf == pytest.approx(T1, rel=1e-10)
+    assert r.stages[1].solution is not None
     assert r.stages[1].solution.tf == pytest.approx(4.0, rel=1e-10)     # (32 * 2)^(1/3)
+    assert r.solution is not None
     assert r.solution.tf == pytest.approx(1.01 * T1, rel=1e-12)
+    assert r.shooting is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=2001)
     s = tr["t"] / tr["t"][-1]
     # The slack axis, minimizing its jerk energy in the time given, is the quintic.
@@ -150,7 +164,7 @@ def test_two_axes_lexicographic_is_bang_bang_then_quintic():
     assert np.abs(tr["u"][:, 0]).max() <= 1.0 + 1e-12
 
 
-def test_riding_a_torque_limit_keeps_the_jerks_within_their_bounds():
+def test_riding_a_torque_limit_keeps_the_jerks_within_their_bounds() -> None:
     """One limit ridden with two bounded controls leaves a line of controls; the
     law is the best point on it within the box, and mu the multiplier of the
     rows of the controls off their bounds (Karush-Kuhn-Tucker)."""
@@ -158,30 +172,31 @@ def test_riding_a_torque_limit_keeps_the_jerks_within_their_bounds():
     p = SecondaryCost().apply(p0, analyze(p0))
     from auto_optimal_control.pontryagin import derive
     pmp = derive(p)
-    P = [1, 1, 1, 1, 1.5, 1.0, 1.0, 2.5, 0.9]
+    p_mat = [1, 1, 1, 1, 1.5, 1.0, 1.0, 2.5, 0.9]
     rng = np.random.default_rng(1)
     mu_s = sp.Symbol("mu_check")
     for sc in (pmp.path_constraints[0], pmp.path_constraints[2]):
         arc, gq = sc.boundary, sc.derivatives[-1]
+        assert isinstance(arc, BoundaryArc)
         args = list(pmp.z) + list(p.params)
         law = sp.lambdify(args, [arc.control[c] for c in p.controls])
         mu = sp.lambdify(args, arc.multiplier)
-        L = (p.running_cost + sum(lam * f for lam, f in zip(pmp.costates, p.dynamics))
-             + mu_s * gq)
+        ell = (p.running_cost + sum(lam * f for lam, f in zip(pmp.costates, p.dynamics, strict=True))
+               + mu_s * gq)
         rate = sp.lambdify(args + list(p.controls), gq)
         grad = sp.lambdify(args + list(p.controls) + [mu_s],
-                           [sp.diff(L, c) for c in p.controls])
+                           [sp.diff(ell, c) for c in p.controls])
         clipped = infeasible = 0
         for _ in range(500):
             z = rng.uniform(-1, 1, 12) * np.r_[[1.0] * 6, [0.05] * 6]
-            u = np.array(law(*z, *P))
+            u = np.array(law(*z, *p_mat))
             if np.abs(u).max() > 1 + 1e-12:
                 infeasible += 1        # no point of the line within the box
                 continue
             at = np.abs(np.abs(u) - 1) < 1e-12
             clipped += at.any()
-            assert abs(rate(*z, *P, *u)) < 1e-9
-            gr = np.array(grad(*z, *P, *u, mu(*z, *P)))
+            assert abs(rate(*z, *p_mat, *u)) < 1e-9
+            gr = np.array(grad(*z, *p_mat, *u, mu(*z, *p_mat)))
             assert np.all(np.abs(gr[~at]) < 1e-9)
             # At a bound, H + mu g^(q) decreases outward: the bound is what holds u.
             assert np.all(gr[at] * np.sign(u[at]) <= 1e-9)
@@ -195,16 +210,21 @@ ARM = [1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0]     # m1, m2, l1, l2, q1f, q2f, j_max
 @pytest.mark.parametrize("tau, arcs", [((100.0, 100.0), ()),
                                        ((2.2, 2.0), ("tau1_max", "tau1_min")),
                                        ((1.5, 0.4), ("tau2_max", "tau1_min", "tau2_min"))])
-def test_two_link_arm_in_minimum_time(tau, arcs, kernel_cache):
+def test_two_link_arm_in_minimum_time(tau: tuple[float, float], arcs: Sequence[str], kernel_cache: "Path") -> None:
     h = Homotopy(examples.two_link_arm_min_time(), cache_dir=kernel_cache)
     r = h.solve(ARM + list(tau), ([-3] * 6, [3] * 6), (1.0, 20.0))
     assert r.exact and "secondary cost" in r.policy
     assert tuple(dict.fromkeys(name for _, name in r.arcs)) == arcs
+    assert r.shooting is not None
+    assert r.solution is not None
     tr = r.shooting.trajectory(r.solution.v, n_points=4001)
-    tau1, tau2 = examples.two_link_arm_torques(*ARM[:4], *tr["z"][:, 1:6].T)
+    m1, m2, l1, l2 = ARM[:4]
+    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     assert np.abs(tr["u"]).max() <= 1 + 1e-9
     assert np.abs(tau1).max() <= tau[0] + 1e-8 and np.abs(tau2).max() <= tau[1] + 1e-8
     # Jerk alone limits joint 1 to (32 q1f / j_max)^(1/3); torque limits only slow it.
     assert r.solution.tf > (32 * 1.5) ** (1 / 3)
     if not arcs:
+        assert r.solution is not None
         assert r.solution.tf == pytest.approx((32 * 1.5) ** (1 / 3), rel=1e-3)

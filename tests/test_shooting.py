@@ -1,22 +1,33 @@
 """SingleShooting: unknown layout, exact Jacobian, solving, continuation."""
 
 import time
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, NoReturn
 
 import numpy as np
 import pytest
 import sympy as sp
+from numpy.typing import NDArray
 from scipy.linalg import expm
 
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import OptimalControlProblem
-from auto_optimal_control.shooting import (ShootingError, ShootingSolution, SingleShooting,
-                                           continuation)
+from auto_optimal_control.shooting import ShootingError, ShootingSolution, SingleShooting, continuation
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from numpy.random import Generator
+
+    from auto_optimal_control.build import Kernels
+    from auto_optimal_control.numeric import NumericSystem
+    from auto_optimal_control.pontryagin import PontryaginSystem
 
 MIN_TIME = [2.0, 1.0, 0.0]             # u_max, x(0), v(0)
 
 
-def fd_jacobian(shoot, v, h=1e-6):
+def fd_jacobian(shoot: SingleShooting, v: NDArray[np.float64], h: float = 1e-6) -> NDArray[np.float64]:
     cols = []
     for i in range(len(v)):
         e = np.zeros(len(v))
@@ -26,17 +37,17 @@ def fd_jacobian(shoot, v, h=1e-6):
 
 
 @pytest.fixture(scope="module")
-def free_start(kernel_cache):
+def free_start(kernel_cache: "Path") -> "Kernels":
     """x' = -x + u, L = (x^2 + u^2)/2, x(0) free, x(T) = 1: a free initial state."""
     t, x, u = sp.symbols("t x u", real=True)
-    T = sp.Symbol("T", positive=True)
+    duration = sp.Symbol("T", positive=True)
     problem = OptimalControlProblem(
-        name="free_start", time=t, states=[x], controls=[u], params=[T], dynamics=[-x + u],
-        running_cost=(x ** 2 + u ** 2) / 2, final_state={x: 1}, final_time=T)
+        name="free_start", time=t, states=[x], controls=[u], params=[duration], dynamics=[-x + u],
+        running_cost=(x ** 2 + u ** 2) / 2, final_state={x: 1}, final_time=duration)
     return build_kernels(derive(problem), cache_dir=kernel_cache)
 
 
-def test_layout_min_time(compiled):
+def test_layout_min_time(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
     k = compiled["min_time"][2]
     shoot = SingleShooting(k, MIN_TIME)
     assert shoot.n_unknowns == 2 + 2 + 1           # lam0, nu, tf
@@ -53,7 +64,9 @@ def test_layout_min_time(compiled):
         SingleShooting(k, [1.0])
 
 
-def test_min_time_solve_matches_closed_form(compiled):
+def test_min_time_solve_matches_closed_form(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     k = compiled["min_time"][2]
     shoot = SingleShooting(k, MIN_TIME)
     umax, a = MIN_TIME[0], MIN_TIME[1]
@@ -72,7 +85,9 @@ def test_min_time_solve_matches_closed_form(compiled):
     np.testing.assert_allclose(tr["switch_times"], [ts], rtol=1e-10)
 
 
-def test_newton_polishes_a_near_guess_past_the_tolerance(compiled):
+def test_newton_polishes_a_near_guess_past_the_tolerance(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """solve_newton: from a guess close to the answer it converges quadratically, takes
     one step past ``tol`` (``polish``), and stops at the first step that does not help."""
     k = compiled["min_time"][2]
@@ -93,7 +108,9 @@ def test_newton_polishes_a_near_guess_past_the_tolerance(compiled):
     assert not far.success
 
 
-def test_line_newton_reaches_the_answer_and_fails_cleanly(compiled):
+def test_line_newton_reaches_the_answer_and_fails_cleanly(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """solve_line_newton (Rule R90): from a guess near the answer it converges to it with
     fresh Jacobians, and from one it cannot improve along Newton's direction it fails
     cleanly, leaving MINPACK to the caller, at least as low as solve_newton gets."""
@@ -115,7 +132,9 @@ def test_line_newton_reaches_the_answer_and_fails_cleanly(compiled):
     assert not stuck.success
 
 
-def test_chord_and_newton_stop_where_the_start_cannot_be_propagated(compiled):
+def test_chord_and_newton_stop_where_the_start_cannot_be_propagated(
+    monkeypatch: pytest.MonkeyPatch, compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """A start whose propagation fails has no Jacobian. _safe's stand-in (a large
     residual, the identity) read as one gives the step -R, moving every unknown by
     1e6, so both iterations stop there instead, with _safe's residual."""
@@ -125,12 +144,12 @@ def test_chord_and_newton_stop_where_the_start_cannot_be_propagated(compiled):
     v = shoot.guess_multipliers([1.0, 1.0], tf=1.0)
     calls = []
 
-    def fails(x, *a, **kw):
+    def fails(x: NDArray[np.float64]) -> NoReturn:
         calls.append(np.array(x))
         raise ShootingError("propagation failed", "free_failed")
 
-    shoot.residual_jacobian = fails
-    shoot.residual = fails
+    monkeypatch.setattr(shoot, "residual_jacobian", fails)
+    monkeypatch.setattr(shoot, "residual", fails)
     for solve in (shoot.solve_chord, shoot.solve_newton, shoot.solve_line_newton):
         calls.clear()
         sol = solve(v)
@@ -139,7 +158,7 @@ def test_chord_and_newton_stop_where_the_start_cannot_be_propagated(compiled):
         assert sol.residual_norm == np.linalg.norm(np.full(len(v), 1e6))
 
 
-def test_zermelo_solve(compiled):
+def test_zermelo_solve(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
     k = compiled["zermelo"][2]
     p = [1.0, 1.0, 1.0, 0.5]
     shoot = SingleShooting(k, p)
@@ -150,7 +169,9 @@ def test_zermelo_solve(compiled):
     assert abs(k.hamiltonian(0.0, sol.z0, p)) < 1e-10
 
 
-def test_trajectory_integrates_with_the_shootings_options(compiled):
+def test_trajectory_integrates_with_the_shootings_options(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """trajectory() is the shooting's own integration, at its tolerances, not the
     kernels' defaults: replayed at the defaults, a minimum-fuel orbit raise solved at
     rtol 1e-12 gained a switch and missed its target by 0.018."""
@@ -167,7 +188,9 @@ def test_trajectory_integrates_with_the_shootings_options(compiled):
     assert np.abs(tight - own).max() > 1e-9
 
 
-def test_past_the_deadline_every_propagation_fails_and_a_solve_stops(compiled):
+def test_past_the_deadline_every_propagation_fails_and_a_solve_stops(
+    monkeypatch: pytest.MonkeyPatch, compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
     """SingleShooting.deadline (set by Homotopy.solve from solve_seconds) fails every
     propagation once passed, so a root-find stops instead of carrying a solve past its
     cap; before it, nothing changes."""
@@ -177,9 +200,9 @@ def test_past_the_deadline_every_propagation_fails_and_a_solve_stops(compiled):
     guess = shoot.pack([-0.7, -0.7], [-0.7, -0.7], tf=1.0)
     saved = SingleShooting.deadline
     try:
-        SingleShooting.deadline = time.perf_counter() + 3600
+        monkeypatch.setattr(SingleShooting, "deadline", time.perf_counter() + 3600)
         assert shoot.solve(guess).success
-        SingleShooting.deadline = 0.0
+        monkeypatch.setattr(SingleShooting, "deadline", 0.0)
         with pytest.raises(ShootingError) as err:
             shoot.residual(guess)
         assert err.value.failure == "deadline"
@@ -190,7 +213,7 @@ def test_past_the_deadline_every_propagation_fails_and_a_solve_stops(compiled):
         SingleShooting.deadline = saved
 
 
-def test_free_initial_state(free_start):
+def test_free_initial_state(free_start: "Kernels") -> None:
     shoot = SingleShooting(free_start, [1.0])
     assert shoot.n_free == 1 and shoot.n_unknowns == 1 + 1 + 1     # x0, lam0, nu
     v = shoot.pack([0.3], [0.1], x0_free=[0.5])
@@ -203,11 +226,11 @@ def test_free_initial_state(free_start):
     tr = shoot.trajectory(sol.v, n_points=3)
     assert abs(tr["z"][-1, 0] - 1.0) < 1e-10
     # Closed form: u = -lam, so (x, lam)' = A (x, lam) with lam(0) = 0.
-    E = expm(np.array([[-1.0, -1.0], [-1.0, 1.0]]))
-    assert abs(sol.x0[0] - 1.0 / E[0, 0]) < 1e-10
+    e = expm(np.array([[-1.0, -1.0], [-1.0, 1.0]]))
+    assert abs(sol.x0[0] - 1.0 / e[0, 0]) < 1e-10
 
 
-def test_failed_propagation(compiled):
+def test_failed_propagation(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
     k = compiled["min_time"][2]
     shoot = SingleShooting(k, MIN_TIME)
     with pytest.raises(ShootingError, match="not after"):
@@ -217,50 +240,57 @@ def test_failed_propagation(compiled):
     assert not sol.success
 
 
-def test_multistart_and_continuation(compiled):
+def test_multistart_and_continuation(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
     k = compiled["soft_terminal"][2]                # params T, w, a
-    T, a = 1.0, 2.0
+    duration, a = 1.0, 2.0
 
-    def exact(w):                                   # lam = w x(T), x(T) = a - lam T
-        return w * a / (1 + w * T)
+    def exact(w: float) -> float:                                   # lam = w x(T), x(T) = a - lam T
+        return w * a / (1 + w * duration)
 
-    shoot = SingleShooting(k, [T, 1.0, a])
+    shoot = SingleShooting(k, [duration, 1.0, a])
     assert shoot.n_unknowns == 1
     sol, tries = shoot.multistart(lambda rng: shoot.pack(rng.uniform(-5, 5, 1)), n_tries=5)
+    assert sol is not None
     assert sol.success and tries == 1
     assert abs(sol.lam0[0] - exact(1.0)) < 1e-10
     # Past its deadline it makes one draw and stops (a minimum-time orbit transfer of
     # a hundred revolutions spent hours on 200 failing draws under a 300 s cap).
-    def no_guess(rng):
+    def no_guess(rng: "Generator") -> NoReturn:
         raise ShootingError("no guess")
 
     assert shoot.multistart(no_guess, n_tries=50) == (None, 50)
     assert shoot.multistart(no_guess, n_tries=50, deadline=0.0) == (None, 1)
 
     ws = [10.0, 100.0, 1000.0]
-    path = continuation(lambda w, g: SingleShooting(k, [T, w, a]).solve(g), 1.0, ws, sol.v)
+    path = continuation(lambda w, g: SingleShooting(k, [duration, w, a]).solve(g), 1.0, ws, sol.v)
     assert [w for w, _ in path][-1] == ws[-1]
     for w, s in path:
         assert abs(s.lam0[0] - exact(w)) < 1e-9 * max(1.0, exact(w))
 
     with pytest.raises(RuntimeError, match="stalled"):
-        continuation(lambda w, g: ShootingSolution(g, None, None, None, 0, 1, 1.0, False, 0),
+        assert sol is not None
+        none = np.zeros(0)
+        continuation(lambda w, g: ShootingSolution(g, none, none, none, 0, 1, 1.0, False, 0),
                      1.0, [2.0], sol.v)
 
 
-def _chord_stub(fun, jac):
+def _chord_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    fun: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    jac: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+) -> tuple[SingleShooting, dict[str, int]]:
     """A SingleShooting whose residual is ``fun`` (Jacobian ``jac``): only what
     solve_chord reads."""
     shoot = SingleShooting.__new__(SingleShooting)
     shoot.t0 = 0.0
-    shoot.unpack = lambda v: (v, np.zeros(1), np.zeros(0), 1.0)
+    monkeypatch.setattr(shoot, "unpack", lambda v: (v, np.zeros(1), np.zeros(0), 1.0))
     calls = {"jac": 0, "res": 0}
 
-    def try_(v):
+    def try_(v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         calls["jac"] += 1
         return fun(v), jac(v)
 
-    def res(v):
+    def res(v: NDArray[np.float64]) -> NDArray[np.float64]:
         calls["res"] += 1
         return fun(v)
 
@@ -268,40 +298,43 @@ def _chord_stub(fun, jac):
     return shoot, calls
 
 
-def test_chord_contraction_reads_the_distance_to_the_root():
+def test_chord_contraction_reads_the_distance_to_the_root(monkeypatch: pytest.MonkeyPatch) -> None:
     """Rule R37's measurement: Newton's first contraction from a guess at distance d
     of a root of a smooth map is omega d / 2 to first order (Kantorovich), so it halves
     with d, and a guess too far for Newton is turned back after one Jacobian and one
     residual, with the guess unchanged."""
     a = np.array([[2.0, 0.3], [0.1, 1.0]])
-    fun = lambda v: a @ v + np.array([v[0] ** 2, v[0] * v[1]])
-    jac = lambda v: a + np.array([[2 * v[0], 0.0], [v[1], v[0]]])
+    def fun(v: NDArray[np.float64]) -> NDArray[np.float64]:
+        return a @ v + np.array([v[0] ** 2, v[0] * v[1]])
+    def jac(v: NDArray[np.float64]) -> NDArray[np.float64]:
+        return a + np.array([[2 * v[0], 0.0], [v[1], v[0]]])
     thetas = []
     for d in (1e-2, 5e-3):
-        shoot, _ = _chord_stub(fun, jac)
+        shoot, _ = _chord_stub(monkeypatch, fun, jac)
         sol = shoot.solve_chord(np.array([d, -d]), tol=1e-12)
         assert sol.success and not sol.too_far
         thetas.append(sol.contraction)
     assert 0 < thetas[1] < thetas[0] < 0.05
     assert thetas[0] / thetas[1] == pytest.approx(2.0, rel=0.05)
-    shoot, calls = _chord_stub(fun, jac)
+    shoot, calls = _chord_stub(monkeypatch, fun, jac)
     guess = np.array([-0.9, 0.5])
     sol = shoot.solve_chord(guess, tol=1e-12, reject_theta=0.5)
-    assert sol.too_far and not sol.success and sol.contraction > 0.5
+    assert sol.too_far and not sol.success
+    assert sol.contraction is not None and sol.contraction > 0.5
     np.testing.assert_array_equal(sol.v, guess)
     assert calls == {"jac": 1, "res": 1}
     # Without the threshold the same guess is iterated as before.
-    shoot, _ = _chord_stub(fun, jac)
+    shoot, _ = _chord_stub(monkeypatch, fun, jac)
     assert not shoot.solve_chord(guess, tol=1e-12).too_far
 
 
-def test_a_segment_of_rounding_width_samples_without_raising():
+def test_a_segment_of_rounding_width_samples_without_raising() -> None:
     """Two junctions at one instant leave a segment one float wide (or of zero width):
     linspace repeats a time there, which an integrator refuses. The segment is then its
     ends, or its one point."""
     from auto_optimal_control.shooting import sample_segment
 
-    def decay(t, y):
+    def decay(t: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
         return -y
 
     a = 0.636959565379545
@@ -314,28 +347,28 @@ def test_a_segment_of_rounding_width_samples_without_raising():
     np.testing.assert_allclose(z[:, 0], np.exp(-t), rtol=1e-9)
 
 
-def test_rule_R55_accepts_a_step_that_contracts_newton_but_not_the_residual():
+def test_rule_r55_accepts_a_step_that_contracts_newton_but_not_the_residual() -> None:
     # Lemma AC: on R = D G(v) with G(x) = (x0 + x1^2, x1) and D = diag(1e3, 1), Newton's
     # first step from (0, 0.01) contracts its correction a hundredfold, but the residual
     # stays at 0.1: the residual test backtracks where the natural one goes on.
-    from types import SimpleNamespace
 
     from auto_optimal_control.shooting import SingleShooting
 
-    D = np.diag([1e3, 1.0])
+    d = np.diag([1e3, 1.0])
 
     class Stub(SingleShooting):
-        def __init__(self, natural):
+        def __init__(self, natural: bool) -> None:
             self.natural_monotonicity = natural
 
-        def _safe_residual(self, v):
-            return D @ np.array([v[0] + v[1] ** 2, v[1]])
+        def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
+            return d @ np.array([v[0] + v[1] ** 2, v[1]])
 
-        def _try(self, v):
-            return self._safe_residual(v), D @ np.array([[1.0, 2 * v[1]], [0.0, 1.0]])
+        def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+            return self._safe_residual(v), d @ np.array([[1.0, 2 * v[1]], [0.0, 1.0]])
 
-        def _chord_result(self, v, err, nfev, tol=0.0):
-            return SimpleNamespace(v=v, residual_norm=err, success=err < tol, nfev=nfev)
+        def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
+            return ShootingSolution(v=v, x0=np.zeros(0), lam0=v, nu=np.zeros(0), t0=0.0, tf=1.0,
+                                    residual_norm=err, success=err < tol, nfev=nfev)
 
     natural = Stub(True).solve_chord(np.array([0.0, 0.01]), tol=1e-12)
     residual = Stub(False).solve_chord(np.array([0.0, 0.01]), tol=1e-12)

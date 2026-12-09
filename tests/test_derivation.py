@@ -7,32 +7,41 @@ random points: ``u*`` minimizes ``H`` over the admissible set, and the
 augmented dynamics are Hamilton's equations of ``H*`` (envelope theorem).
 """
 
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 import sympy as sp
 
 from auto_optimal_control import examples
+from auto_optimal_control.expressions import substitute
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
 
+if TYPE_CHECKING:
+    from numpy.random import Generator
 
-def same(a, b):
+    from auto_optimal_control.pontryagin import PontryaginSystem
+
+
+def same(a: sp.Expr, b: sp.Expr) -> bool:
     return sp.simplify(sp.sympify(a) - sp.sympify(b)) == 0
 
 
-def syms(system, *names):
+def syms(system: "PontryaginSystem", *names: str) -> list[sp.Symbol]:
     table = {s.name: s for s in (*system.states, *system.costates, *system.controls,
                                  *system.params, system.time)}
     return [table[n] for n in names]
 
 
-def test_zermelo():
+def test_zermelo() -> None:
     s = derive(examples.zermelo())
-    y, lx, ly, ux, uy, V, k = syms(s, "y", "lam_x", "lam_y", "u_x", "u_y", "V", "k")
+    y, lx, ly, ux, uy, v, k = syms(s, "y", "lam_x", "lam_y", "u_x", "u_y", "V", "k")
     norm = sp.sqrt(lx ** 2 + ly ** 2)
     assert same(s.control_law[ux], -lx / norm)
     assert same(s.control_law[uy], -ly / norm)
-    assert same(s.hamiltonian, 1 - V * norm + k * y * lx)
+    assert same(s.hamiltonian, 1 - v * norm + k * y * lx)
     assert s.costate_dynamics == (0, -k * lx)          # lam_x' = 0, lam_y' = -k lam_x
     assert s.switching_functions == ()
     assert s.is_autonomous
@@ -40,11 +49,11 @@ def test_zermelo():
     assert len(bc.unknowns) == len(bc.residuals) == 7    # x0, lam0, nu (2), t_f
     assert bc.unknowns[-1].name == "t_f"
     # transversality: lam(t_f) = nu; free final time: H(t_f) = 0
-    assert [same(r, l - n) for r, l, n in zip(bc.transversality, bc.lamf, bc.nu)] == [True, True]
+    assert [same(r, lam_k - n) for r, lam_k, n in zip(bc.transversality, bc.lamf, bc.nu, strict=True)] == [True, True]
     assert len(bc.hamiltonian) == 1
 
 
-def test_double_integrator_min_time_is_bang_bang():
+def test_double_integrator_min_time_is_bang_bang() -> None:
     s = derive(examples.double_integrator_min_time())
     lx, lv, u, umax, v = syms(s, "lam_x", "lam_v", "u", "u_max", "v")
     (sw,) = s.switching_functions
@@ -56,7 +65,7 @@ def test_double_integrator_min_time_is_bang_bang():
     assert same(s.hamiltonian.subs(lv, 2), 1 + lx * v - 2 * umax)
 
 
-def test_min_energy_unconstrained_and_saturated():
+def test_min_energy_unconstrained_and_saturated() -> None:
     s = derive(examples.double_integrator_min_energy())
     lx, lv, u, v = syms(s, "lam_x", "lam_v", "u", "v")
     assert s.control_law[u] == -lv
@@ -73,7 +82,7 @@ def test_min_energy_unconstrained_and_saturated():
     assert b.switching_functions == ()
 
 
-def test_soft_terminal_transversality():
+def test_soft_terminal_transversality() -> None:
     s = derive(examples.soft_terminal_lq())
     w = syms(s, "w")[0]
     bc = s.boundary
@@ -82,34 +91,34 @@ def test_soft_terminal_transversality():
     assert bc.nu == () and bc.terminal == ()
 
 
-def test_low_thrust_primer_vector_and_switching_function():
+def test_low_thrust_primer_vector_and_switching_function() -> None:
     s = derive(examples.planar_low_thrust_fuel())
-    lvx, lvy, lm, m, T, c, ax, ay, delta = syms(
+    lvx, lvy, lm, m, thrust, c, ax, ay, delta = syms(
         s, "lam_v_x", "lam_v_y", "lam_m", "m", "T_max", "c", "a_x", "a_y", "delta")
     norm = sp.sqrt(lvx ** 2 + lvy ** 2)
     assert same(s.control_law[ax], -lvx / norm)
     assert same(s.control_law[ay], -lvy / norm)
     (sw,) = s.switching_functions
     assert sw.control == delta and (sw.lower, sw.upper) == (0, 1)
-    assert same(sw.expr, T / c * (1 - c * norm / m - lm))
+    assert same(sw.expr, thrust / c * (1 - c * norm / m - lm))
     # The direction does not depend on the throttle.
     assert delta not in s.control_law[ax].free_symbols
     # Mass costate: lam_m' = -dH/dm = -T delta ||lam_v|| / m^2 (thrust on).
     on = {lm: 5}                                        # S < 0 everywhere
-    assert same(s.costate_dynamics[4].subs(on), -T * norm / m ** 2)
+    assert same(substitute(s.costate_dynamics[4], on), -thrust * norm / m ** 2)
     bc = s.boundary
     assert len(bc.nu) == 3 and len(bc.unknowns) == len(bc.residuals) == 13
     assert bc.transversality[4] == bc.lamf[4]           # final mass free: lam_m(t_f) = 0
 
 
-def test_free_initial_state_gives_zero_costate():
+def test_free_initial_state_gives_zero_costate() -> None:
     t, x, u = sp.symbols("t x u", real=True)
     s = derive(OptimalControlProblem(time=t, states=[x], controls=[u], dynamics=[u],
                                      running_cost=(x - 1) ** 2 + u ** 2, final_time=1))
     assert s.boundary.initial == (s.boundary.lam0[0],)
 
 
-def test_time_varying_problem():
+def test_time_varying_problem() -> None:
     t, x, u = sp.symbols("t x u", real=True)
     s = derive(OptimalControlProblem(time=t, states=[x], controls=[u], dynamics=[t * u],
                                      running_cost=u ** 2 / 2, initial_state=[0],
@@ -118,7 +127,7 @@ def test_time_varying_problem():
     assert same(s.control_law[u], -t * s.costates[0])
 
 
-def test_multiple_unconstrained_controls_are_solved_jointly():
+def test_multiple_unconstrained_controls_are_solved_jointly() -> None:
     t, x, y, u1, u2 = sp.symbols("t x y u1 u2", real=True)
     s = derive(OptimalControlProblem(
         time=t, states=[x, y], controls=[u1, u2], dynamics=[u1 + u2, u1 - u2],
@@ -129,9 +138,9 @@ def test_multiple_unconstrained_controls_are_solved_jointly():
     assert same(s.control_law[u2], -(lx - 3 * ly) / 3)
 
 
-def test_derivation_errors():
+def test_derivation_errors() -> None:
     t, x, u, ux, uy = sp.symbols("t x u u_x u_y", real=True)
-    base = dict(time=t, states=[x], initial_state=[0], final_time=1)
+    base = {"time": t, "states": [x], "initial_state": [0], "final_time": 1}
     with pytest.raises(ValueError, match="positive"):          # concave in u: no minimum
         derive(OptimalControlProblem(controls=[u], dynamics=[u], running_cost=-u ** 2,
                                      control_sets=[Box(u, -1, 1)], **base))
@@ -144,7 +153,7 @@ def test_derivation_errors():
     with pytest.raises(ValueError, match="linear in the unit vector"):
         derive(OptimalControlProblem(controls=[ux, uy], dynamics=[ux ** 2], running_cost=0,
                                      control_sets=[UnitVector([ux, uy])], **base))
-    with pytest.raises(ValueError, match="minimizer|closed-form"):
+    with pytest.raises(ValueError, match=r"minimizer|closed-form"):
         derive(OptimalControlProblem(controls=[u], dynamics=[sp.sin(u)], running_cost=0, **base))
     lam_x = sp.Symbol("lam_x")
     with pytest.raises(ValueError, match="lam_x"):
@@ -160,11 +169,11 @@ _all_examples = examples.all_examples
 
 
 @pytest.fixture(scope="module")
-def derived():
+def derived() -> "dict[str, PontryaginSystem]":
     return {name: derive(p) for name, p in _all_examples().items()}
 
 
-def _random_point(system, rng):
+def _random_point(system: "PontryaginSystem", rng: "Generator") -> dict[sp.Symbol, float]:
     point = {system.time: rng.uniform(0.1, 2.0)}
     for s in (*system.states, *system.costates, *system.params):
         lo = 0.2 if s.is_positive else -2.0
@@ -172,44 +181,47 @@ def _random_point(system, rng):
     return point
 
 
-def _random_admissible_control(problem, point, rng):
+def _random_admissible_control(
+    problem: OptimalControlProblem, point: Mapping[sp.Symbol, float], rng: "Generator",
+) -> dict[sp.Symbol, np.float64]:
     u = {}
     for cs in problem.control_sets:
         if isinstance(cs, Box):
-            lo, hi = float(cs.lower.subs(point)), float(cs.upper.subs(point))
+            lo, hi = float(substitute(cs.lower, point)), float(substitute(cs.upper, point))
             u[cs.control] = rng.uniform(max(lo, -5), min(hi, 5))
         else:
             d = rng.normal(size=len(cs.controls))
-            u.update(zip(cs.controls, d / np.linalg.norm(d)))
+            u.update(zip(cs.controls, d / np.linalg.norm(d), strict=True))
     for c in problem.controls:
         u.setdefault(c, rng.uniform(-5, 5))
     return u
 
 
 @pytest.mark.parametrize("name", list(_all_examples()))
-def test_control_law_minimizes_hamiltonian(derived, name):
+def test_control_law_minimizes_hamiltonian(derived: "Mapping[str, PontryaginSystem]", name: str) -> None:
     s = derived[name]
     rng = np.random.default_rng(1)
-    args = sorted(s.hamiltonian_full.free_symbols, key=str)
-    H = sp.lambdify(args, s.hamiltonian_full)
+    args = sorted((a for a in s.hamiltonian_full.free_symbols if isinstance(a, sp.Symbol)), key=str)
+    assert len(args) == len(s.hamiltonian_full.free_symbols)
+    ham = sp.lambdify(args, s.hamiltonian_full)
     for _ in range(20):
         point = _random_point(s, rng)
-        u_star = {u: float(law.subs(point)) for u, law in s.control_law.items()}
-        h_star = H(*[{**point, **u_star}.get(a) for a in args])
-        assert np.isclose(h_star, float(s.hamiltonian.subs(point)), rtol=1e-12, atol=1e-12)
+        u_star = {u: float(substitute(law, point)) for u, law in s.control_law.items()}
+        h_star = ham(*[{**point, **u_star}.get(a) for a in args])
+        assert np.isclose(h_star, float(substitute(s.hamiltonian, point)), rtol=1e-12, atol=1e-12)
         for _ in range(20):
             u = _random_admissible_control(s.problem, point, rng)
-            assert H(*[{**point, **u}.get(a) for a in args]) >= h_star - 1e-12
+            assert ham(*[{**point, **u}.get(a) for a in args]) >= h_star - 1e-12
 
 
 @pytest.mark.parametrize("name", list(_all_examples()))
-def test_dynamics_are_hamiltons_equations_of_H_star(derived, name):
+def test_dynamics_are_hamiltons_equations_of_h_star(derived: "Mapping[str, PontryaginSystem]", name: str) -> None:
     """x' = dH*/dlam and lam' = -dH*/dx away from switching surfaces."""
     s = derived[name]
     rng = np.random.default_rng(2)
-    grads = ([sp.diff(s.hamiltonian, l) for l in s.costates]
+    grads = ([sp.diff(s.hamiltonian, lam_k) for lam_k in s.costates]
              + [-sp.diff(s.hamiltonian, x) for x in s.states])
     for _ in range(10):
         point = _random_point(s, rng)
-        for f, g in zip(s.dynamics, grads):
-            assert np.isclose(float(f.subs(point)), float(g.subs(point)), rtol=1e-10, atol=1e-12)
+        for f, g in zip(s.dynamics, grads, strict=True):
+            assert np.isclose(float(substitute(f, point)), float(substitute(g, point)), rtol=1e-10, atol=1e-12)

@@ -6,31 +6,42 @@ trajectory must reproduce the textbook solution, satisfy every derived
 boundary condition, and keep the Hamiltonian constant.
 """
 
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
+from fast_numerical_integration.integrators import solve_ivp
+from numpy.typing import NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.numeric import NumericSystem
 from auto_optimal_control.pontryagin import derive
-from fast_numerical_integration.integrators import solve_ivp
 
-TOL = dict(method="DOP853", rtol=1e-12, atol=1e-12)
+if TYPE_CHECKING:
+    from fast_numerical_integration.integrators import OdeSolution
+
+    from auto_optimal_control.problem import OptimalControlProblem
+
+TOL = {"method": "DOP853", "rtol": 1e-12, "atol": 1e-12}
 
 
-def numeric(problem):
+def numeric(problem: "OptimalControlProblem") -> NumericSystem:
     return NumericSystem(derive(problem))
 
 
-def hamiltonian_along(num, sol, t, p):
+def hamiltonian_along(
+    num: NumericSystem, sol: "OdeSolution", t: NDArray[np.float64], p: Sequence[float],
+) -> NDArray[np.float64]:
     return np.array([num.hamiltonian(ti, sol(ti), p) for ti in t])
 
 
-def test_zermelo_heading_law_and_free_time_condition():
+def test_zermelo_heading_law_and_free_time_condition() -> None:
     """tan(theta) = tan(theta_0) - k t and y = (V/k)(sec theta_0 - sec theta)."""
     num = numeric(examples.zermelo())
-    V, k, theta0, tf = 1.3, 0.8, 1.1, 1.5
-    lam0 = -np.array([np.cos(theta0), np.sin(theta0)]) / V      # H(t_0) = 1 - V |lam| = 0
-    p = [V, k, 0.0, 0.0]
+    v, k, theta0, tf = 1.3, 0.8, 1.1, 1.5
+    lam0 = -np.array([np.cos(theta0), np.sin(theta0)]) / v      # H(t_0) = 1 - V |lam| = 0
+    p = [v, k, 0.0, 0.0]
     r = solve_ivp(num.ode(p), (0.0, tf), [0.0, 0.0, *lam0], dense_output=True, **TOL)
     assert r.success
 
@@ -41,19 +52,19 @@ def test_zermelo_heading_law_and_free_time_condition():
         assert np.hypot(ux, uy) == pytest.approx(1.0, abs=1e-14)
         theta = np.arctan2(uy, ux)
         assert np.tan(theta) == pytest.approx(np.tan(theta0) - k * ti, abs=1e-9)
-        assert z[1] == pytest.approx(V / k * (1 / np.cos(theta0) - 1 / np.cos(theta)), abs=1e-9)
+        assert z[1] == pytest.approx(v / k * (1 / np.cos(theta0) - 1 / np.cos(theta)), abs=1e-9)
     np.testing.assert_allclose(hamiltonian_along(num, r.sol, t, p), 0.0, atol=1e-10)
 
     # The arrival point of this extremal is a target it reaches optimally:
     # every boundary condition holds with nu = lam(t_f).
     zf = r.y[:, -1]
-    p_target = [V, k, zf[0], zf[1]]
+    p_target = [v, k, zf[0], zf[1]]
     res = num.residual(r.y[:, 0], zf, zf[2:], tf, p_target)
     np.testing.assert_allclose(res, 0.0, atol=1e-10)
 
 
 @pytest.mark.parametrize("a,umax", [(1.0, 1.0), (2.5, 0.5), (0.3, 4.0)])
-def test_min_time_double_integrator(a, umax):
+def test_min_time_double_integrator(a: float, umax: float) -> None:
     """From rest at x = a: switch at sqrt(a/u_max), arrive at 2 sqrt(a/u_max)."""
     num = numeric(examples.double_integrator_min_time())
     p = [umax, a, 0.0]
@@ -76,60 +87,60 @@ def test_min_time_double_integrator(a, umax):
     np.testing.assert_allclose(hamiltonian_along(num, r.sol, t, p), 0.0, atol=1e-9)
 
 
-def _min_energy_costates(a, b, T):
+def _min_energy_costates(a: float, b: float, duration: float) -> NDArray[np.float64]:
     """lam_x = c1, lam_v = c2 - c1 t, u = -lam_v; solve x(T) = v(T) = 0."""
-    A = np.array([[T ** 3 / 6, -T ** 2 / 2], [T ** 2 / 2, -T]])
-    return np.linalg.solve(A, [-(a + b * T), -b])
+    a_mat = np.array([[duration ** 3 / 6, -duration ** 2 / 2], [duration ** 2 / 2, -duration]])
+    return np.linalg.solve(a_mat, [-(a + b * duration), -b])
 
 
-def test_min_energy_double_integrator_and_its_cost():
+def test_min_energy_double_integrator_and_its_cost() -> None:
     num = numeric(examples.double_integrator_min_energy())
-    a, b, T = 1.0, 0.5, 2.0
-    p = [T, a, b]
-    assert num.final_time(p) == T and num.initial_time(p) == 0.0
-    c1, c2 = _min_energy_costates(a, b, T)
+    a, b, duration = 1.0, 0.5, 2.0
+    p = [duration, a, b]
+    assert num.final_time(p) == duration and num.initial_time(p) == 0.0
+    c1, c2 = _min_energy_costates(a, b, duration)
 
-    def with_cost(t, y):
+    def with_cost(t: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
         return np.append(num.rhs(t, y[:4], p), num.cost_rate(t, y[:4], p))
 
-    r = solve_ivp(with_cost, (0.0, T), [a, b, c1, c2, 0.0], **TOL)
+    r = solve_ivp(with_cost, (0.0, duration), [a, b, c1, c2, 0.0], **TOL)
     zf = r.y[:4, -1]
     np.testing.assert_allclose(num.residual(r.y[:4, 0], zf, zf[2:], p=p), 0.0, atol=1e-10)
     # J = int (c2 - c1 t)^2 / 2 dt
-    exact = (c2 ** 2 * T - c1 * c2 * T ** 2 + c1 ** 2 * T ** 3 / 3) / 2
+    exact = (c2 ** 2 * duration - c1 * c2 * duration ** 2 + c1 ** 2 * duration ** 3 / 3) / 2
     assert r.y[4, -1] == pytest.approx(exact, rel=1e-11)
 
 
-def test_saturated_control_clips_and_conserves_H():
+def test_saturated_control_clips_and_conserves_h() -> None:
     num = numeric(examples.double_integrator_min_energy(bounded=True))
-    a, b, T = 1.0, 0.5, 2.0
-    c1, c2 = _min_energy_costates(a, b, T)
+    a, b, duration = 1.0, 0.5, 2.0
+    c1, c2 = _min_energy_costates(a, b, duration)
     umax = 0.6 * abs(c2)                      # |u| peaks at t = 0 at |c2|
-    p = [T, a, b, umax]
-    r = solve_ivp(num.ode(p), (0.0, T), [a, b, c1, c2], dense_output=True, **TOL)
-    t = np.linspace(0.0, T, 81)
+    p = [duration, a, b, umax]
+    r = solve_ivp(num.ode(p), (0.0, duration), [a, b, c1, c2], dense_output=True, **TOL)
+    t = np.linspace(0.0, duration, 81)
     u = np.array([num.control(ti, r.sol(ti), p)[0] for ti in t])
     free = np.array([-r.sol(ti)[3] for ti in t])
     np.testing.assert_array_equal(u, np.clip(free, -umax, umax))
     assert np.any(np.abs(u) == umax) and np.any(np.abs(u) < umax)
-    H = hamiltonian_along(num, r.sol, t, p)
-    np.testing.assert_allclose(H, H[0], atol=1e-10)
+    ham = hamiltonian_along(num, r.sol, t, p)
+    np.testing.assert_allclose(ham, ham[0], atol=1e-10)
 
 
-def test_soft_terminal_cost_transversality():
+def test_soft_terminal_cost_transversality() -> None:
     num = numeric(examples.soft_terminal_lq())
-    T, w, a = 2.0, 3.0, 1.5
-    lam = w * a / (1 + w * T)
-    r = solve_ivp(num.ode([T, w, a]), (0.0, T), [a, lam], **TOL)
+    duration, w, a = 2.0, 3.0, 1.5
+    lam = w * a / (1 + w * duration)
+    r = solve_ivp(num.ode([duration, w, a]), (0.0, duration), [a, lam], **TOL)
     zf = r.y[:, -1]
-    assert zf[0] == pytest.approx(a / (1 + w * T), rel=1e-12)
-    np.testing.assert_allclose(num.residual(r.y[:, 0], zf, p=[T, w, a]), 0.0, atol=1e-12)
+    assert zf[0] == pytest.approx(a / (1 + w * duration), rel=1e-12)
+    np.testing.assert_allclose(num.residual(r.y[:, 0], zf, p=[duration, w, a]), 0.0, atol=1e-12)
     # Any other initial costate violates transversality.
-    r2 = solve_ivp(num.ode([T, w, a]), (0.0, T), [a, 1.1 * lam], **TOL)
-    assert abs(num.residual(r2.y[:, 0], r2.y[:, -1], p=[T, w, a])[1]) > 1e-3
+    r2 = solve_ivp(num.ode([duration, w, a]), (0.0, duration), [a, 1.1 * lam], **TOL)
+    assert abs(num.residual(r2.y[:, 0], r2.y[:, -1], p=[duration, w, a])[1]) > 1e-3
 
 
-def test_low_thrust_extremal_switches_and_conserves_H():
+def test_low_thrust_extremal_switches_and_conserves_h() -> None:
     """A bang-bang low-thrust extremal: H is constant across every switch."""
     num = numeric(examples.planar_low_thrust_fuel())
     p = [1.0, 0.05, 1.0, 1.0, 1.0, 1.5, 6.0]   # mu, T_max, c, m_0, r_0, r_f, t_f
@@ -140,12 +151,12 @@ def test_low_thrust_extremal_switches_and_conserves_H():
     assert r.success
     switches = r.t_events[0]
     assert len(switches) == 3
-    for ts, zs in zip(switches, r.y_events[0]):
+    for ts, zs in zip(switches, r.y_events[0], strict=True):
         assert abs(num.switching(ts, zs, p)[0]) < 1e-12
 
     t = np.linspace(0.0, 6.0, 121)
-    H = hamiltonian_along(num, r.sol, t, p)
-    np.testing.assert_allclose(H, H[0], atol=1e-10)
+    ham = hamiltonian_along(num, r.sol, t, p)
+    np.testing.assert_allclose(ham, ham[0], atol=1e-10)
     # Mass drops only while thrusting, at T_max / c.
     burn = [ti for ti in t if num.control(ti, r.sol(ti), p)[2] == 1.0]
     assert 0 < len(burn) < len(t)

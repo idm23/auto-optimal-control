@@ -4,7 +4,9 @@ The kernels are built into a fresh temporary cache, so the tests always
 exercise code generation and compilation from scratch.
 """
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -13,17 +15,27 @@ from auto_optimal_control.build import build_kernels
 from auto_optimal_control.numeric import NumericSystem
 from auto_optimal_control.pontryagin import derive
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from _pytest.config import Config
+    from _pytest.config.argparsing import Parser
+    from _pytest.python import Function
+    from pytest import TempPathFactory
+
+    from auto_optimal_control.build import Kernels
+    from auto_optimal_control.pontryagin import PontryaginSystem
 
 # Examples whose singular arcs are derived (exact singular-arc shooting).
 SINGULAR = {"singular_regulator", "goddard", "goddard_q"}
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser: "Parser") -> None:
     parser.addoption("--runslow", action="store_true", default=False,
                      help="run tests marked slow (the literature benchmarks)")
 
 
-def pytest_collection_modifyitems(config, items):
+def pytest_collection_modifyitems(config: "Config", items: "Sequence[Function]") -> None:
     if config.getoption("--runslow"):
         return
     skip = pytest.mark.skip(reason="slow; use --runslow")
@@ -33,12 +45,12 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(scope="session")
-def kernel_cache(tmp_path_factory):
+def kernel_cache(tmp_path_factory: "TempPathFactory") -> "Path":
     return tmp_path_factory.mktemp("aoc-cache")
 
 
 @pytest.fixture(scope="session")
-def compiled(kernel_cache):
+def compiled(kernel_cache: "Path") -> "dict[str, tuple[PontryaginSystem, NumericSystem, Kernels]]":
     """name -> (PontryaginSystem, NumericSystem, Kernels)."""
     systems = {name: derive(problem, singular=name in SINGULAR)
                for name, problem in examples.all_examples().items()}
