@@ -32,7 +32,7 @@ torque limit on every joint. There are four families of cases:
     control law it is only touched, never ridden (Jacobson, Lele & Speyer 1971).
   - **Where they live:** the cases are frozen in `benchmarks/position_cases.json`, made
     by `benchmarks/position_cases.py`.
-The data shown is from the census of 2026-12-09 (the path solves try
+The data shown is from the second census of 2026-12-09 (the path solves try
 Newton with a line search before MINPACK, R90, since 2026-11-26). The rules of `rules.CENSUS_RULES` are on (the orbit census uses the same): R1, R2, R15, R16, R20, R25, R26,
 R28, R29, R32, R41, R43, R48, R50, R54, R55, R60, R61, R63, R64, R65, R66, R72, R74, R75,
 R78, R90, R91 (which never acts on the arm: see its section of
@@ -48,17 +48,18 @@ cases in its main process, so the routes are the only other processes. Each case
 included); a case that takes longer counts as unsolved.
 
 115 of the 117 cases solve, all under 60 s, and 95 of them under 5 s. The mean solve time
-of the solved cases is 4.758 s. Every one of the 27 position-limit cases solves, 19 of
+of the solved cases is 4.747 s. Every one of the 27 position-limit cases solves, 19 of
 them under 5 s; on the page of 2026-11-25, 26 solved, and every one touches the position
 limits it was given (Observation O8). Of the 90 older cases 88 solve, 76 under 5 s. Vgoal
 0 and vgoal 3 at 70% are the two left (Observation O13). Times are
 wall-clock seconds per case, to the millisecond.
 
-The page of 2026-12-09 follows a change that only retypes the solver's results (dict
-records became dataclasses, with no change to any rule). Against the page of 2026-11-28
-it solves the same 115 cases, 95 under 5 s against 93, and they take 547.2 s against
-577.9 s; rest 12 with rate and position limits went from 57.8 to 19.7 s. With no rule
-changed, these differences are most likely the run-to-run spread of the timings.
+The page follows a change that only restructures the solver's classes (the two
+shooting classes became standalone classes behind a protocol, and the propagation
+results standalone dataclasses, with no change to any rule). Against the earlier page
+of 2026-12-09, from the change that retyped the solver's results, it solves the same
+115 cases with the same final times to the last bit, the same 95 under 5 s, and they
+take 545.8 s against 547.2 s. No case moved by more than 2 s.
 
 The obstacle cases (`ograze<i>`, `oblock<i>`, `owall<i>`: a sphere grazed, a sphere in
 the way and a wall across each rest motion, `benchmarks/obstacle_cases.json`) left the
