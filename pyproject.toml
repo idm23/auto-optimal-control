@@ -25,7 +25,7 @@ dependencies = [
     # The orbit dynamics for auto_optimal_control.orbits.
     "analytical-astro-prop>=0.5.0",
     "cython>=3.0",
-    "fast-numerical-integration>=0.8.0",
+    "fast-numerical-integration>=0.9.0",
     # Large expressions as graphs (tapes) and their derivatives.
     "hybrid-variational-compiler>=0.6.0",
     "numpy>=2.0",
