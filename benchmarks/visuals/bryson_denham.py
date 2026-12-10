@@ -31,7 +31,13 @@ from numpy.typing import NDArray
 from problems import _kernels, bryson_denham_exact, examples
 
 from auto_optimal_control.build import running_cost
-from auto_optimal_control.shooting import SingleShooting, SolveOptions, arc_values, parameter_continuation
+from auto_optimal_control.shooting import (
+    MultiArcShooting,
+    SingleShooting,
+    SolveOptions,
+    arc_values,
+    parameter_continuation,
+)
 from visuals.common import (
     BLUE,
     GRID,
@@ -41,9 +47,9 @@ from visuals.common import (
     Frame,
     Problem,
     Recorded,
-    RecordingMultiArcShooting,
     header,
     load,
+    recording,
     save,
     style,
     write,
@@ -105,14 +111,14 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
         # Exact arcs, seeded from a moderate penalty so the Newton steps show.
         j = int(np.argmin(np.abs(np.log10(out[f"{name}_rho"]) - seed_exp)))
         arcs = [("touch" if name == "touch" else "boundary", "x_max")]
-        shoot, v0 = RecordingMultiArcShooting.from_penalty(k, [ell, 0.0], arcs, path[j][1],
-                                                           [ell, rho[j]])
+        shoot, v0 = MultiArcShooting.from_penalty(k, [ell, 0.0], arcs, path[j][1], [ell, rho[j]])
+        evaluations = recording(shoot)
         sol = shoot.solve(v0)
         tt = np.linspace(0, 1, 401)
         ze: list[NDArray[np.float64]] = []
         ue: list[NDArray[np.float64]] = []
         re: list[float] = []
-        for v, res in [(v0, np.nan), *shoot.evaluations]:
+        for v, res in [(v0, np.nan), *evaluations]:
             try:
                 arc_tr = shoot.trajectory(v, n_points=600)
             except Exception:                   # times out of order, failed propagation
@@ -127,7 +133,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
         out[f"{name}_junctions"] = np.array(arc_values(shoot.unpack_arcs(sol.v)[0])[:2], dtype=float)
         if verbose:
             logger.info(f"{name}: {len(path)} penalty solves to rho = {rho[-1]:.0e}, exact from "
-                        f"rho = {rho[j]:.0e} in {len(shoot.evaluations)} evaluations, "
+                        f"rho = {rho[j]:.0e} in {len(evaluations)} evaluations, "
                         f"J = {out[f'{name}_cost']:.12f} (exact {bryson_denham_exact(ell):.12f})")
     return out
 

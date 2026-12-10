@@ -36,9 +36,9 @@ from visuals.common import (
     Frame,
     Problem,
     Recorded,
-    RecordingShooting,
     header,
     load,
+    recording,
     save,
     style,
     write,
@@ -118,7 +118,8 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_tries: int = 200, ver
     out: Recorded = {"tf": np.asarray(tf), "m0": np.asarray(m.m0)}
 
     # 1. Energy-optimal shooting from random costates.
-    energy = RecordingShooting(kh, [*base, 1.0])
+    energy = SingleShooting(kh, [*base, 1.0])
+    evaluations = recording(energy)
     rng = np.random.default_rng(seed)
     tries_r: list[float] = []
     win: tuple[NDArray[np.float64], list[Evaluation], ShootingSolution] | None = None
@@ -128,11 +129,11 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_tries: int = 200, ver
         except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
             tries_r.append(np.nan)
             continue
-        energy.evaluations.clear()
+        evaluations.clear()
         sol = energy.solve(guess)
         tries_r.append(sol.residual_norm)
         if sol.success:
-            win = (guess, list(energy.evaluations), sol)
+            win = (guess, list(evaluations), sol)
             break
     if win is None:
         raise RuntimeError(f"none of {n_tries} random costate draws converged: use more")

@@ -2,19 +2,27 @@
 
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn
 
 import numpy as np
 import pytest
 import sympy as sp
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from scipy.linalg import expm
 
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import OptimalControlProblem
-from auto_optimal_control.shooting import HybrBudget, ShootingError, ShootingSolution, SingleShooting, continuation
+from auto_optimal_control.shooting import (
+    HybrBudget,
+    ShootingError,
+    ShootingSolution,
+    SingleShooting,
+    continuation,
+    solve_chord,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -275,31 +283,41 @@ def test_multistart_and_continuation(compiled: "Mapping[str, tuple[PontryaginSys
                      1.0, [2.0], sol.v)
 
 
-def _chord_stub(
-    monkeypatch: pytest.MonkeyPatch,
-    fun: Callable[[NDArray[np.float64]], NDArray[np.float64]],
-    jac: Callable[[NDArray[np.float64]], NDArray[np.float64]],
-) -> tuple[SingleShooting, dict[str, int]]:
-    """A SingleShooting whose residual is ``fun`` (Jacobian ``jac``): only what
-    solve_chord reads."""
-    shoot = SingleShooting.__new__(SingleShooting)
-    shoot.t0 = 0.0
-    monkeypatch.setattr(shoot, "unpack", lambda v: (v, np.zeros(1), np.zeros(0), 1.0))
-    calls = {"jac": 0, "res": 0}
+@dataclass
+class _Scripted:
+    """A :class:`NewtonSystem` whose residual is ``fun`` (Jacobian ``jac``): only what
+    the Newton-type iterations read. It counts the Jacobians and residuals they ask for."""
 
-    def try_(v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        calls["jac"] += 1
-        return fun(v), jac(v)
+    fun: Callable[[NDArray[np.float64]], NDArray[np.float64]]
+    jac: Callable[[NDArray[np.float64]], NDArray[np.float64]]
+    natural_monotonicity: bool = False
+    chord_updates: str | None = None
+    theta_abort: float | None = None
+    calls: dict[str, int] = field(default_factory=lambda: {"jac": 0, "res": 0})
 
-    def res(v: NDArray[np.float64]) -> NDArray[np.float64]:
-        calls["res"] += 1
-        return fun(v)
+    def residual(self, v: ArrayLike) -> NDArray[np.float64]:
+        return self.fun(np.asarray(v, dtype=float))
 
-    shoot._try, shoot._safe_residual = try_, res
-    return shoot, calls
+    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        self.calls["jac"] += 1
+        return self.fun(v), self.jac(v)
+
+    def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
+        self.calls["res"] += 1
+        return self.fun(v)
+
+    def _failed(self, exc: Exception) -> None:
+        raise AssertionError(f"a scripted residual does not fail: {exc}")
+
+    def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
+        return ShootingSolution(v=v, x0=v, lam0=np.zeros(1), nu=np.zeros(0), t0=0.0, tf=1.0,
+                                residual_norm=err, success=err < tol, nfev=nfev)
+
+    def _failed_start(self, v: NDArray[np.float64], nfev: int) -> ShootingSolution:
+        return self._chord_result(v, float("inf"), nfev)
 
 
-def test_chord_contraction_reads_the_distance_to_the_root(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chord_contraction_reads_the_distance_to_the_root() -> None:
     """Rule R37's measurement: Newton's first contraction from a guess at distance d
     of a root of a smooth map is omega d / 2 to first order (Kantorovich), so it halves
     with d, and a guess too far for Newton is turned back after one Jacobian and one
@@ -311,22 +329,20 @@ def test_chord_contraction_reads_the_distance_to_the_root(monkeypatch: pytest.Mo
         return a + np.array([[2 * v[0], 0.0], [v[1], v[0]]])
     thetas = []
     for d in (1e-2, 5e-3):
-        shoot, _ = _chord_stub(monkeypatch, fun, jac)
-        sol = shoot.solve_chord(np.array([d, -d]), tol=1e-12)
+        sol = solve_chord(_Scripted(fun, jac), np.array([d, -d]), tol=1e-12)
         assert sol.success and not sol.too_far
         thetas.append(sol.contraction)
     assert 0 < thetas[1] < thetas[0] < 0.05
     assert thetas[0] / thetas[1] == pytest.approx(2.0, rel=0.05)
-    shoot, calls = _chord_stub(monkeypatch, fun, jac)
+    shoot = _Scripted(fun, jac)
     guess = np.array([-0.9, 0.5])
-    sol = shoot.solve_chord(guess, tol=1e-12, reject_theta=0.5)
+    sol = solve_chord(shoot, guess, tol=1e-12, reject_theta=0.5)
     assert sol.too_far and not sol.success
     assert sol.contraction is not None and sol.contraction > 0.5
     np.testing.assert_array_equal(sol.v, guess)
-    assert calls == {"jac": 1, "res": 1}
+    assert shoot.calls == {"jac": 1, "res": 1}
     # Without the threshold the same guess is iterated as before.
-    shoot, _ = _chord_stub(monkeypatch, fun, jac)
-    assert not shoot.solve_chord(guess, tol=1e-12).too_far
+    assert not solve_chord(_Scripted(fun, jac), guess, tol=1e-12).too_far
 
 
 def test_a_segment_of_rounding_width_samples_without_raising() -> None:
@@ -353,25 +369,15 @@ def test_rule_r55_accepts_a_step_that_contracts_newton_but_not_the_residual() ->
     # first step from (0, 0.01) contracts its correction a hundredfold, but the residual
     # stays at 0.1: the residual test backtracks where the natural one goes on.
 
-    from auto_optimal_control.shooting import SingleShooting
-
     d = np.diag([1e3, 1.0])
 
-    class Stub(SingleShooting):
-        def __init__(self, natural: bool) -> None:
-            self.natural_monotonicity = natural
+    def fun(v: NDArray[np.float64]) -> NDArray[np.float64]:
+        return d @ np.array([v[0] + v[1] ** 2, v[1]])
 
-        def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
-            return d @ np.array([v[0] + v[1] ** 2, v[1]])
+    def jac(v: NDArray[np.float64]) -> NDArray[np.float64]:
+        return d @ np.array([[1.0, 2 * v[1]], [0.0, 1.0]])
 
-        def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-            return self._safe_residual(v), d @ np.array([[1.0, 2 * v[1]], [0.0, 1.0]])
-
-        def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
-            return ShootingSolution(v=v, x0=np.zeros(0), lam0=v, nu=np.zeros(0), t0=0.0, tf=1.0,
-                                    residual_norm=err, success=err < tol, nfev=nfev)
-
-    natural = Stub(True).solve_chord(np.array([0.0, 0.01]), tol=1e-12)
-    residual = Stub(False).solve_chord(np.array([0.0, 0.01]), tol=1e-12)
+    natural = solve_chord(_Scripted(fun, jac, natural_monotonicity=True), np.array([0.0, 0.01]), tol=1e-12)
+    residual = solve_chord(_Scripted(fun, jac), np.array([0.0, 0.01]), tol=1e-12)
     assert natural.success and np.allclose(natural.v, 0.0, atol=1e-12)
     assert natural.nfev < residual.nfev

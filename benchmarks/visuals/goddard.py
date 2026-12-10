@@ -31,7 +31,7 @@ from problems import GODDARD_REFERENCE, build_kernels, derive
 
 from auto_optimal_control import examples
 from auto_optimal_control.build import Kernels
-from auto_optimal_control.shooting import ShootingSolution, arc_values
+from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution, arc_values
 from visuals.common import (
     BLUE,
     GRID,
@@ -42,9 +42,9 @@ from visuals.common import (
     Frame,
     Problem,
     Recorded,
-    RecordingMultiArcShooting,
     header,
     load,
+    recording,
     save,
     style,
     write,
@@ -67,26 +67,27 @@ def goddard_kernels(cache_dir: Path | None = None) -> tuple[Kernels, Kernels]:
 
 def goddard_free(
     k: Kernels, guess: NDArray[np.float64] | None = None,
-) -> tuple[RecordingMultiArcShooting, ShootingSolution]:
-    """Full thrust, singular, coast, from a rough guess (or ``guess``), recording the
+) -> tuple[MultiArcShooting, list[Evaluation], ShootingSolution]:
+    """Full thrust, singular, coast, from a rough guess (or ``guess``), with the
     solver's evaluations."""
-    shoot = RecordingMultiArcShooting(k, list(examples.GODDARD_PARAMS), [("singular", "u", "upper", "lower")])
+    shoot = MultiArcShooting(k, list(examples.GODDARD_PARAMS), [("singular", "u", "upper", "lower")])
     if guess is None:
         guess = shoot.pack_arcs(shoot.pack([-2.5, -0.18, 0.005], [-0.03], 0.2), [(0.03, 0.1)])
-    return shoot, shoot.solve(guess)
+    evaluations = recording(shoot)
+    return shoot, evaluations, shoot.solve(guess)
 
 
 def goddard_q(
-    kq: Kernels, free: RecordingMultiArcShooting, free_sol: ShootingSolution,
-) -> tuple[RecordingMultiArcShooting, ShootingSolution, NDArray[np.float64]]:
+    kq: Kernels, free: MultiArcShooting, free_sol: ShootingSolution,
+) -> tuple[MultiArcShooting, list[Evaluation], ShootingSolution, NDArray[np.float64]]:
     """Full thrust, ride q = q_max, singular, coast: seeded from the free solution.
 
     The free extremal's q rises above the limit and falls back: the crossings
     give the boundary arc, the jump ``pi`` starts at 0 and the singular arc
-    ends where the free one did. The solver's evaluations are recorded.
+    ends where the free one did. The solver's evaluations come with it.
     """
     params = list(examples.GODDARD_Q_PARAMS)
-    shoot = RecordingMultiArcShooting(
+    shoot = MultiArcShooting(
         kq, params, [("boundary", "q_max"), ("singular", "u", "upper", "lower", "joined")])
     tr = free.trajectory(free_sol.v, n_points=4001)
     h, v = tr.z[:, 0], tr.z[:, 1]
@@ -95,7 +96,8 @@ def goddard_q(
     t_in, t_out = tr.t[over[0]], tr.t[over[-1]]
     t_sing = arc_values(free.unpack_arcs(free_sol.v)[0])[1]
     guess = shoot.pack_arcs(free_sol.v, [(t_in, t_out, [0.0]), max(t_sing, t_out + 1e-3)])
-    return shoot, shoot.solve(guess), guess
+    evaluations = recording(shoot)
+    return shoot, evaluations, shoot.solve(guess), guess
 
 
 PROBLEM = Problem(
@@ -132,7 +134,7 @@ def _q(h: NDArray[np.float64], v: NDArray[np.float64]) -> NDArray[np.float64]:
 
 
 def _sample(
-    shoot: RecordingMultiArcShooting, v: NDArray[np.float64], tt: NDArray[np.float64],
+    shoot: MultiArcShooting, v: NDArray[np.float64], tt: NDArray[np.float64],
 ) -> tuple[NDArray[np.float64], float]:
     """h, v, m, u, q on ``tt * t_f``, and t_f."""
     tr = shoot.trajectory(v, n_points=1500)
@@ -145,7 +147,7 @@ def _sample(
 
 
 def _iterates(
-    shoot: RecordingMultiArcShooting, seed: NDArray[np.float64], evaluations: Sequence[Evaluation],
+    shoot: MultiArcShooting, seed: NDArray[np.float64], evaluations: Sequence[Evaluation],
     tt: NDArray[np.float64],
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     xs: list[NDArray[np.float64]] = []
@@ -168,13 +170,13 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     k, kq = goddard_kernels(cache_dir)
     tt = np.linspace(0, 1, N_T)
     out: Recorded = {}
-    free, fsol = goddard_free(k)
+    free, free_evaluations, fsol = goddard_free(k)
     seed = free.pack_arcs(free.pack([-2.5, -0.18, 0.005], [-0.03], 0.2), [(0.03, 0.1)])
-    x_mat, tfs, res = _iterates(free, seed, free.evaluations, tt)
+    x_mat, tfs, res = _iterates(free, seed, free_evaluations, tt)
     out.update(free_x=x_mat, free_tf=tfs, free_R=res,
                free_junctions=np.array(free.unpack_arcs(fsol.v)[0]))
-    qshoot, qsol, qseed = goddard_q(kq, free, fsol)
-    x_mat, tfs, res = _iterates(qshoot, qseed, qshoot.evaluations, tt)
+    qshoot, q_evaluations, qsol, qseed = goddard_q(kq, free, fsol)
+    x_mat, tfs, res = _iterates(qshoot, qseed, q_evaluations, tt)
     boundary, s_out = qshoot.unpack_arcs(qsol.v)
     b_in, b_out, _ = arc_values(boundary)
     out.update(q_x=x_mat, q_tf=tfs, q_R=res, q_junctions=np.array([b_in, b_out, s_out]))
@@ -189,8 +191,8 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
         out[key + "_tf"] = np.asarray(tf)
     out["clock"] = clock
     if verbose:
-        logger.info(f"free: {len(free.evaluations)} evaluations, h(t_f) = {out['free_x'][-1][-1, 0]:.10f}"
-                    f" ({GODDARD_REFERENCE['free'][0]});  q <= 10: {len(qshoot.evaluations)} "
+        logger.info(f"free: {len(free_evaluations)} evaluations, h(t_f) = {out['free_x'][-1][-1, 0]:.10f}"
+                    f" ({GODDARD_REFERENCE['free'][0]});  q <= 10: {len(q_evaluations)} "
                     f"evaluations, h(t_f) = {out['q_x'][-1][-1, 0]:.10f} "
                     f"({GODDARD_REFERENCE['q'][0]})")
     return out

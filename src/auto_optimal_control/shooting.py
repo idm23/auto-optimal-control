@@ -49,6 +49,7 @@ from typing import (
     ClassVar,
     Literal,
     NoReturn,
+    Protocol,
     Self,
     TypeAlias,
     TypedDict,
@@ -113,12 +114,13 @@ class ShootingError(FloatingPointError):
         self.failure = failure
 
 
-class EdgeReachedError(ShootingError):
+class EdgeReachedError(FloatingPointError):
     """A boundary arc's riding stopped being feasible at ``t_edge`` in ``[ta, tb]``:
     past it no admissible control holds the limits (the edge of the holdable set)."""
 
     def __init__(self, message: str, t_edge: float, ta: float, tb: float) -> None:
-        super().__init__(message, "riding_failed")
+        super().__init__(message)
+        self.failure = "riding_failed"
         self.t_edge, self.ta, self.tb = t_edge, ta, tb
 
 
@@ -128,6 +130,8 @@ M = TypeVar("M", "ArcTrajectory", "list[tuple[NDArray[np.float64], NDArray[np.fl
 MemoKey: TypeAlias = tuple[Hashable, ...]
 #: Draws a random guess (or costates) from a generator.
 Sampler: TypeAlias = Callable[[Generator], NDArray[np.float64]]
+#: Watches a residual evaluation: the unknowns and the residual there.
+Observer: TypeAlias = Callable[[NDArray[np.float64], NDArray[np.float64]], None]
 #: An arc of a :class:`MultiArcShooting` structure as given: ``(kind, limit)`` (the
 #: limit's index or name), ``(kind, control, before, after[, "joined"])`` for a singular
 #: arc, ``(kind, control)`` for a switch.
@@ -180,9 +184,11 @@ class Tolerances:
 
 
 @dataclass(frozen=True)
-class Integrator(Tolerances):
-    """An integration's method and tolerances."""
+class Integrator:
+    """An integration's method and tolerances (a :class:`Tolerances`'s, and the method)."""
 
+    rtol: float
+    atol: float
     method: "MethodName" = "DOP853"
 
 
@@ -333,6 +339,581 @@ class LmBudget:
 RootBudget: TypeAlias = HybrBudget | LmBudget
 
 
+@dataclass(frozen=True, eq=False)
+class _Unknowns:
+    """What a shooting's parameters and fixed start set: the base unknowns' layout."""
+
+    params: NDArray[np.float64]
+    t0: float
+    fixed_tf: float | None
+    x0_given: bool
+    free_states: NDArray[np.intp]
+    x0: NDArray[np.float64]
+    n_unknowns: int
+    #: Residual rows kept: lambda_i(t0) = 0 for free initial states, then every terminal
+    #: row (constraints, transversality, H(tf)).
+    rows: NDArray[np.intp]
+    #: Columns of the z0 derivative that are unknowns.
+    zcols: NDArray[np.intp]
+    transversality: slice
+
+
+def _times(kernels: "Kernels", params: NDArray[np.float64]) -> tuple[float, float | None]:
+    """The initial time and a fixed final time (None if free) at ``params``."""
+    problem = kernels.system.problem
+    values = dict(zip(kernels.system.params, params, strict=True))
+    # A solve builds hundreds of these, and subs is slow even on a constant.
+    def at(e: "sp.Expr") -> float:
+        return float(e) if e.is_number else float(substitute(e, values))
+    t0 = at(problem.initial_time)
+    return t0, None if kernels.FREE_FINAL_TIME else at(_fixed_final_time(problem.final_time))
+
+
+def _unknowns(kernels: "Kernels", params: ArrayLike, x0: ArrayLike | None) -> _Unknowns:
+    """The base unknowns of ``kernels`` at ``params``, from the fixed start ``x0`` (the
+    problem's if None): what :class:`SingleShooting` and :class:`MultiArcShooting` share."""
+    k = kernels
+    p = np.asarray(params, dtype=float).reshape(-1)
+    if len(p) != k.N_PARAMS:
+        raise ValueError(f"expected {k.N_PARAMS} parameters {k.param_names}, got {len(p)}")
+    t0, fixed_tf = _times(k, p)
+    n = k.N_STATES
+    default = k.initial_state(p)
+    free_states = np.flatnonzero(np.isnan(default))
+    x = default if x0 is None else np.asarray(x0, dtype=float).reshape(-1).copy()
+    if x.shape != (n,):
+        raise ValueError(f"x0 must have {n} entries")
+    x[free_states] = 0.0
+    if np.isnan(x).any():
+        raise ValueError("x0 is NaN at a fixed initial state")
+    n_terminal = len(k.system.boundary.terminal)
+    return _Unknowns(
+        params=p, t0=t0, fixed_tf=fixed_tf, x0_given=x0 is not None, free_states=free_states, x0=x,
+        n_unknowns=len(free_states) + n + k.N_MULTIPLIERS + int(k.FREE_FINAL_TIME),
+        rows=np.concatenate([free_states, np.arange(n, k.N_RESIDUALS)]),
+        zcols=np.concatenate([free_states, np.arange(n, 2 * n)]),
+        transversality=slice(n + n_terminal, 2 * n + n_terminal),
+    )
+
+
+class NewtonSystem(Protocol):
+    """What the Newton-type iterations (:func:`solve_chord`, :func:`solve_newton`,
+    :func:`solve_line_newton`) use of a system: its residual, its guarded evaluations
+    and its result's layout. Either shooting is one, and so is a test's stand-in."""
+
+    natural_monotonicity: bool
+    chord_updates: str | None
+    theta_abort: float | None
+
+    def residual(self, v: ArrayLike) -> NDArray[np.float64]: ...
+    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None: ...
+    def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]: ...
+    def _failed(self, exc: Exception) -> None: ...
+    def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution: ...
+    def _failed_start(self, v: NDArray[np.float64], nfev: int) -> ShootingSolution: ...
+
+
+class Shooting(NewtonSystem, Protocol):
+    """What :class:`SingleShooting` and :class:`MultiArcShooting` have in common: the base
+    unknowns, the residual and its Jacobian, and the solvers. The two are separate
+    classes; the functions below are written once, over this, and each binds them."""
+
+    kernels: "Kernels"
+    params: NDArray[np.float64]
+    t0: float
+    fixed_tf: float | None
+    x0: NDArray[np.float64]
+    _x0_given: bool
+    free_states: NDArray[np.intp]
+    n_free: int
+    n_unknowns: int
+    n_base: int
+    failures: dict[str, int]
+    fast_residuals: bool
+
+    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    def unpack(
+        self, v: ArrayLike,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], float]: ...
+    def _safe(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    def solve(
+        self, guess: ArrayLike, method: str = ..., tol: float = ..., budget: RootBudget | None = ...,
+    ) -> ShootingSolution: ...
+    def _max_violation(self, v: NDArray[np.float64]) -> float: ...
+
+
+#: A shooting of either class, kept as itself (see :func:`with_params`).
+S = TypeVar("S", bound=Shooting)
+
+
+def pack(
+    shoot: "Shooting",
+    lam0: ArrayLike,
+    nu: ArrayLike | None = None,
+    tf: float | None = None,
+    x0_free: ArrayLike | None = None,
+) -> NDArray[np.float64]:
+    """Assemble ``v``. ``nu`` defaults to zeros; ``tf`` is required iff it is free."""
+    k = shoot.kernels
+    lam0 = np.asarray(lam0, dtype=float).reshape(-1)
+    if lam0.shape != (k.N_STATES,):
+        raise ValueError(f"lam0 must have {k.N_STATES} entries")
+    nu = np.zeros(k.N_MULTIPLIERS) if nu is None else np.asarray(nu, dtype=float).reshape(-1)
+    if nu.shape != (k.N_MULTIPLIERS,):
+        raise ValueError(f"nu must have {k.N_MULTIPLIERS} entries")
+    xf = np.zeros(shoot.n_free) if x0_free is None else np.asarray(x0_free, float).reshape(-1)
+    if xf.shape != (shoot.n_free,):
+        raise ValueError(f"x0_free must have {shoot.n_free} entries")
+    parts = [xf, lam0, nu]
+    if k.FREE_FINAL_TIME:
+        if tf is None:
+            raise ValueError("the final time is free: pass a guess for tf")
+        parts.append([float(tf)])
+    elif tf is not None:
+        raise ValueError("the final time is fixed by the problem")
+    return np.concatenate(parts)
+
+
+def unpack(
+    shoot: "Shooting", v: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], float]:
+    """``(x0, lam0, nu, tf)`` from ``v``; ``x0`` is the full initial state."""
+    k = shoot.kernels
+    v = np.asarray(v, dtype=float).reshape(-1)
+    if v.shape != (shoot.n_unknowns,):
+        raise ValueError(f"v must have {shoot.n_unknowns} entries")
+    m, n = shoot.n_free, k.N_STATES
+    x0 = shoot.x0.copy()
+    x0[shoot.free_states] = v[:m]
+    lam0 = v[m:m + n]
+    nu = v[m + n:m + n + k.N_MULTIPLIERS]
+    if k.FREE_FINAL_TIME:
+        return x0, lam0, nu, float(v[m + n + k.N_MULTIPLIERS])
+    assert shoot.fixed_tf is not None, "a fixed final time is set with the parameters"
+    return x0, lam0, nu, shoot.fixed_tf
+
+
+def with_params(shoot: S, params: ArrayLike) -> S:
+    """A copy at other parameters, with what they set computed again: the initial
+    time, a fixed final time and the fixed initial state (unless it was given)."""
+    import copy
+    out = copy.copy(shoot)
+    k = shoot.kernels
+    out.params = np.asarray(params, dtype=float).reshape(-1)
+    out.t0, out.fixed_tf = _times(k, out.params)
+    if not shoot._x0_given:
+        x = k.initial_state(out.params)
+        x[shoot.free_states] = 0.0
+        out.x0 = x
+    return out
+
+
+def _check_deadline() -> None:
+    if SingleShooting.deadline is not None and time.perf_counter() > SingleShooting.deadline:
+        raise ShootingError("past the solve's deadline", "deadline")
+
+
+def _count_failure(shoot: "Shooting", exc: Exception) -> None:
+    """Count a failed evaluation by its class (see :class:`ShootingError`)."""
+    failure = exc.failure if isinstance(exc, ShootingError | EdgeReachedError) else "other"
+    shoot.failures[failure] = shoot.failures.get(failure, 0) + 1
+    if SingleShooting.sink is not None:
+        SingleShooting.sink[failure] = SingleShooting.sink.get(failure, 0) + 1
+
+
+def _safe_evaluation(shoot: "Shooting", v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    try:
+        return shoot.residual_jacobian(v)
+    except (ShootingError, RuntimeError, ValueError) as exc:
+        shoot._failed(exc)
+        # A large residual makes MINPACK step back without stopping it.
+        m = len(v)
+        return np.full(m, 1e6), np.eye(m)
+
+
+def _try_evaluation(
+    shoot: "Shooting", v: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """``(R, J)`` at ``v``, or ``None`` where the propagation fails.
+
+    For Newton-type iterations of our own. :meth:`_safe`'s stand-in (a large
+    residual with the identity for its Jacobian) steers MINPACK back, but read as
+    a Jacobian it gives the step ``-R``: every unknown, the junction times among
+    them, moved by ``1e6``."""
+    try:
+        return shoot.residual_jacobian(v)
+    except (ShootingError, RuntimeError, ValueError) as exc:
+        shoot._failed(exc)
+        return None
+
+
+def _safe_residual(shoot: "Shooting", v: NDArray[np.float64]) -> NDArray[np.float64]:
+    try:
+        return shoot.residual(v)
+    except (ShootingError, RuntimeError, ValueError) as exc:
+        shoot._failed(exc)
+        return np.full(len(v), 1e6)
+
+
+def solve_root(
+    shoot: "Shooting",
+    guess: ArrayLike,
+    method: str = "hybr",
+    tol: float = 1e-10,
+    budget: RootBudget | None = None,
+) -> ShootingSolution:
+    """Solve ``R(v) = 0`` from ``guess`` with ``scipy.optimize.root``.
+
+    ``method`` is ``"hybr"`` (Powell hybrid, the default) or ``"lm"``
+    (Levenberg-Marquardt), and both use the exact Jacobian; ``budget`` is the
+    method's stopping rules (its defaults when None). Unknowns whose
+    propagation fails are reported to the solver as a large residual,
+    so a poor guess fails the solve without raising. ``success`` means
+    ``||R|| < tol``.
+    """
+    try:
+        from scipy.optimize import root
+    except ImportError as exc:      # pragma: no cover
+        raise ImportError("SingleShooting.solve needs SciPy: "
+                          "pip install auto-optimal-control[shooting]") from exc
+    b = budget if budget is not None else HybrBudget() if method == "hybr" else LmBudget()
+    if isinstance(b, HybrBudget) != (method == "hybr"):
+        raise ValueError(f"a {type(b).__name__} does not fit method {method!r}")
+    # SciPy's options for the method, built for the call.
+    options = ({"xtol": b.xtol, "maxfev": b.maxfev} if isinstance(b, HybrBudget)
+               else {"xtol": b.xtol, "ftol": b.ftol, "maxiter": b.maxiter})
+    if shoot.fast_residuals:
+        sol = root(shoot._safe_residual, np.asarray(guess, dtype=float),
+                   jac=lambda v: shoot._safe(v)[1], method=method, options=options)
+        err = float(np.linalg.norm(shoot._safe_residual(sol.x)))
+    else:
+        sol = root(shoot._safe, np.asarray(guess, dtype=float), jac=True, method=method,
+                   options=options)
+        err = float(np.linalg.norm(shoot._safe(sol.x)[0]))
+    x0, lam0, nu, tf = shoot.unpack(sol.x)
+    violation = 0.0
+    if err < tol:
+        try:
+            violation = shoot._max_violation(sol.x)
+        except (ShootingError, RuntimeError, ValueError):
+            err = violation = float("inf")      # the solution does not propagate again
+    return ShootingSolution(v=sol.x, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=shoot.t0, tf=tf,
+                            residual_norm=err, success=err < tol,
+                            nfev=int(getattr(sol, "nfev", 0)), result=sol,
+                            max_violation=violation)
+
+
+def solve_chord(
+    shoot: "NewtonSystem",
+    guess: NDArray[np.float64],
+    tol: float = 1e-10,
+    max_iterations: int = 12,
+    contraction: float = 0.5,
+    reject_theta: float | None = None,
+    jacobian: NDArray[np.float64] | None = None,
+) -> ShootingSolution:
+    """Newton with one Jacobian reused while the residual falls by ``contraction``.
+
+    On a path with a good predictor a step needs one Jacobian and a few
+    residuals, and a hopeless one stops after a fresh Jacobian fails to
+    contract, where a quasi-Newton iteration would use its whole budget.
+    Returns a ``ShootingSolution`` (``max_violation`` is not computed).
+
+    The solution carries ``contraction``: Newton's first contraction from the guess,
+    ``theta = ||J^-1 R(v1)|| / ||J^-1 R(v0)||`` with the Jacobian at the guess (the
+    affine-covariant estimate of half the Kantorovich quantity ``omega ||dv0||``;
+    Deuflhard 2004, sec. 2.1). With ``reject_theta``, a first step that contracts
+    less than that (or does not propagate) ends the iteration at the guess, with
+    ``too_far`` set: a continuation reads this as a step too long for Newton.
+
+    Rule R61 (Lemma AC, carried Jacobian): ``jacobian``, a Jacobian from a nearby
+    point (the last solve of a path), starts the chord in place of a fresh one; the
+    tests that refresh a chord's Jacobian (a contraction above 1/4, or none) refresh
+    it. Not with ``reject_theta``, whose test needs Newton's own contraction. The
+    solution carries ``jacobian``, the last Jacobian factored."""
+    from scipy.linalg import lu_factor, lu_solve
+    v = np.asarray(guess, dtype=float).copy()
+    nfev = 1
+    fresh = True
+    if (jacobian is not None and reject_theta is None
+            and np.shape(jacobian) == (len(v), len(v))):
+        try:
+            res = shoot.residual(v)
+        except (ShootingError, RuntimeError, ValueError) as exc:
+            shoot._failed(exc)
+            return shoot._failed_start(v, nfev)
+        jac, fresh = jacobian, False
+    else:
+        start = shoot._try(v)
+        if start is None:
+            return shoot._failed_start(v, nfev)
+        res, jac = start
+    err = float(np.linalg.norm(res))
+    lu = None if not np.isfinite(err) else lu_factor(jac)
+    theta, first = None, True
+    for _ in range(max_iterations):
+        if err < tol or lu is None:
+            break
+        dv = lu_solve(lu, -res)
+        if not np.all(np.isfinite(dv)):
+            break
+        r_t = shoot._safe_residual(v + dv)
+        nfev += 1
+        trial = float(np.linalg.norm(r_t))
+        if first:
+            first = False
+            size = float(np.linalg.norm(dv))
+            if np.isfinite(trial) and trial < tol:
+                # Converged in one step: the corrections are at the integration's
+                # noise, where their ratio says nothing; the residuals' ratio is a
+                # bound on theta's order.
+                theta = trial / err
+            elif np.isfinite(trial) and size > 0:
+                theta = float(np.linalg.norm(lu_solve(lu, -r_t))) / size
+            elif size > 0:
+                theta = float("inf")
+            if reject_theta is not None and theta is not None and not theta <= reject_theta:
+                sol = shoot._chord_result(v, err, nfev)
+                sol.contraction, sol.too_far, sol.jacobian = theta, True, jac
+                return sol
+            if (shoot.theta_abort is not None and fresh and theta is not None
+                    and not theta <= shoot.theta_abort):
+                # Rule R63 (Lemma AC 5): no damping the chord tries (down to 1/16) can
+                # pass its monotonicity test at this contraction: the solve ends here.
+                sol = shoot._chord_result(v, err, nfev)
+                sol.contraction, sol.too_far, sol.jacobian = theta, False, jac
+                sol.hopeless = True
+                return sol
+        ratio = _natural_ratio(lu, r_t, dv) if shoot.natural_monotonicity else None
+        contracts = ratio < contraction if ratio is not None else trial < contraction * err
+        if np.isfinite(trial) and (trial < tol or contracts):
+            if (ratio is not None and trial >= tol and ratio > 0.25
+                    and not shoot.chord_updates):
+                # Lemma AC (3): the chord contracts linearly, by about the ratio, so
+                # above 1/4 it would not reach the tolerance in its iterations: a
+                # fresh Jacobian at the accepted point, for Newton's quadratic rate.
+                fresh_rj = shoot._try(v + dv)
+                nfev += 1
+                if fresh_rj is None:
+                    break
+                v, fresh = v + dv, True
+                res, jac = fresh_rj
+                err = float(np.linalg.norm(res))
+                lu = lu_factor(jac)
+                continue
+            if shoot.chord_updates == "broyden":
+                # Broyden's update: the secant condition J dv = dR at the cost of one
+                # rank-one correction and a small LU, where a fresh Jacobian costs a
+                # sensitivity integration (most of it on boundary arcs).
+                jac = jac + np.outer((r_t - res) - jac @ dv, dv) / float(dv @ dv)
+                lu = lu_factor(jac)
+            v, res, err, fresh = v + dv, r_t, trial, False
+            continue
+        if fresh:
+            # Backtrack along the fresh Newton direction before giving up.
+            step, moved = 0.5, False
+            for _ in range(4):
+                r_t = shoot._safe_residual(v + step * dv)
+                nfev += 1
+                trial = float(np.linalg.norm(r_t))
+                # Deuflhard's restricted monotonicity test, in the natural norm with
+                # R55 (the simplified correction against the full Newton correction)
+                if np.isfinite(trial) and (
+                        _natural_ratio(lu, r_t, dv) < 1 - 0.25 * step
+                        if shoot.natural_monotonicity else trial < (1 - 0.25 * step) * err):
+                    v, res, err, moved = v + step * dv, r_t, trial, True
+                    break
+                step *= 0.5
+            if not moved:
+                break
+            fresh_rj = shoot._try(v)
+            nfev += 1
+            if fresh_rj is None:
+                break
+            res, jac = fresh_rj
+            lu = lu_factor(jac)
+            continue
+        fresh_rj = shoot._try(v)
+        nfev += 1
+        if fresh_rj is None:
+            break
+        res, jac = fresh_rj
+        lu, fresh = lu_factor(jac), True
+    sol = shoot._chord_result(v, err, nfev, tol)
+    sol.contraction, sol.too_far, sol.jacobian = theta, False, jac
+    return sol
+
+
+def _natural_ratio(
+    lu: tuple[NDArray[np.float64], NDArray[np.int32 | np.int64]], r: NDArray[np.float64], dv: NDArray[np.float64],
+) -> float:
+    """``||J^-1 R|| / ||dv||`` with ``J`` factored in ``lu`` (Lemma AC): the simplified
+    Newton correction at a trial point against the correction that led there."""
+    from scipy.linalg import lu_solve
+    bar = lu_solve(lu, -r)
+    size = float(np.linalg.norm(dv))
+    if not (np.all(np.isfinite(bar)) and size > 0):
+        return float("inf")
+    return float(np.linalg.norm(bar)) / size
+
+
+def _chord_result(
+    shoot: "Shooting", v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0,
+) -> ShootingSolution:
+    """:meth:`solve_chord`'s result at ``v`` (``max_violation`` is not computed)."""
+    x0, lam0, nu, tf = shoot.unpack(v)
+    return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=shoot.t0, tf=tf,
+                            residual_norm=err, success=err < tol, nfev=nfev, result=None,
+                            max_violation=0.0)
+
+
+def _failed_start(shoot: "Shooting", v: NDArray[np.float64], nfev: int) -> ShootingSolution:
+    """The result of an iteration whose starting point cannot be propagated. Its
+    residual is :meth:`_safe`'s stand-in, as before."""
+    x0, lam0, nu, tf = shoot.unpack(v)
+    return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=shoot.t0, tf=tf,
+                            residual_norm=float(np.linalg.norm(np.full(len(v), 1e6))), success=False, nfev=nfev,
+                            result=None,
+                            max_violation=0.0)
+
+
+def solve_newton(
+    shoot: "NewtonSystem", guess: NDArray[np.float64], tol: float = 1e-10, max_iterations: int = 5,
+    polish: int = 1,
+) -> ShootingSolution:
+    """Newton's method with a fresh Jacobian at every step, for a guess already
+    close to a solution (a path solution handed to the exact problem).
+
+    Every residual is the one evaluated with the Jacobian, the same one MINPACK
+    judges convergence by: the residual alone is integrated without the
+    sensitivities and can sit a little above it. A step counts only if it lowers
+    ``||R||``; the iteration stops at the first that does not. Once below ``tol``,
+    ``polish`` more steps are taken (convergence is quadratic there), so the answer
+    is as tight as the integration allows rather than just inside ``tol``. Returns
+    a ``ShootingSolution`` (``max_violation`` is not computed)."""
+    v = np.asarray(guess, dtype=float).copy()
+    nfev = 1
+    start = shoot._try(v)
+    if start is None:
+        return shoot._failed_start(v, nfev)
+    res, jac = start
+    err = float(np.linalg.norm(res))
+    extra = polish
+    for _ in range(max_iterations + polish):
+        if not np.isfinite(err):
+            break
+        if err < tol:
+            if extra <= 0:
+                break
+            extra -= 1
+        try:
+            dv = np.linalg.solve(jac, -res)
+        except np.linalg.LinAlgError:
+            break
+        if not np.all(np.isfinite(dv)):
+            break
+        trial_rj = shoot._try(v + dv)
+        nfev += 1
+        if trial_rj is None:
+            break
+        r_t, jt = trial_rj
+        trial = float(np.linalg.norm(r_t))
+        if not (np.isfinite(trial) and trial < err):
+            break
+        v, res, jac, err = v + dv, r_t, jt, trial
+    return shoot._chord_result(v, err, nfev, tol)
+
+
+def solve_line_newton(
+    shoot: "NewtonSystem", guess: NDArray[np.float64], tol: float = 1e-10, max_iterations: int = 12,
+    max_halvings: int = 8,
+) -> ShootingSolution:
+    """Newton's method with a fresh Jacobian at every accepted iterate and a
+    backtracking line search on the residual alone (Armijo's test on ``||R||``).
+
+    The Newton direction descends ``||R||^2`` wherever the Jacobian is nonsingular,
+    so halving it finds a decrease unless the model is wrong at every length (the
+    guess is outside Newton's radius in the direction itself). A trial that fails to
+    propagate counts as no decrease. The Jacobian is evaluated only where a step is
+    taken, and convergence is judged by the residual evaluated with it, as MINPACK
+    judges. Returns a ``ShootingSolution`` (``max_violation`` is not computed)."""
+    v = np.asarray(guess, dtype=float).copy()
+    nfev = 1
+    start = shoot._try(v)
+    if start is None:
+        return shoot._failed_start(v, nfev)
+    res, jac = start
+    err = float(np.linalg.norm(res))
+    for _ in range(max_iterations):
+        if not np.isfinite(err) or err < tol:
+            break
+        try:
+            dv = np.linalg.lstsq(jac, -res, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            break
+        if not np.all(np.isfinite(dv)):
+            break
+        lam, moved = 1.0, False
+        for _ in range(max_halvings):
+            nfev += 1
+            try:
+                trial = float(np.linalg.norm(shoot.residual(v + lam * dv)))
+            except (ShootingError, RuntimeError, ValueError, FloatingPointError):
+                trial = np.inf
+            if np.isfinite(trial) and trial < (1.0 - 1e-4 * lam) * err:
+                moved = True
+                break
+            lam *= 0.5
+        if not moved:
+            break
+        step = shoot._try(v + lam * dv)
+        nfev += 1
+        if step is None:
+            break
+        v = v + lam * dv
+        res, jac = step
+        err = float(np.linalg.norm(res))
+    return shoot._chord_result(v, err, nfev, tol)
+
+
+def multistart(
+    shoot: "Shooting",
+    sample: Sampler,
+    n_tries: int = 50,
+    seed: int | Generator = 0,
+    deadline: float | None = None,
+    method: str = "hybr",
+    tol: float = 1e-10,
+    budget: RootBudget | None = None,
+) -> tuple[ShootingSolution | None, int]:
+    """Solve from random guesses ``sample(rng) -> v`` until one succeeds.
+
+    ``seed`` is an int or a ``numpy.random.Generator`` (to continue one
+    stream across calls); ``method``, ``tol`` and ``budget`` go to :meth:`solve`.
+    Returns ``(solution, tries)``. The solution is the first success, or else the
+    smallest residual found (None if no draw gave a guess). A ``sample`` that raises
+    :class:`ShootingError` (for example in :meth:`guess_multipliers`)
+    skips that draw. No draw starts after ``deadline`` (a
+    ``time.perf_counter()`` value), when one is given.
+    """
+    rng = np.random.default_rng(seed)
+    best, tries = None, 0
+    for tries in range(1, n_tries + 1):
+        if deadline is not None and tries > 1 and time.perf_counter() > deadline:
+            tries -= 1
+            break
+        try:
+            guess = sample(rng)
+        except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
+            continue
+        sol = shoot.solve(guess, method=method, tol=tol, budget=budget)
+        if best is None or sol.residual_norm < best.residual_norm:
+            best = sol
+        if sol.success:
+            break
+    return best, tries
+
+
 class SingleShooting:
     """The single-shooting system of one problem at fixed parameters.
 
@@ -364,46 +945,17 @@ class SingleShooting:
         terminate: bool = False,
         n_interior: int = 4,
     ) -> None:
-        self.kernels = k = kernels
-        self.failures = {}                 # failed evaluations by class (ShootingError.failure)
-        self.params = np.asarray(params, dtype=float).reshape(-1)
-        if len(self.params) != k.N_PARAMS:
-            raise ValueError(f"expected {k.N_PARAMS} parameters {k.param_names}, "
-                             f"got {len(self.params)}")
-        problem = k.system.problem
-        values = dict(zip(k.system.params, self.params, strict=True))
-        # A solve builds hundreds of these, and subs is slow even on a constant.
-        def at(e: "sp.Expr") -> float:
-            return float(e) if e.is_number else float(substitute(e, values))
-        self.t0 = at(problem.initial_time)
-        self.fixed_tf = None if k.FREE_FINAL_TIME else at(_fixed_final_time(problem.final_time))
-
-        self._x0_given = x0 is not None
-        n = k.N_STATES
-        default = k.initial_state(self.params)
-        self.free_states = np.flatnonzero(np.isnan(default))
-        x = default if x0 is None else np.asarray(x0, dtype=float).reshape(-1).copy()
-        if x.shape != (n,):
-            raise ValueError(f"x0 must have {n} entries")
-        x[self.free_states] = 0.0
-        if np.isnan(x).any():
-            raise ValueError("x0 is NaN at a fixed initial state")
-        self.x0 = x
-        self.options = Integrator(rtol=rtol, atol=atol, method=method)
-        self.switches = SwitchOptions(max_switches=max_switches, terminate=terminate, n_interior=n_interior)
-
-        self.n_free = len(self.free_states)
-        self.n_unknowns = self.n_free + n + k.N_MULTIPLIERS + int(k.FREE_FINAL_TIME)
+        self.kernels = kernels
+        self.failures: dict[str, int] = {}     # failed evaluations by class (ShootingError.failure)
+        u = _unknowns(kernels, params, x0)
+        self.params, self.t0, self.fixed_tf, self.x0 = u.params, u.t0, u.fixed_tf, u.x0
+        self._x0_given, self.free_states, self.n_free = u.x0_given, u.free_states, len(u.free_states)
         #: The unknowns before any arc's (all of them here: a single shooting is a
         #: multi-arc one with no arcs).
-        self.n_base = self.n_unknowns
-        # Residual rows kept: lambda_i(t0) = 0 for free initial states, then
-        # every terminal row (constraints, transversality, H(tf)).
-        self._rows = np.concatenate([self.free_states, np.arange(n, k.N_RESIDUALS)])
-        # Columns of the z0 derivative that are unknowns.
-        self._zcols = np.concatenate([self.free_states, np.arange(n, 2 * n)])
-        n_terminal = len(k.system.boundary.terminal)
-        self._transversality = slice(n + n_terminal, 2 * n + n_terminal)
+        self.n_unknowns = self.n_base = u.n_unknowns
+        self._rows, self._zcols, self._transversality = u.rows, u.zcols, u.transversality
+        self.options = Integrator(rtol=rtol, atol=atol, method=method)
+        self.switches = SwitchOptions(max_switches=max_switches, terminate=terminate, n_interior=n_interior)
 
     # Tolerance of the state transition matrix, when it may be looser than the state's
     # (None: the same). Steps fall by half or more, but a Jacobian this rough cannot bring
@@ -411,7 +963,7 @@ class SingleShooting:
     jacobian_rtol: float | None = None
     #: Rule R75: riding arcs' STMs from FNI's decoupled tangent propagator at this
     #: tolerance (None: the variational equations integrated with the state).
-    tangent_rtol = None
+    tangent_rtol: float | None = None
     max_nfev = MAX_NFEV
     # Use the tangential rows even with some control at its bound. In minimum time some control
     # nearly always is; one that stays there across the junction does not stop the arrival
@@ -421,6 +973,36 @@ class SingleShooting:
     # the matrix they cost a small fraction as much. But their steps are longer, and each
     # saturation corner carries the error of its step, so they reach only about 1e-9.
     fast_residuals = False
+    #: How :func:`solve_chord` treats its Jacobian between fresh evaluations: ``None``
+    #: keeps it (the chord method), ``"broyden"`` updates it after each accepted step.
+    chord_updates: str | None = None
+    #: Rule R63 (Lemma AC 5): a fresh Newton step from the start that contracts by more
+    #: than this ends the chord at once (None: never). Its backtracking could not pass.
+    theta_abort: float | None = None
+    #: Rule R55 (Lemma AC): :func:`solve_chord` judges a step by Newton's natural
+    #: monotonicity, the simplified correction ``||J^-1 R(v + dv)||`` against
+    #: ``||dv||``, instead of the residual's norm, which is not invariant under a
+    #: rescaling of the equations and can grow by up to ``cond(J)`` times the contraction.
+    natural_monotonicity = False
+    #: Called with each point :meth:`residual_jacobian` evaluates and its residual (None:
+    #: nothing), to watch a root finder's iterates.
+    observer: Observer | None = None
+
+    # The shared functions above, as methods.
+    pack = pack
+    unpack = unpack
+    with_params = with_params
+    solve = solve_root
+    solve_chord = solve_chord
+    solve_newton = solve_newton
+    solve_line_newton = solve_line_newton
+    multistart = multistart
+    _failed = _count_failure
+    _safe = _safe_evaluation
+    _try = _try_evaluation
+    _safe_residual = _safe_residual
+    _chord_result = _chord_result
+    _failed_start = _failed_start
 
     def __repr__(self) -> str:
         return (f"<SingleShooting {self.kernels.module.__name__}: {self.n_unknowns} unknowns, "
@@ -441,55 +1023,10 @@ class SingleShooting:
         """No arcs: an empty list (as :meth:`MultiArcShooting.unpack_arcs`)."""
         return []
 
-    def pack(
-        self,
-        lam0: ArrayLike,
-        nu: ArrayLike | None = None,
-        tf: float | None = None,
-        x0_free: ArrayLike | None = None,
-    ) -> NDArray[np.float64]:
-        """Assemble ``v``. ``nu`` defaults to zeros; ``tf`` is required iff it is free."""
-        k = self.kernels
-        lam0 = np.asarray(lam0, dtype=float).reshape(-1)
-        if lam0.shape != (k.N_STATES,):
-            raise ValueError(f"lam0 must have {k.N_STATES} entries")
-        nu = np.zeros(k.N_MULTIPLIERS) if nu is None else np.asarray(nu, dtype=float).reshape(-1)
-        if nu.shape != (k.N_MULTIPLIERS,):
-            raise ValueError(f"nu must have {k.N_MULTIPLIERS} entries")
-        xf = np.zeros(self.n_free) if x0_free is None else np.asarray(x0_free, float).reshape(-1)
-        if xf.shape != (self.n_free,):
-            raise ValueError(f"x0_free must have {self.n_free} entries")
-        parts = [xf, lam0, nu]
-        if k.FREE_FINAL_TIME:
-            if tf is None:
-                raise ValueError("the final time is free: pass a guess for tf")
-            parts.append([float(tf)])
-        elif tf is not None:
-            raise ValueError("the final time is fixed by the problem")
-        return np.concatenate(parts)
-
-    def unpack(
-        self, v: ArrayLike,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], float]:
-        """``(x0, lam0, nu, tf)`` from ``v``; ``x0`` is the full initial state."""
-        k = self.kernels
-        v = np.asarray(v, dtype=float).reshape(-1)
-        if v.shape != (self.n_unknowns,):
-            raise ValueError(f"v must have {self.n_unknowns} entries")
-        m, n = self.n_free, k.N_STATES
-        x0 = self.x0.copy()
-        x0[self.free_states] = v[:m]
-        lam0 = v[m:m + n]
-        nu = v[m + n:m + n + k.N_MULTIPLIERS]
-        if k.FREE_FINAL_TIME:
-            return x0, lam0, nu, float(v[m + n + k.N_MULTIPLIERS])
-        assert self.fixed_tf is not None, "a fixed final time is set with the parameters"
-        return x0, lam0, nu, self.fixed_tf
-
     # -- the system ---------------------------------------------------------
 
     def _propagate(self, z0: NDArray[np.float64], tf: float, stm: bool) -> PropagationSuccess:
-        self._check_deadline()
+        _check_deadline()
         if not tf > self.t0:
             raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
                                 "bad_final_time")
@@ -542,28 +1079,11 @@ class SingleShooting:
         cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jac.nu[self._rows]]
         if k.FREE_FINAL_TIME:
             cols.append((jac.tf[self._rows] + r_zf @ r.dz_dt1)[:, None])
+        if self.observer is not None:
+            self.observer(np.asarray(v, dtype=float), res)
         return res, np.hstack(cols)
 
     __call__ = residual_jacobian
-
-    def with_params(self, params: ArrayLike) -> Self:
-        """A copy at other parameters, with what they set computed again: the initial
-        time, a fixed final time and the fixed initial state (unless it was given)."""
-        import copy
-        out = copy.copy(self)
-        k = self.kernels
-        out.params = np.asarray(params, dtype=float).reshape(-1)
-        problem = k.system.problem
-        values = dict(zip(k.system.params, out.params, strict=True))
-        def at(e: "sp.Expr") -> float:
-            return float(e) if e.is_number else float(substitute(e, values))
-        out.t0 = at(problem.initial_time)
-        out.fixed_tf = None if k.FREE_FINAL_TIME else at(_fixed_final_time(problem.final_time))
-        if not self._x0_given:
-            x = k.initial_state(out.params)
-            x[self.free_states] = 0.0
-            out.x0 = x
-        return out
 
     def parameter_jacobian(
         self, v: ArrayLike,
@@ -578,7 +1098,7 @@ class SingleShooting:
         if not tf > self.t0:
             raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
                                 "bad_final_time")
-        self._check_deadline()
+        _check_deadline()
         o, s = self.options, self.switches
         r = k.propagate(self.t0, z0, tf, self.params, stm=True, param_sensitivity=True,
                         max_nfev=self.max_nfev, method=o.method, rtol=o.rtol, atol=o.atol,
@@ -641,413 +1161,6 @@ class SingleShooting:
     #: solve from ``Homotopy.solve_seconds``).
     deadline: float | None = None
 
-    @staticmethod
-    def _check_deadline() -> None:
-        if SingleShooting.deadline is not None and time.perf_counter() > SingleShooting.deadline:
-            raise ShootingError("past the solve's deadline", "deadline")
-
-    def _failed(self, exc: Exception) -> None:
-        """Count a failed evaluation by its class (see :class:`ShootingError`)."""
-        failure = exc.failure if isinstance(exc, ShootingError) else "other"
-        self.failures[failure] = self.failures.get(failure, 0) + 1
-        if SingleShooting.sink is not None:
-            SingleShooting.sink[failure] = SingleShooting.sink.get(failure, 0) + 1
-
-    def _safe(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        try:
-            return self.residual_jacobian(v)
-        except (ShootingError, RuntimeError, ValueError) as exc:
-            self._failed(exc)
-            # A large residual makes MINPACK step back without stopping it.
-            m = len(v)
-            return np.full(m, 1e6), np.eye(m)
-
-    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
-        """``(R, J)`` at ``v``, or ``None`` where the propagation fails.
-
-        For Newton-type iterations of our own. :meth:`_safe`'s stand-in (a large
-        residual with the identity for its Jacobian) steers MINPACK back, but read as
-        a Jacobian it gives the step ``-R``: every unknown, the junction times among
-        them, moved by ``1e6``."""
-        try:
-            return self.residual_jacobian(v)
-        except (ShootingError, RuntimeError, ValueError) as exc:
-            self._failed(exc)
-            return None
-
-    def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
-        try:
-            return self.residual(v)
-        except (ShootingError, RuntimeError, ValueError) as exc:
-            self._failed(exc)
-            return np.full(len(v), 1e6)
-
-    def solve(
-        self,
-        guess: ArrayLike,
-        method: str = "hybr",
-        tol: float = 1e-10,
-        budget: RootBudget | None = None,
-    ) -> ShootingSolution:
-        """Solve ``R(v) = 0`` from ``guess`` with ``scipy.optimize.root``.
-
-        ``method`` is ``"hybr"`` (Powell hybrid, the default) or ``"lm"``
-        (Levenberg-Marquardt), and both use the exact Jacobian; ``budget`` is the
-        method's stopping rules (its defaults when None). Unknowns whose
-        propagation fails are reported to the solver as a large residual,
-        so a poor guess fails the solve without raising. ``success`` means
-        ``||R|| < tol``.
-        """
-        try:
-            from scipy.optimize import root
-        except ImportError as exc:      # pragma: no cover
-            raise ImportError("SingleShooting.solve needs SciPy: "
-                              "pip install auto-optimal-control[shooting]") from exc
-        b = budget if budget is not None else HybrBudget() if method == "hybr" else LmBudget()
-        if isinstance(b, HybrBudget) != (method == "hybr"):
-            raise ValueError(f"a {type(b).__name__} does not fit method {method!r}")
-        # SciPy's options for the method, built for the call.
-        options = ({"xtol": b.xtol, "maxfev": b.maxfev} if isinstance(b, HybrBudget)
-                   else {"xtol": b.xtol, "ftol": b.ftol, "maxiter": b.maxiter})
-        if self.fast_residuals:
-            sol = root(self._safe_residual, np.asarray(guess, dtype=float),
-                       jac=lambda v: self._safe(v)[1], method=method, options=options)
-            err = float(np.linalg.norm(self._safe_residual(sol.x)))
-        else:
-            sol = root(self._safe, np.asarray(guess, dtype=float), jac=True, method=method,
-                       options=options)
-            err = float(np.linalg.norm(self._safe(sol.x)[0]))
-        x0, lam0, nu, tf = self.unpack(sol.x)
-        violation = 0.0
-        if err < tol:
-            try:
-                violation = self._max_violation(sol.x)
-            except (ShootingError, RuntimeError, ValueError):
-                err = violation = float("inf")      # the solution does not propagate again
-        return ShootingSolution(v=sol.x, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
-                                residual_norm=err, success=err < tol,
-                                nfev=int(getattr(sol, "nfev", 0)), result=sol,
-                                max_violation=violation)
-
-    #: How :meth:`solve_chord` treats its Jacobian between fresh evaluations: ``None``
-    #: keeps it (the chord method), ``"broyden"`` updates it after each accepted step.
-    chord_updates = None
-    #: Rule R63 (Lemma AC 5): a fresh Newton step from the start that contracts by more
-    #: than this ends the chord at once (None: never). Its backtracking could not pass.
-    theta_abort: float | None = None
-    #: Rule R55 (Lemma AC): :meth:`solve_chord` judges a step by Newton's natural
-    #: monotonicity, the simplified correction ``||J^-1 R(v + dv)||`` against
-    #: ``||dv||``, instead of the residual's norm, which is not invariant under a
-    #: rescaling of the equations and can grow by up to ``cond(J)`` times the contraction.
-    natural_monotonicity = False
-
-    def solve_chord(
-        self,
-        guess: NDArray[np.float64],
-        tol: float = 1e-10,
-        max_iterations: int = 12,
-        contraction: float = 0.5,
-        reject_theta: float | None = None,
-        jacobian: NDArray[np.float64] | None = None,
-    ) -> ShootingSolution:
-        """Newton with one Jacobian reused while the residual falls by ``contraction``.
-
-        On a path with a good predictor a step needs one Jacobian and a few
-        residuals, and a hopeless one stops after a fresh Jacobian fails to
-        contract, where a quasi-Newton iteration would use its whole budget.
-        Returns a ``ShootingSolution`` (``max_violation`` is not computed).
-
-        The solution carries ``contraction``: Newton's first contraction from the guess,
-        ``theta = ||J^-1 R(v1)|| / ||J^-1 R(v0)||`` with the Jacobian at the guess (the
-        affine-covariant estimate of half the Kantorovich quantity ``omega ||dv0||``;
-        Deuflhard 2004, sec. 2.1). With ``reject_theta``, a first step that contracts
-        less than that (or does not propagate) ends the iteration at the guess, with
-        ``too_far`` set: a continuation reads this as a step too long for Newton.
-
-        Rule R61 (Lemma AC, carried Jacobian): ``jacobian``, a Jacobian from a nearby
-        point (the last solve of a path), starts the chord in place of a fresh one; the
-        tests that refresh a chord's Jacobian (a contraction above 1/4, or none) refresh
-        it. Not with ``reject_theta``, whose test needs Newton's own contraction. The
-        solution carries ``jacobian``, the last Jacobian factored."""
-        from scipy.linalg import lu_factor, lu_solve
-        v = np.asarray(guess, dtype=float).copy()
-        nfev = 1
-        fresh = True
-        if (jacobian is not None and reject_theta is None
-                and np.shape(jacobian) == (len(v), len(v))):
-            try:
-                res = self.residual(v)
-            except (ShootingError, RuntimeError, ValueError) as exc:
-                self._failed(exc)
-                return self._failed_start(v, nfev)
-            jac, fresh = jacobian, False
-        else:
-            start = self._try(v)
-            if start is None:
-                return self._failed_start(v, nfev)
-            res, jac = start
-        err = float(np.linalg.norm(res))
-        lu = None if not np.isfinite(err) else lu_factor(jac)
-        theta, first = None, True
-        for _ in range(max_iterations):
-            if err < tol or lu is None:
-                break
-            dv = lu_solve(lu, -res)
-            if not np.all(np.isfinite(dv)):
-                break
-            r_t = self._safe_residual(v + dv)
-            nfev += 1
-            trial = float(np.linalg.norm(r_t))
-            if first:
-                first = False
-                size = float(np.linalg.norm(dv))
-                if np.isfinite(trial) and trial < tol:
-                    # Converged in one step: the corrections are at the integration's
-                    # noise, where their ratio says nothing; the residuals' ratio is a
-                    # bound on theta's order.
-                    theta = trial / err
-                elif np.isfinite(trial) and size > 0:
-                    theta = float(np.linalg.norm(lu_solve(lu, -r_t))) / size
-                elif size > 0:
-                    theta = float("inf")
-                if reject_theta is not None and theta is not None and not theta <= reject_theta:
-                    sol = self._chord_result(v, err, nfev)
-                    sol.contraction, sol.too_far, sol.jacobian = theta, True, jac
-                    return sol
-                if (self.theta_abort is not None and fresh and theta is not None
-                        and not theta <= self.theta_abort):
-                    # Rule R63 (Lemma AC 5): no damping the chord tries (down to 1/16) can
-                    # pass its monotonicity test at this contraction: the solve ends here.
-                    sol = self._chord_result(v, err, nfev)
-                    sol.contraction, sol.too_far, sol.jacobian = theta, False, jac
-                    sol.hopeless = True
-                    return sol
-            ratio = self._natural_ratio(lu, r_t, dv) if self.natural_monotonicity else None
-            contracts = ratio < contraction if ratio is not None else trial < contraction * err
-            if np.isfinite(trial) and (trial < tol or contracts):
-                if (ratio is not None and trial >= tol and ratio > 0.25
-                        and not self.chord_updates):
-                    # Lemma AC (3): the chord contracts linearly, by about the ratio, so
-                    # above 1/4 it would not reach the tolerance in its iterations: a
-                    # fresh Jacobian at the accepted point, for Newton's quadratic rate.
-                    fresh_rj = self._try(v + dv)
-                    nfev += 1
-                    if fresh_rj is None:
-                        break
-                    v, fresh = v + dv, True
-                    res, jac = fresh_rj
-                    err = float(np.linalg.norm(res))
-                    lu = lu_factor(jac)
-                    continue
-                if self.chord_updates == "broyden":
-                    # Broyden's update: the secant condition J dv = dR at the cost of one
-                    # rank-one correction and a small LU, where a fresh Jacobian costs a
-                    # sensitivity integration (most of it on boundary arcs).
-                    jac = jac + np.outer((r_t - res) - jac @ dv, dv) / float(dv @ dv)
-                    lu = lu_factor(jac)
-                v, res, err, fresh = v + dv, r_t, trial, False
-                continue
-            if fresh:
-                # Backtrack along the fresh Newton direction before giving up.
-                step, moved = 0.5, False
-                for _ in range(4):
-                    r_t = self._safe_residual(v + step * dv)
-                    nfev += 1
-                    trial = float(np.linalg.norm(r_t))
-                    # Deuflhard's restricted monotonicity test, in the natural norm with
-                    # R55 (the simplified correction against the full Newton correction)
-                    if np.isfinite(trial) and (
-                            self._natural_ratio(lu, r_t, dv) < 1 - 0.25 * step
-                            if self.natural_monotonicity else trial < (1 - 0.25 * step) * err):
-                        v, res, err, moved = v + step * dv, r_t, trial, True
-                        break
-                    step *= 0.5
-                if not moved:
-                    break
-                fresh_rj = self._try(v)
-                nfev += 1
-                if fresh_rj is None:
-                    break
-                res, jac = fresh_rj
-                lu = lu_factor(jac)
-                continue
-            fresh_rj = self._try(v)
-            nfev += 1
-            if fresh_rj is None:
-                break
-            res, jac = fresh_rj
-            lu, fresh = lu_factor(jac), True
-        sol = self._chord_result(v, err, nfev, tol)
-        sol.contraction, sol.too_far, sol.jacobian = theta, False, jac
-        return sol
-
-    @staticmethod
-    def _natural_ratio(
-        lu: tuple[NDArray[np.float64], NDArray[np.int32 | np.int64]], r: NDArray[np.float64], dv: NDArray[np.float64],
-    ) -> float:
-        """``||J^-1 R|| / ||dv||`` with ``J`` factored in ``lu`` (Lemma AC): the simplified
-        Newton correction at a trial point against the correction that led there."""
-        from scipy.linalg import lu_solve
-        bar = lu_solve(lu, -r)
-        size = float(np.linalg.norm(dv))
-        if not (np.all(np.isfinite(bar)) and size > 0):
-            return float("inf")
-        return float(np.linalg.norm(bar)) / size
-
-    def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
-        """:meth:`solve_chord`'s result at ``v`` (``max_violation`` is not computed)."""
-        x0, lam0, nu, tf = self.unpack(v)
-        return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
-                                residual_norm=err, success=err < tol, nfev=nfev, result=None,
-                                max_violation=0.0)
-
-    def _failed_start(self, v: NDArray[np.float64], nfev: int) -> ShootingSolution:
-        """The result of an iteration whose starting point cannot be propagated. Its
-        residual is :meth:`_safe`'s stand-in, as before."""
-        x0, lam0, nu, tf = self.unpack(v)
-        return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
-                                residual_norm=float(np.linalg.norm(np.full(len(v), 1e6))), success=False, nfev=nfev,
-                                result=None,
-                                max_violation=0.0)
-
-    def solve_newton(
-        self, guess: NDArray[np.float64], tol: float = 1e-10, max_iterations: int = 5, polish: int = 1,
-    ) -> ShootingSolution:
-        """Newton's method with a fresh Jacobian at every step, for a guess already
-        close to a solution (a path solution handed to the exact problem).
-
-        Every residual is the one evaluated with the Jacobian, the same one MINPACK
-        judges convergence by: the residual alone is integrated without the
-        sensitivities and can sit a little above it. A step counts only if it lowers
-        ``||R||``; the iteration stops at the first that does not. Once below ``tol``,
-        ``polish`` more steps are taken (convergence is quadratic there), so the answer
-        is as tight as the integration allows rather than just inside ``tol``. Returns
-        a ``ShootingSolution`` (``max_violation`` is not computed)."""
-        v = np.asarray(guess, dtype=float).copy()
-        nfev = 1
-        start = self._try(v)
-        if start is None:
-            return self._failed_start(v, nfev)
-        res, jac = start
-        err = float(np.linalg.norm(res))
-        extra = polish
-        for _ in range(max_iterations + polish):
-            if not np.isfinite(err):
-                break
-            if err < tol:
-                if extra <= 0:
-                    break
-                extra -= 1
-            try:
-                dv = np.linalg.solve(jac, -res)
-            except np.linalg.LinAlgError:
-                break
-            if not np.all(np.isfinite(dv)):
-                break
-            trial_rj = self._try(v + dv)
-            nfev += 1
-            if trial_rj is None:
-                break
-            r_t, jt = trial_rj
-            trial = float(np.linalg.norm(r_t))
-            if not (np.isfinite(trial) and trial < err):
-                break
-            v, res, jac, err = v + dv, r_t, jt, trial
-        x0, lam0, nu, tf = self.unpack(v)
-        return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
-                                residual_norm=err, success=bool(err < tol), nfev=nfev,
-                                result=None, max_violation=0.0)
-
-    def solve_line_newton(
-        self, guess: NDArray[np.float64], tol: float = 1e-10, max_iterations: int = 12, max_halvings: int = 8,
-    ) -> ShootingSolution:
-        """Newton's method with a fresh Jacobian at every accepted iterate and a
-        backtracking line search on the residual alone (Armijo's test on ``||R||``).
-
-        The Newton direction descends ``||R||^2`` wherever the Jacobian is nonsingular,
-        so halving it finds a decrease unless the model is wrong at every length (the
-        guess is outside Newton's radius in the direction itself). A trial that fails to
-        propagate counts as no decrease. The Jacobian is evaluated only where a step is
-        taken, and convergence is judged by the residual evaluated with it, as MINPACK
-        judges. Returns a ``ShootingSolution`` (``max_violation`` is not computed)."""
-        v = np.asarray(guess, dtype=float).copy()
-        nfev = 1
-        start = self._try(v)
-        if start is None:
-            return self._failed_start(v, nfev)
-        res, jac = start
-        err = float(np.linalg.norm(res))
-        for _ in range(max_iterations):
-            if not np.isfinite(err) or err < tol:
-                break
-            try:
-                dv = np.linalg.lstsq(jac, -res, rcond=None)[0]
-            except np.linalg.LinAlgError:
-                break
-            if not np.all(np.isfinite(dv)):
-                break
-            lam, moved = 1.0, False
-            for _ in range(max_halvings):
-                nfev += 1
-                try:
-                    trial = float(np.linalg.norm(self.residual(v + lam * dv)))
-                except (ShootingError, RuntimeError, ValueError, FloatingPointError):
-                    trial = np.inf
-                if np.isfinite(trial) and trial < (1.0 - 1e-4 * lam) * err:
-                    moved = True
-                    break
-                lam *= 0.5
-            if not moved:
-                break
-            step = self._try(v + lam * dv)
-            nfev += 1
-            if step is None:
-                break
-            v = v + lam * dv
-            res, jac = step
-            err = float(np.linalg.norm(res))
-        x0, lam0, nu, tf = self.unpack(v)
-        return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
-                                residual_norm=err, success=bool(err < tol), nfev=nfev,
-                                result=None, max_violation=0.0)
-
-    def multistart(
-        self,
-        sample: Sampler,
-        n_tries: int = 50,
-        seed: int | Generator = 0,
-        deadline: float | None = None,
-        method: str = "hybr",
-        tol: float = 1e-10,
-        budget: RootBudget | None = None,
-    ) -> tuple[ShootingSolution | None, int]:
-        """Solve from random guesses ``sample(rng) -> v`` until one succeeds.
-
-        ``seed`` is an int or a ``numpy.random.Generator`` (to continue one
-        stream across calls); ``method``, ``tol`` and ``budget`` go to :meth:`solve`.
-        Returns ``(solution, tries)``. The solution is the first success, or else the
-        smallest residual found (None if no draw gave a guess). A ``sample`` that raises
-        :class:`ShootingError` (for example in :meth:`guess_multipliers`)
-        skips that draw. No draw starts after ``deadline`` (a
-        ``time.perf_counter()`` value), when one is given.
-        """
-        rng = np.random.default_rng(seed)
-        best, tries = None, 0
-        for tries in range(1, n_tries + 1):
-            if deadline is not None and tries > 1 and time.perf_counter() > deadline:
-                tries -= 1
-                break
-            try:
-                guess = sample(rng)
-            except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError):
-                continue
-            sol = self.solve(guess, method=method, tol=tol, budget=budget)
-            if best is None or sol.residual_norm < best.residual_norm:
-                best = sol
-            if sol.success:
-                break
-        return best, tries
-
     def _max_violation(self, v: NDArray[np.float64]) -> float:
         if not self.kernels.N_CONSTRAINTS:
             return 0.0
@@ -1076,35 +1189,16 @@ class SingleShooting:
         g = np.vstack([tr.g, extra])
         return np.maximum(g.max(axis=0), 0.0)
 
-    @overload
-    def trajectory(
-        self: "MultiArcShooting", v: NDArray[np.float64], n_points: int | None = None, *,
-        rtol: float | None = None, atol: float | None = None,
-    ) -> ArcTrajectory: ...
-
-    @overload
     def trajectory(
         self, v: NDArray[np.float64], n_points: int | None = None, *,
         rtol: float | None = None, atol: float | None = None,
-    ) -> "Trajectory": ...
-
-    def trajectory(
-        self, v: NDArray[np.float64], n_points: int | None = None, *,
-        rtol: float | None = None, atol: float | None = None,
-    ) -> "Trajectory | ArcTrajectory":
+    ) -> "Trajectory":
         """The extremal at ``v``, sampled at ``n_points`` times (201 by default); see
         ``Kernels.trajectory``. It integrates with this shooting's options (method,
         tolerances, switch handling) unless ``rtol`` or ``atol`` say otherwise: at the
         kernels' looser defaults a bang-bang extremal whose switching function nearly
         grazes zero gained a switch and missed its target (a minimum-fuel orbit raise, by
-        0.018 in ``p``).
-
-        A :class:`MultiArcShooting` samples every arc instead (401 points by default;
-        :meth:`MultiArcShooting._sampled`), at its own tolerances."""
-        if isinstance(self, MultiArcShooting):
-            if rtol is not None or atol is not None:
-                raise ValueError("a multi-arc trajectory is sampled at the shooting's own tolerances")
-            return self._sampled(v, 401 if n_points is None else n_points)
+        0.018 in ``p``)."""
         n_points = 201 if n_points is None else n_points
         x0, lam0, _, tf = self.unpack(v)
         o, s = self.options, self.switches
@@ -1116,7 +1210,7 @@ class SingleShooting:
                                        n_interior=s.n_interior, constraint_events=s.constraint_events)
 
 
-class MultiArcShooting(SingleShooting):
+class MultiArcShooting:
     """Exact extremals with constrained and singular arcs: shooting over a fixed sequence of arcs.
 
     ``arcs`` lists the special arcs and junctions in time order. Free arcs,
@@ -1244,6 +1338,31 @@ class MultiArcShooting(SingleShooting):
     #: problem is certified for it (rule R23, Lemma T; ``closed_form.py``).
     closed_free_default = True
 
+    # SingleShooting's tunables, set per instance by the solver (see SingleShooting).
+    jacobian_rtol: float | None = None
+    tangent_rtol: float | None = None
+    tangent_junctions = False
+    fast_residuals = False
+    chord_updates: str | None = None
+    theta_abort: float | None = None
+    natural_monotonicity = False
+    observer: Observer | None = None
+
+    # The shared functions, as methods (as in SingleShooting).
+    pack = pack
+    unpack = unpack
+    with_params = with_params
+    solve_chord = solve_chord
+    solve_newton = solve_newton
+    solve_line_newton = solve_line_newton
+    multistart = multistart
+    _failed = _count_failure
+    _safe = _safe_evaluation
+    _try = _try_evaluation
+    _safe_residual = _safe_residual
+    _chord_result = _chord_result
+    _failed_start = _failed_start
+
     def __init__(
         self,
         kernels: "Kernels",
@@ -1260,8 +1379,13 @@ class MultiArcShooting(SingleShooting):
         nodes: int = 1,
         order1_touches: bool | None = None,
     ) -> None:
-        super().__init__(kernels, params, x0=x0, method=method, rtol=rtol, atol=atol,
-                         n_interior=0)
+        self.kernels = kernels
+        self.failures: dict[str, int] = {}     # failed evaluations by class (ShootingError.failure)
+        u = _unknowns(kernels, params, x0)
+        self.params, self.t0, self.fixed_tf, self.x0 = u.params, u.t0, u.fixed_tf, u.x0
+        self._x0_given, self.free_states, self.n_free = u.x0_given, u.free_states, len(u.free_states)
+        self.n_unknowns = u.n_unknowns
+        self._rows, self._zcols, self._transversality = u.rows, u.zcols, u.transversality
         if order1_touches is None:
             order1_touches = MultiArcShooting.order1_touches_default
         self.nodes = int(nodes)
@@ -2147,7 +2271,7 @@ class MultiArcShooting(SingleShooting):
             seg = None if aid is None else "boundary"
             try:
                 r, d = stretch(seg, aid, t, dt, z, d, t_ev, d_ev)
-            except ShootingError:
+            except (ShootingError, EdgeReachedError):
                 # Riding past the edge of the holdable set (Lemma I) has no control. Up
                 # to an exit there, R7's row is -margin under the corner control; past
                 # it the motion continues on that control's free law (rule R9), so the
@@ -2367,7 +2491,7 @@ class MultiArcShooting(SingleShooting):
         self, v: NDArray[np.float64], jac: bool, record: bool = False,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
         """``(R(v), dR/dv when jac else None, the segments)`` of one evaluation."""
-        self._check_deadline()
+        _check_deadline()
         if not self._legacy:
             return self._evaluate_events(v, jac, record)
         if jac and self.param_columns:
@@ -2502,6 +2626,8 @@ class MultiArcShooting(SingleShooting):
 
     def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         res, jac, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
+        if self.observer is not None:
+            self.observer(np.asarray(v, dtype=float), res)
         return res, jac
 
     __call__ = residual_jacobian
@@ -2590,7 +2716,7 @@ class MultiArcShooting(SingleShooting):
         tol: float = 1e-10,
         budget: RootBudget | None = None,
     ) -> ShootingSolution:
-        """As :meth:`SingleShooting.solve`. ``method`` defaults to ``"hybr"``,
+        """As :func:`solve_root` (:meth:`SingleShooting.solve`). ``method`` defaults to ``"hybr"``,
         or ``"lm"`` with bang-bang controls: there the control jumps at a
         junction, ``H`` continuity reads ``|S| = 0`` (a kink at the root) and
         the Broyden updates of ``"hybr"`` stall on it, while ``"lm"`` takes the
@@ -2600,7 +2726,7 @@ class MultiArcShooting(SingleShooting):
         ``S``, so each is Newton's step on the smooth ``S``."""
         if method is None:
             method = "lm" if self.kernels.N_SWITCHING else "hybr"
-        sol = super().solve(guess, method=method, tol=tol, budget=budget)
+        sol = solve_root(self, guess, method=method, tol=tol, budget=budget)
         if sol.success or not np.isfinite(sol.residual_norm) or sol.residual_norm > 1e-3:
             return sol
         v, best, steps = sol.v, sol.residual_norm, 0
@@ -2674,6 +2800,17 @@ class MultiArcShooting(SingleShooting):
             store.pop(next(iter(store)))
         store[key] = out
         return out
+
+    def trajectory(
+        self, v: NDArray[np.float64], n_points: int | None = None, *,
+        rtol: float | None = None, atol: float | None = None,
+    ) -> ArcTrajectory:
+        """Every arc of the extremal at ``v``, sampled (401 points by default; see
+        :meth:`_sampled`) at the shooting's own tolerances: ``rtol`` and ``atol`` are
+        :meth:`SingleShooting.trajectory`'s, and must be None here."""
+        if rtol is not None or atol is not None:
+            raise ValueError("a multi-arc trajectory is sampled at the shooting's own tolerances")
+        return self._sampled(v, 401 if n_points is None else n_points)
 
     def _sampled(self, v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
         """The extremal at ``v``, sampled on every arc (see :meth:`_trajectory`), as
