@@ -81,11 +81,12 @@ from auto_optimal_control.build import build_kernels
 
 k = build_kernels(pmp)           # generate C, compile (cached), load
 r = k.propagate(0.0, k.z0([1, 1]), 2.0, cost=True, stm=True)
-r["switch_times"]                # [1.0]: u switches from -1 to +1
-r["z"]                           # [x, v, lam_x, lam_v] at t = 2: x = v = 0
-r["cost"]                        # 2.0 (minimum time)
-r["stm"]                         # dz(2)/dz(0), including the jump at the switch
-k.residual(k.z0([1, 1]), r["z"], r["z"][2:], 2.0)   # ~0 (nu = lam(t_f))
+r                                # a FreePropagationSuccess (a failure: FreePropagationFailure)
+r.switch_times                   # [1.0]: u switches from -1 to +1
+r.z                              # [x, v, lam_x, lam_v] at t = 2: x = v = 0
+r.cost                           # 2.0 (minimum time)
+r.stm                            # dz(2)/dz(0), including the jump at the switch
+k.residual(k.z0([1, 1]), r.z, r.z[2:], 2.0)         # ~0 (nu = lam(t_f))
 ```
 
 ## Using the compiled kernels
@@ -298,10 +299,12 @@ to return. `Homotopy(problem, policy=...)` takes:
 `Lexicographic` recovers `T* = 6.8399037867` exactly and the slack axis as
 the minimum-jerk quintic to 1e-14.
 
-`r.exact` is `False` when no candidate was accepted. That happens with a limit
+`solve` returns a `HomotopySuccess` or, when no candidate was accepted, a
+`HomotopyFailure` (`r.exact` says which). That happens with a limit
 of order 3 or more, a structure `MultiArcShooting` cannot represent, a
-search out of time, or a limit the fixed end states already violate. `r.solution` is then the last
-regularized solution, on `r.shooting` at `r.params`, and `r.message` says why.
+search out of time, or a limit the fixed end states already violate. The failure's
+`r.last` is then the last regularized solution reached (`r.last.solution`, on
+`r.last.shooting`), or None, and `r.message` says why.
 `r.steps` logs the continuation and `r.tries` the random draws.
 
 ## Defining a problem
