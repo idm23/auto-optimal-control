@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 from fast_numerical_integration.integrators import solve_ivp
+from fast_numerical_integration.results import DenseSolveSuccess
 from numpy.typing import NDArray
 
 from auto_optimal_control import examples
@@ -43,7 +44,7 @@ def test_zermelo_heading_law_and_free_time_condition() -> None:
     lam0 = -np.array([np.cos(theta0), np.sin(theta0)]) / v      # H(t_0) = 1 - V |lam| = 0
     p = [v, k, 0.0, 0.0]
     r = solve_ivp(num.ode(p), (0.0, tf), [0.0, 0.0, *lam0], dense_output=True, **TOL)
-    assert r.success
+    assert isinstance(r, DenseSolveSuccess)
 
     t = np.linspace(0.0, tf, 31)
     for ti in t:
@@ -74,8 +75,8 @@ def test_min_time_double_integrator(a: float, umax: float) -> None:
     z0 = [a, 0.0, lam_x, lam_v0]
     r = solve_ivp(num.ode(p), (0.0, 2 * ts), z0, events=num.switching_events(p),
                   dense_output=True, **TOL)
-    assert r.success
-    np.testing.assert_allclose(r.t_events[0], [ts], rtol=1e-12)
+    assert isinstance(r, DenseSolveSuccess)
+    np.testing.assert_allclose(r.events[0].t, [ts], rtol=1e-12)
     assert num.control(0.0, z0, p)[0] == -umax
     assert num.control(1.9 * ts, r.sol(1.9 * ts), p)[0] == umax
 
@@ -118,6 +119,7 @@ def test_saturated_control_clips_and_conserves_h() -> None:
     umax = 0.6 * abs(c2)                      # |u| peaks at t = 0 at |c2|
     p = [duration, a, b, umax]
     r = solve_ivp(num.ode(p), (0.0, duration), [a, b, c1, c2], dense_output=True, **TOL)
+    assert isinstance(r, DenseSolveSuccess)
     t = np.linspace(0.0, duration, 81)
     u = np.array([num.control(ti, r.sol(ti), p)[0] for ti in t])
     free = np.array([-r.sol(ti)[3] for ti in t])
@@ -148,10 +150,10 @@ def test_low_thrust_extremal_switches_and_conserves_h() -> None:
     np.testing.assert_allclose(num.residual(z0, z0, [0, 0, 0], p=p)[:5], 0.0, atol=1e-15)
     r = solve_ivp(num.ode(p), (0.0, 6.0), z0, events=num.switching_events(p),
                   dense_output=True, **TOL)
-    assert r.success
-    switches = r.t_events[0]
+    assert isinstance(r, DenseSolveSuccess)
+    switches = r.events[0].t
     assert len(switches) == 3
-    for ts, zs in zip(switches, r.y_events[0], strict=True):
+    for ts, zs in zip(switches, r.events[0].y, strict=True):
         assert abs(num.switching(ts, zs, p)[0]) < 1e-12
 
     t = np.linspace(0.0, 6.0, 121)

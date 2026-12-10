@@ -20,6 +20,7 @@ and seed and try a rule on it in seconds (:func:`replay`).
 
 import pickle
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
@@ -40,7 +41,8 @@ COUNTERS: tuple[Counter, ...] = ("evaluations", "steps", "rejected", "rules", "o
 
 
 class DiagnosticsRecord(TypedDict):
-    """:meth:`Diagnostics.as_dict`: the counters, snapshot paths and routes, as plain data."""
+    """:meth:`DiagnosticsSummary.record`: the counters, snapshot paths and routes as plain
+    data, for a census row's JSON."""
 
     evaluations: dict[str, int]
     steps: dict[str, int]
@@ -49,6 +51,33 @@ class DiagnosticsRecord(TypedDict):
     oracles: dict[str, int]
     snapshots: list[str]
     routes: list[list[int | float | str]]
+
+
+@dataclass(frozen=True)
+class DiagnosticsSummary:
+    """What a solve ran into (:meth:`Diagnostics.summary`): its counter tables, the
+    snapshots written and the parallel routes as they ended."""
+
+    evaluations: dict[str, int] = field(default_factory=dict)
+    steps: dict[str, int] = field(default_factory=dict)
+    rejected: dict[str, int] = field(default_factory=dict)
+    rules: dict[str, int] = field(default_factory=dict)
+    oracles: dict[str, int] = field(default_factory=dict)
+    snapshots: list[str] = field(default_factory=list)
+    routes: list[Route] = field(default_factory=list)
+
+    def table(self, name: Counter) -> dict[str, int]:
+        """The counter table ``name``."""
+        tables = {"evaluations": self.evaluations, "steps": self.steps, "rejected": self.rejected,
+                  "rules": self.rules, "oracles": self.oracles}
+        return tables[name]
+
+    def record(self) -> DiagnosticsRecord:
+        """This summary as plain data (serialized in a census row)."""
+        return DiagnosticsRecord(
+            evaluations=dict(self.evaluations), steps=dict(self.steps), rejected=dict(self.rejected),
+            rules=dict(self.rules), oracles=dict(self.oracles), snapshots=list(self.snapshots),
+            routes=[list(r) for r in self.routes])
 
 
 class SnapshotSide(TypedDict):
@@ -118,11 +147,11 @@ class Diagnostics:
     def oracle(self, lemma: str) -> None:
         self._add(self.oracles, lemma)
 
-    def merge(self, other: DiagnosticsRecord) -> None:
-        """Add the counters of another solve's record (a route run in its own process)."""
+    def merge(self, other: DiagnosticsSummary) -> None:
+        """Add the counters of another solve's summary (a route run in its own process)."""
         for name in COUNTERS:
             table = self.table(name)
-            for key, n in other[name].items():
+            for key, n in other.table(name).items():
                 self._add(table, key, n)
 
     def snapshot(
@@ -142,18 +171,19 @@ class Diagnostics:
         self.snapshots.append(str(path))
         return str(path)
 
-    def as_dict(self) -> DiagnosticsRecord:
-        return DiagnosticsRecord(
+    def summary(self) -> DiagnosticsSummary:
+        """A copy of what the solve has run into so far."""
+        return DiagnosticsSummary(
             evaluations=dict(self.evaluations), steps=dict(self.steps), rejected=dict(self.rejected),
             rules=dict(self.rules), oracles=dict(self.oracles), snapshots=list(self.snapshots),
-            routes=[list(r) for r in self.routes])
+            routes=list(self.routes))
 
 
-def as_json(record: DiagnosticsRecord) -> dict[str, Json]:
-    """``record`` as a JSON object (for a census row)."""
-    return {"evaluations": record["evaluations"], "steps": record["steps"],
-            "rejected": record["rejected"], "rules": record["rules"], "oracles": record["oracles"],
-            "snapshots": record["snapshots"], "routes": record["routes"]}
+def as_json(summary: DiagnosticsSummary) -> dict[str, Json]:
+    """``summary`` as a JSON object (for a census row)."""
+    r = summary.record()
+    return {"evaluations": r["evaluations"], "steps": r["steps"], "rejected": r["rejected"],
+            "rules": r["rules"], "oracles": r["oracles"], "snapshots": r["snapshots"], "routes": r["routes"]}
 
 
 def load_snapshot(path: str | Path) -> Snapshot:

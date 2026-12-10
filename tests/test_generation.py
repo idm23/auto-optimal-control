@@ -17,10 +17,10 @@ import pytest
 import sympy as sp
 from numpy.typing import NDArray
 
-from auto_optimal_control.embedding import EndpointIndex, ExtremalSet, Polisher
+from auto_optimal_control.embedding import EndpointIndex, ExtremalSet, Polisher, PolishSuccess
 from auto_optimal_control.examples import jerk_limited_min_time
 from auto_optimal_control.generation import ExtremalGenerator, GeneratorOptions, RejectedError
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
 from auto_optimal_control.shooting import MultiArcShooting, arc_values
@@ -86,10 +86,11 @@ def bang_set(bang: Homotopy) -> "tuple[ExtremalGenerator, list[Extremal]]":
 def assert_valid(samples: "Sequence[Extremal]") -> None:
     for e in samples:
         assert e.junction_residual < 1e-9
-        assert e.checks.get("violation", np.inf) < 1e-8
-        assert e.checks.get("multiplier_min", -np.inf) > -1e-8
-        assert e.checks.get("pi_min", -np.inf) > -1e-8
-        assert e.checks.get("hamiltonian", np.inf) < 1e-7      # H = 0 all along (free final time)
+        assert e.checks is not None
+        assert e.checks.violation < 1e-8
+        assert e.checks.multiplier_min > -1e-8
+        assert e.checks.pi_min > -1e-8
+        assert e.checks.hamiltonian < 1e-7      # H = 0 all along (free final time)
 
 
 def test_generated_extremals_with_corner_entries_meet_every_condition(
@@ -116,7 +117,7 @@ def test_generated_extremals_with_tangential_entries_meet_every_condition(smooth
         for (_kind, c), (t_in, _, pi) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
             # dg/dt = 0 at the end of the free arc before the entry: the arrival is tangential.
             before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            rate = np.atleast_1d(k.constraint_rate(t_in, before[-1]["z"], p))[c]
+            rate = np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]
             assert abs(rate) < 1e-7
             assert pi >= -1e-12
             entered += 1
@@ -130,7 +131,7 @@ def test_a_generated_extremal_solves_its_own_boundary_value_problem(
     pol = Polisher(bang, params)
     for e in [s for s in samples if s.arcs][:4]:
         res = pol.solve(e.x0, e.xf, [e])
-        assert res.accepted, res.message
+        assert isinstance(res, PolishSuccess), res
         assert abs(res.tf - e.tf) < 1e-8
         assert res.arcs == e.arcs
 
@@ -167,7 +168,7 @@ def test_rest_to_rest_from_the_embedding_matches_the_s_curve(
     x0, xf = np.zeros(3), np.array([d, 0.0, 0.0])
     ids, _ = index.nearest(x0, xf, k=24)
     res = pol.solve(x0, xf, [index.shifted(i, x0) for i in ids])
-    assert res.accepted, res.message
+    assert isinstance(res, PolishSuccess), res
     tf, _, _ = jerk_limited_min_time(1.0, 1.0, 1e9, d)
     assert abs(res.tf - tf) < 1e-8
 
@@ -245,7 +246,7 @@ def test_anchored_extremals_start_on_an_exact_entry(smooth: Homotopy) -> None:
             kept.append(gen.generate_anchored(int(rng.integers(2)), z, 0.4 * duration, 0.6 * duration, rng=rng))
     assert len(kept) >= 15
     assert_valid(kept)
-    anchored = [(e, name) for e in kept if (name := e.checks.get("anchored"))]
+    anchored = [(e, name) for e in kept if (name := e.anchored)]
     assert len(anchored) >= 10
     for e, name in anchored:
         shoot, v = gen.shooting_of(e)
@@ -255,7 +256,7 @@ def test_anchored_extremals_start_on_an_exact_entry(smooth: Homotopy) -> None:
                                                            strict=True)]
         t_in = next(t for cc, t in entries if cc == c)
         before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-        assert abs(np.atleast_1d(k.constraint_rate(t_in, before[-1]["z"], p))[c]) < 1e-7
+        assert abs(np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]) < 1e-7
 
 
 def test_a_constructed_anchor_is_a_peak_of_the_limit(smooth: Homotopy) -> None:
@@ -296,7 +297,7 @@ def test_the_entry_rows_have_exact_jacobians(smooth: Homotopy) -> None:
         _, _, segs = shoot._evaluate(v, jac=False)
         for (_kind, c), (t_in, _, _) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
             before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            z = np.asarray(before[-1]["z"], dtype=float)
+            z = np.asarray(before[-1].z, dtype=float)
             # Off the junction a little, where every row is smooth.
             z = z + 1e-3 * np.random.default_rng(checked).normal(size=len(z)) * np.abs(z).clip(1e-2)
             for gap in (False, True):
@@ -385,6 +386,7 @@ def test_an_answer_can_join_the_set_it_came_from(
     e = next(s for s in samples if s.arcs and s.arcs[-1][0] == "exit")
     pol = Polisher(bang, params)
     res = pol.solve(e.x0, e.xf, [e])
+    assert isinstance(res, PolishSuccess), res
     data = ExtremalSet.from_extremals(samples)
     grown = data + pol.extremal_of(res, e.x0, e.xf)
     assert len(grown) == len(data) + 1 and grown.arcs[-1] == tuple(e.arcs)
@@ -425,9 +427,7 @@ def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth: H
     start = np.array([0.0, 0.0, 1.0])
     end = np.array([3.0, 0.0, 0.0])
     r = smooth.solve(params(start, end), ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
-    assert r.exact, r.message
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     values = [arc_values(a) for a in r.shooting.unpack_arcs(r.solution.v)]
     assert values[0][0] < 1e-6
     kx, p = smooth.exact_kernels, smooth.exact_params()
@@ -459,7 +459,7 @@ def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth: H
     assert sol.success, sol.residual_norm
     assert abs(sol.tf - r.solution.tf) < 1e-6
     d = shoot.diagnostics(sol.v)
-    assert min(lo for lo, _ in d["boundary_mu"]) > -1e-8
+    assert min(lo for lo, _ in d.boundary_mu) > -1e-8
 
 
 def test_the_anchors_kernels_are_exact(smooth: Homotopy) -> None:

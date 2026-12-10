@@ -112,8 +112,8 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     viol: list[float] = []
     for rho, s in path:
         tr = k.trajectory(0, s.z0, 1.0, [V, rho, UMAX], t_eval=tt)
-        zs.append(tr["z"])
-        us.append(tr["u"][:, 0])
+        zs.append(tr.z)
+        us.append(tr.u[:, 0])
         cost.append(running_cost([k.propagate(0, s.z0, 1.0, [V, rho, UMAX], cost=True)]))
         viol.append(s.max_violation)
     out.update(rho=np.array([r for r, _ in path]), pen_z=np.array(zs), pen_u=np.array(us),
@@ -129,8 +129,8 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     te: list[NDArray[np.float64]] = []
     for w, res in [(v0, float(np.linalg.norm(shoot.residual(v0)))), *shoot.evaluations]:
         tr = shoot.trajectory(w, n_points=800)
-        ze.append(np.column_stack([np.interp(tt, tr["t"], tr["z"][:, i]) for i in range(4)]))
-        ue.append(np.interp(tt, tr["t"], tr["u"][:, 0]))
+        ze.append(np.column_stack([np.interp(tt, tr.t, tr.z[:, i]) for i in range(4)]))
+        ue.append(np.interp(tt, tr.t, tr.u[:, 0]))
         re.append(res)
         te.append(np.array(arc_values(shoot.unpack_arcs(w)[0])[:2], dtype=float))
     j_exact, t1, s_full = examples.velocity_limited_move_bounded_exact(V, UMAX)

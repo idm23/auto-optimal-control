@@ -89,10 +89,10 @@ def goddard_q(
     shoot = RecordingMultiArcShooting(
         kq, params, [("boundary", "q_max"), ("singular", "u", "upper", "lower", "joined")])
     tr = free.trajectory(free_sol.v, n_points=4001)
-    h, v = tr["z"][:, 0], tr["z"][:, 1]
+    h, v = tr.z[:, 0], tr.z[:, 1]
     q = params[5] * v ** 2 * np.exp(-params[1] * (h - 1)) / 2
     over = np.flatnonzero(q > params[6])
-    t_in, t_out = tr["t"][over[0]], tr["t"][over[-1]]
+    t_in, t_out = tr.t[over[0]], tr.t[over[-1]]
     t_sing = arc_values(free.unpack_arcs(free_sol.v)[0])[1]
     guess = shoot.pack_arcs(free_sol.v, [(t_in, t_out, [0.0]), max(t_sing, t_out + 1e-3)])
     return shoot, shoot.solve(guess), guess
@@ -136,8 +136,8 @@ def _sample(
 ) -> tuple[NDArray[np.float64], float]:
     """h, v, m, u, q on ``tt * t_f``, and t_f."""
     tr = shoot.trajectory(v, n_points=1500)
-    _, idx = np.unique(tr["t"], return_index=True)
-    times, zs, us = tr["t"][idx], tr["z"][idx], tr["u"][idx, 0]
+    _, idx = np.unique(tr.t, return_index=True)
+    times, zs, us = tr.t[idx], tr.z[idx], tr.u[idx, 0]
     tf = float(times[-1])
     s = tt * tf
     h, vel, m = (np.interp(s, times, zs[:, i]) for i in range(3))

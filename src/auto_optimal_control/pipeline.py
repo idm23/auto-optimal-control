@@ -65,7 +65,7 @@ import copy
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
@@ -119,7 +119,8 @@ class Settle(Protocol):
     ) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution] | None": ...
 
 
-class Fold(TypedDict):
+@dataclass(frozen=True, eq=False)
+class Fold:
     """A fold of Lemma X found by R44: the other order's branch to turn back on."""
 
     shoot: "MultiArcShooting"
@@ -748,7 +749,7 @@ class FoldMonitor:
                 or sh.in_order(r.v, h._coincide())):
             return None
         fold = h._fold_check(ctx.history, sh, r, ctx.le, ctx.off, state.leg_dir)
-        if fold is None or fold["key"] in state.folds_seen:
+        if fold is None or fold.key in state.folds_seen:
             return None
         state.fold = fold
         return Reject("fold (Lemma X)")
@@ -989,7 +990,7 @@ class FoldTurn:
         if fold is None or state.fold_count >= h.fold_turn_limit:
             return None
         state.fold_count += 1
-        state.folds_seen.add(fold["key"])
+        state.folds_seen.add(fold.key)
         le0, off0, le1, off1 = ctx.leg
         turned = h._turn_back(fold, ctx.frac, ctx.f, le0, off0, le1, off1,
                               ctx.solve_structure, ctx.settle, state)

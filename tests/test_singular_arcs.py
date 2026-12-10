@@ -19,6 +19,7 @@ from numpy.typing import NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.expressions import substitute
+from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem
 from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, arc_values, parameter_continuation
@@ -134,11 +135,11 @@ def test_goddard_singular_kernels(god: "Kernels") -> None:
 
 def test_frozen_propagation(reg: "Kernels") -> None:
     # From x = 1 with lam = 1 (S > 0, the law picks u = -1), held at +1.
-    r = reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], arc=[1], frozen=[0])
-    assert r["z"][0] == pytest.approx(2.0, abs=1e-12)
-    assert len(r["switch_times"]) == 0
+    r = expect_success(reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], arc=[1], frozen=[0]))
+    assert r.z[0] == pytest.approx(2.0, abs=1e-12)
+    assert len(r.switch_times) == 0
     with pytest.raises(ValueError, match="out of range"):
-        reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], frozen=[1])
+        expect_success(reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], frozen=[1]))
 
 
 def test_singular_kernels_need_derivation(
@@ -163,15 +164,15 @@ def test_regulator_exact(reg: "Kernels", duration: float, a: float) -> None:
     assert sol.v == pytest.approx([a * a, -a * a, a, duration - a], abs=1e-10)
     assert sh.cost(sol.v) == pytest.approx(2 * a ** 3 / 3, abs=1e-12)
     d = sh.diagnostics(sol.v)
-    assert d["singular_legendre"] == [(2.0, 2.0)]
-    assert d["singular_bound_violation"] == [0.0]
-    assert np.allclose(d["singular_u"][0], 0.0)
-    assert d["held_sign_violation"][0] < 1e-12
+    assert d.singular_legendre == [(2.0, 2.0)]
+    assert d.singular_bound_violation == [0.0]
+    assert np.allclose(d.singular_u[0], 0.0)
+    assert d.held_sign_violation[0] < 1e-12
     tr = sh.trajectory(sol.v)
-    on = tr["singular"] == 0
-    assert np.abs(tr["z"][on, 0]).max() < 1e-12
-    assert set(tr["u"][~on, 0]) == {-1.0, 1.0}
-    assert tr["junctions"] == pytest.approx([a, duration - a], abs=1e-10)
+    on = tr.singular == 0
+    assert np.abs(tr.z[on, 0]).max() < 1e-12
+    assert set(tr.u[~on, 0]) == {-1.0, 1.0}
+    assert tr.junctions == pytest.approx([a, duration - a], abs=1e-10)
 
 
 def test_switch_jacobian(reg: "Kernels") -> None:
@@ -217,14 +218,14 @@ def test_regulator_from_smoothed(
     eps, smooth = path[-1]
     tr = SingleShooting(ks, [4.0, 1.0, eps]).trajectory(smooth.v, n_points=4001)
     sh, v = MultiArcShooting.from_smoothed(reg, [4.0, 1.0], [("singular", "u", "lower", "upper")],
-                                           smooth.v, tr["t"], tr["u"])
+                                           smooth.v, tr.t, tr.u)
     assert sh.unpack_arcs(v)[0] == pytest.approx((1.0, 3.0), abs=0.3)
     sol = sh.solve(v)
     assert sol.success
     assert sol.v == pytest.approx([1.0, -1.0, 1.0, 3.0], abs=1e-10)
     with pytest.raises(ValueError, match="leaves its bounds"):
         MultiArcShooting.from_smoothed(reg, [4.0, 1.0], [("singular", "u", "lower", "upper")],
-                                       smooth.v, tr["t"], np.ones_like(tr["u"]))
+                                       smooth.v, tr.t, np.ones_like(tr.u))
 
 
 # -- Goddard ------------------------------------------------------------------
@@ -241,15 +242,15 @@ def test_goddard_exact(god: "Kernels") -> None:
                        atol=1e-5 * np.abs(jac).max())
     t_in, t_out = arc_values(sh.unpack_arcs(exact.v)[0])
     traj = sh.trajectory(exact.v)
-    assert traj["z"][-1, 0] == pytest.approx(1.01283692, abs=1e-8)
+    assert traj.z[-1, 0] == pytest.approx(1.01283692, abs=1e-8)
     assert exact.tf == pytest.approx(0.19885626, abs=1e-8)
-    assert traj["z"][-1, 2] == pytest.approx(GODDARD[4], abs=1e-10)
+    assert traj.z[-1, 2] == pytest.approx(GODDARD[4], abs=1e-10)
     assert 0 < t_in < t_out < exact.tf
     d = sh.diagnostics(exact.v)
-    lo, hi = d["singular_u"][0]
+    lo, hi = d.singular_u[0]
     assert 0 < lo[0] < hi[0] < GODDARD[3]
-    assert d["singular_legendre"][0][0] > 0
-    assert d["held_sign_violation"][0] < 1e-10
+    assert d.singular_legendre[0][0] > 0
+    assert d.held_sign_violation[0] < 1e-10
 
 
 # -- Goddard with a dynamic-pressure limit ------------------------------------
@@ -283,19 +284,19 @@ def test_goddard_dynamic_pressure(god_q_solution: "tuple[MultiArcShooting, Shoot
     tr = sh.trajectory(sol.v, n_points=4001)
     # Graichen & Petit (2008) report 1.01271727, approaching the limit from
     # inside; the exact extremal is 4e-7 higher and still feasible.
-    assert tr["z"][-1, 0] == pytest.approx(1.01271727, rel=1e-6)
-    assert tr["z"][-1, 0] > 1.01271727
-    assert tr["z"][-1, 0] < 1.01283692      # below the free optimum
+    assert tr.z[-1, 0] == pytest.approx(1.01271727, rel=1e-6)
+    assert tr.z[-1, 0] > 1.01271727
+    assert tr.z[-1, 0] < 1.01283692      # below the free optimum
     assert sol.tf == pytest.approx(0.20407108, rel=2e-4)
-    q = 12400 * tr["z"][:, 1] ** 2 * np.exp(-500 * (tr["z"][:, 0] - 1)) / 2
+    q = 12400 * tr.z[:, 1] ** 2 * np.exp(-500 * (tr.z[:, 0] - 1)) / 2
     assert q.max() == pytest.approx(10.0, abs=1e-9)
-    on = tr["arc"] == 0
+    on = tr.arc == 0
     assert np.abs(q[on] - 10).max() < 1e-9
     d = sh.diagnostics(sol.v)
-    assert np.atleast_1d(pi)[0] > 0 and d["boundary_mu"][0][0] > -1e-12
-    assert d["boundary_bound_violation"] == [0.0] and d["singular_bound_violation"] == [0.0]
-    assert d["singular_legendre"][0][0] > 0
-    assert d["held_sign_violation"][0] < 1e-10
+    assert np.atleast_1d(pi)[0] > 0 and d.boundary_mu[0][0] > -1e-12
+    assert d.boundary_bound_violation == [0.0] and d.singular_bound_violation == [0.0]
+    assert d.singular_legendre[0][0] > 0
+    assert d.held_sign_violation[0] < 1e-10
 
 
 def test_joined_needs_a_boundary_arc(god: "Kernels") -> None:

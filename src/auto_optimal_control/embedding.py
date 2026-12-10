@@ -19,14 +19,14 @@ costates given the endpoints; the polish and its checks stay the same.
 import json
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.generation import Extremal
-from auto_optimal_control.shooting import MultiArcShooting, ShootingError, ShootingSolution, arc_values
+from auto_optimal_control.shooting import HybrBudget, MultiArcShooting, ShootingError, ShootingSolution, arc_values
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -183,20 +183,48 @@ class EndpointIndex:
         return e
 
 
-@dataclass
-class Polished:
-    """A query's result: ``accepted`` when the exact solve converged and passed the checks."""
+@dataclass(frozen=True)
+class PolishChecks:
+    """What a polished solution must pass: the largest ``g`` off its arcs, the smallest
+    ``mu`` on them and jump ``pi`` (both ``>= 0``), and how far a riding control leaves
+    its bounds."""
 
-    accepted: bool
-    solution: ShootingSolution | None = None
-    shooting: MultiArcShooting | None = None
-    arcs: tuple[tuple[str, int], ...] = ()
-    tf: float = np.nan
-    lam0: NDArray[np.float64] | None = None
-    checks: dict[str, float] = field(default_factory=dict)
-    seconds: float = 0.0
-    tried: int = 0
-    message: str = ""
+    violation: float
+    multiplier_min: float
+    pi_min: float
+    bound_violation: float
+
+    @property
+    def passed(self) -> bool:
+        return (self.violation < 1e-8 and self.multiplier_min > -1e-8 and self.pi_min > -1e-8
+                and self.bound_violation < 1e-8)
+
+
+@dataclass(frozen=True, eq=False)
+class PolishSuccess:
+    """A query's accepted answer: the exact solve converged and passed the checks, on the
+    ``tried``-th guess, in ``seconds``."""
+
+    solution: ShootingSolution
+    shooting: MultiArcShooting
+    arcs: tuple[tuple[str, int], ...]
+    tf: float
+    lam0: NDArray[np.float64]
+    checks: PolishChecks
+    seconds: float
+    tried: int
+
+
+@dataclass(frozen=True)
+class PolishFailure:
+    """No guess polished into an accepted answer: the last reason, after ``tried`` guesses."""
+
+    message: str
+    seconds: float
+    tried: int
+
+
+PolishResult: TypeAlias = PolishSuccess | PolishFailure
 
 
 class Polisher:
@@ -240,7 +268,8 @@ class Polisher:
         h = self.h
         h.params = np.asarray(self.params_of(x0, xf), dtype=float)
         kx, px = h.exact_kernels, h.exact_params()
-        shoot = MultiArcShooting(kx, px, arcs, x0=x0, open_end=True, nodes=self.nodes, **h.options)
+        shoot = MultiArcShooting(kx, px, arcs, x0=x0, open_end=True, nodes=self.nodes,
+                                 rtol=h.options.rtol, atol=h.options.atol)
         if not kx.N_SWITCHING:
             shoot.tangent_junctions = True
         shoot.max_nfev = h.attempt_nfev
@@ -284,13 +313,13 @@ class Polisher:
             z[i, :n] += (1 - frac) * (x0 - e.x0) + frac * (xf - e.xf)
         return shoot.with_nodes(v, z)
 
-    def extremal_of(self, polished: Polished, x0: NDArray[np.float64], xf: NDArray[np.float64]) -> ExtremalSet:
+    def extremal_of(
+        self, polished: PolishSuccess, x0: NDArray[np.float64], xf: NDArray[np.float64],
+    ) -> ExtremalSet:
         """An accepted answer as an :class:`ExtremalSet` of one, to add to the set it came from."""
-        shoot, solution, lam0 = polished.shooting, polished.solution, polished.lam0
-        if shoot is None or solution is None or lam0 is None:
-            raise ValueError("only an accepted answer is an extremal")
-        v = solution.v
-        zf = shoot._evaluate(v, False)[2][-1][-1]["z"]
+        shoot, lam0 = polished.shooting, polished.lam0
+        v = polished.solution.v
+        zf = shoot._evaluate(v, False)[2][-1][-1].z
         n = shoot.kernels.N_STATES
         return ExtremalSet(shoot.t0, np.atleast_2d(x0), lam0[None], np.array([polished.tf]),
                            np.atleast_2d(xf), zf[n:][None], np.array([polished.tf - shoot.t0]),
@@ -298,14 +327,14 @@ class Polisher:
                            [tuple((float(a), float(b), float(np.atleast_1d(p)[0]))
                                   for a, b, p in map(arc_values, shoot.unpack_arcs(v)))])
 
-    def checks(self, shoot: MultiArcShooting, v: NDArray[np.float64]) -> dict[str, float]:
+    def checks(self, shoot: MultiArcShooting, v: NDArray[np.float64]) -> PolishChecks:
         d = shoot.diagnostics(v)
-        return {"violation": float(np.max(d["free_arc_violation"], initial=0.0)),
-                "multiplier_min": float(min([lo for lo, _ in d["boundary_mu"]], default=0.0)),
-                "pi_min": float(min([float(np.min(p)) for p in d["boundary_pi"]], default=0.0)),
-                "bound_violation": float(max(d["boundary_bound_violation"], default=0.0))}
+        return PolishChecks(violation=float(np.max(d.free_arc_violation, initial=0.0)),
+                            multiplier_min=float(min([lo for lo, _ in d.boundary_mu], default=0.0)),
+                            pi_min=float(min([float(np.min(p)) for p in d.boundary_pi], default=0.0)),
+                            bound_violation=float(max(d.boundary_bound_violation, default=0.0)))
 
-    def solve(self, x0: NDArray[np.float64], xf: NDArray[np.float64], guesses: Sequence[Extremal]) -> Polished:
+    def solve(self, x0: NDArray[np.float64], xf: NDArray[np.float64], guesses: Sequence[Extremal]) -> PolishResult:
         """The first guess that polishes into an accepted extremal from ``x0`` to ``xf``."""
         t_start = time.perf_counter()
         x0, xf = np.asarray(x0, dtype=float), np.asarray(xf, dtype=float)
@@ -324,9 +353,8 @@ class Polisher:
                         continue
                 out, last = self._attempt(x0, xf, e_try, tried)
                 if out is not None:
-                    out.seconds = time.perf_counter() - t_start
-                    return out
-        return Polished(False, seconds=time.perf_counter() - t_start, tried=tried, message=last)
+                    return replace(out, seconds=time.perf_counter() - t_start)
+        return PolishFailure(message=last, seconds=time.perf_counter() - t_start, tried=tried)
 
     def _solve_at(
         self, x0: NDArray[np.float64], xf: NDArray[np.float64], arcs: Sequence[tuple[str, int]], v: NDArray[np.float64],
@@ -334,8 +362,8 @@ class Polisher:
         shoot = self._shooting(x0, xf, arcs)
         if self.nodes > 1:
             return shoot, shoot.solve_damped(v, tol=self.tol, max_seconds=self.solve_seconds)
-        options = {"maxfev": self.evaluations} if not shoot.kernels.N_SWITCHING else None
-        return shoot, shoot.solve(v, tol=self.tol, options=options)
+        budget = HybrBudget(maxfev=self.evaluations) if not shoot.kernels.N_SWITCHING else None
+        return shoot, shoot.solve(v, tol=self.tol, budget=budget)
 
     def _continue(
         self,
@@ -367,7 +395,7 @@ class Polisher:
 
     def _attempt(
         self, x0: NDArray[np.float64], xf: NDArray[np.float64], e: Extremal, tried: int,
-    ) -> tuple[Polished | None, str]:
+    ) -> tuple[PolishSuccess | None, str]:
         last = f"guess {tried}: failed"
         try:
             at_query = self._shooting(x0, xf, e.arcs)
@@ -392,9 +420,7 @@ class Polisher:
             ch = self.checks(shoot, sol.v)
         except _FAILURES as exc:
             return None, f"guess {tried}: checks failed: {exc}"
-        ok = (ch["violation"] < 1e-8 and ch["multiplier_min"] > -1e-8
-              and ch["pi_min"] > -1e-8 and ch["bound_violation"] < 1e-8)
-        if not ok:
+        if not ch.passed:
             return None, f"guess {tried}: rejected {ch}"
-        return Polished(True, sol, shoot, tuple(e.arcs), sol.tf, sol.lam0, ch, 0.0, tried,
-                        "accepted"), "accepted"
+        return PolishSuccess(solution=sol, shooting=shoot, arcs=tuple(e.arcs), tf=sol.tf, lam0=sol.lam0,
+                             checks=ch, seconds=0.0, tried=tried), "accepted"

@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.homotopy import HomotopySuccess
 from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -107,11 +108,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         key = base.split("@")[0]                 # goal i at every pct: one jerk-limited motion
         if key not in peaks:
             r = ham.solve([*p[:18], *np.full(6, LOOSE_TAU)], arm_census.BOX, arm_census.TS)
-            if not r.exact or r.shooting is None or r.solution is None:
+            if not isinstance(r, HomotopySuccess):
                 logger.info(f"{key} jerk-limited: not solved ({r.message[:60]})")
                 peaks[key] = None
             else:
-                w = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001)["z"])[:, 6:12]
+                w = np.asarray(r.shooting.trajectory(r.solution.v, n_points=4001).z)[:, 6:12]
                 peaks[key] = np.abs(w).max(axis=0)
                 logger.info(f"{key}: peak rates {np.round(np.abs(w).max(axis=0), 3).tolist()}")
         peak = peaks[key]

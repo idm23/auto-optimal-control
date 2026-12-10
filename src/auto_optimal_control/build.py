@@ -25,14 +25,16 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Protocol, TypedDict
+from typing import TYPE_CHECKING, Protocol
 
 import fast_numerical_integration
 import numpy as np
 import sympy as sp
 from fast_numerical_integration.integrators import EventFunction, solve_hybrid
+from fast_numerical_integration.results import DenseSolveSuccess
 from hybrid_variational_compiler import Outlined
 from numpy.typing import ArrayLike, NDArray
 
@@ -45,10 +47,10 @@ from auto_optimal_control.kernel_types import (
     DynamicsType,
     EventType,
     Floats,
-    FreePropagation,
+    FreePropagationResult,
     HeldDynamicsType,
-    HeldPropagation,
-    Propagation,
+    PropagationFailure,
+    PropagationResult,
     ResidualJacobian,
 )
 
@@ -289,7 +291,8 @@ def build_kernels(
 
 
 
-class Trajectory(TypedDict):
+@dataclass(frozen=True, eq=False)
+class Trajectory:
     """An extremal sampled by :meth:`Kernels.trajectory`: ``t``, ``z`` (len, NZ), ``u``
     (len, NU), ``H`` (len,), ``g`` (len, NC), the switches and the constraint events
     (times and indices) and ``status`` (-4 if it stopped at a violation)."""
@@ -306,11 +309,14 @@ class Trajectory(TypedDict):
     status: int
 
 
-def running_cost(records: Iterable[Propagation]) -> float:
-    """The running cost summed over propagations made with ``cost=True``."""
+def running_cost(records: Iterable[PropagationResult]) -> float:
+    """The running cost summed over propagations made with ``cost=True``. Raises
+    ValueError on a failed propagation, which has none."""
     total = 0.0
     for r in records:
-        cost = r["cost"]
+        if isinstance(r, PropagationFailure):
+            raise ValueError(f"a failed propagation carries no running cost ({r.reason.name})")
+        cost = r.cost
         if cost is None:
             raise ValueError("a propagation made without cost=True carries no running cost")
         total += cost
@@ -430,7 +436,7 @@ class Kernels:
             terminate: bool | str | int | Sequence[str | int] = False, n_interior: int = 4,
             constraint_events: bool = True, frozen: Sequence[int] = (), max_nfev: int = 0,
             stm_rtol: float | None = None, sparse_stm: bool = True,
-        ) -> FreePropagation: ...
+        ) -> FreePropagationResult: ...
         def propagate_batch(
             self, t0: ArrayLike, z0: ArrayLike, t1: ArrayLike, params: ArrayLike | None = None, *,
             stm: bool = False, param_sensitivity: bool = False, cost: bool = False, arc: ArrayLike | None = None,
@@ -501,7 +507,7 @@ class Kernels:
             stm_rtol: float | None = None, held_events: bool = False, max_held_resets: int = 64,
             tangent_rtol: float | None = None, tangent_depth: int = 4, tangent_order: int = 6,
             held_interior: int = 0, param_sensitivity: bool = False,
-        ) -> HeldPropagation: ...
+        ) -> PropagationResult: ...
         def singular_rhs(self, k: int, t: float, z: ArrayLike, params: ArrayLike | None = None) -> Floats: ...
         def singular_jacobian(self, k: int, t: float, z: ArrayLike, params: ArrayLike | None = None) -> Floats: ...
         def singular_control(self, k: int, t: float, z: ArrayLike, params: ArrayLike | None = None) -> Floats: ...
@@ -514,7 +520,7 @@ class Kernels:
             self, k: int, t0: float, z0: ArrayLike, t1: float, params: ArrayLike | None = None, *,
             stm: bool = False, cost: bool = False, method: "MethodName" = "DOP853", rtol: float = 1e-10,
             atol: float = 1e-12, first_step: float | None = None, max_step: float = np.inf, max_nfev: int = 0,
-        ) -> HeldPropagation: ...
+        ) -> PropagationResult: ...
 
     def __init__(
         self, system: "PontryaginSystem", module: ModuleType, prefix: str, header: str, source: str, path: Path,
@@ -718,23 +724,27 @@ class Kernels:
                                method=method, dense_output=True, rtol=rtol, atol=atol,
                                max_resets=max_switches, **detection)
             t_end = sol.t[-1]
-            status = mod.STATUS_VIOLATED if violated else sol.status
+            fni_status = int(sol.stop) if isinstance(sol, DenseSolveSuccess) else int(sol.reason)
+            status = mod.STATUS_VIOLATED if violated else fni_status
         if t_eval is None:
             t_eval = np.linspace(t0, t_end, n_points)
         t_eval = np.asarray(t_eval, dtype=float)
         if sol is None:
             t_eval = np.array([t0])
             z_mat = z[None, :].copy()
-        else:
+        elif isinstance(sol, DenseSolveSuccess):
             lo, hi = sorted((t0, t_end))
             t_eval = t_eval[(t_eval >= lo) & (t_eval <= hi)]
             z_mat = sol.sol(t_eval).T.reshape(len(t_eval), mod.N_Z)
+        else:                            # a failed integration has no interpolant: its steps
+            t_eval = np.asarray(sol.t, dtype=float)
+            z_mat = np.asarray(sol.y, dtype=float).T.reshape(len(t_eval), mod.N_Z)
         u = mod.control_batch(t_eval, z_mat, p).reshape(len(t_eval), mod.N_CONTROLS)
         ham = mod.hamiltonian_batch(t_eval, z_mat, p)
         g_mat = mod.constraint_batch(t_eval, z_mat, p).reshape(len(t_eval), mod.N_CONSTRAINTS)
-        times = np.zeros(0) if sol is None else np.asarray(sol.t_resets, dtype=float)
+        times = np.zeros(0) if sol is None else np.asarray(sol.resets.t, dtype=float)
         index = (np.zeros(0, dtype=np.intp) if sol is None
-                 else np.asarray(sol.reset_events, dtype=np.intp))
+                 else np.asarray(sol.resets.events, dtype=np.intp))
         keep = (index < nsw + nc) & ~np.array(   # drop the kinks and the no-op resets
             [(ti, ki) in unchanged for ti, ki in zip(times, index, strict=True)], dtype=bool).reshape(-1)
         times, index = times[keep], index[keep]

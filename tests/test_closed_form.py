@@ -11,7 +11,8 @@ from numpy.typing import NDArray
 from auto_optimal_control import examples
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.closed_form import IntegratorChains
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
+from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost, analyze
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.shooting import MultiArcShooting
@@ -49,13 +50,13 @@ def _agree(
     for _ in range(n_trials):
         z0 = rng.uniform(-1, 1, len(scales)) * scales
         tau = rng.choice([-1, 1]) * rng.uniform(0.05, 1.0)
-        r = k.propagate(0.0, z0, tau, p, stm=True, cost=True, rtol=1e-13, atol=1e-13,
-                        constraint_events=False)
-        c = chains.propagate(0.0, z0, tau, p, stm=True, cost=True)
-        c_stm, r_stm, c_cost, r_cost = c["stm"], r["stm"], c["cost"], r["cost"]
+        r = expect_success(k.propagate(0.0, z0, tau, p, stm=True, cost=True, rtol=1e-13, atol=1e-13,
+                        constraint_events=False))
+        c = expect_success(chains.propagate(0.0, z0, tau, p, stm=True, cost=True))
+        c_stm, r_stm, c_cost, r_cost = c.stm, r.stm, c.cost, r.cost
         assert c_stm is not None and r_stm is not None and c_cost is not None and r_cost is not None
-        worst = np.maximum(worst, [np.abs(c["z"] - r["z"]).max(), np.abs(c_stm - r_stm).max(),
-                                   np.abs(c["dz_dt1"] - r["dz_dt1"]).max(), abs(c_cost - r_cost)])
+        worst = np.maximum(worst, [np.abs(c.z - r.z).max(), np.abs(c_stm - r_stm).max(),
+                                   np.abs(c.dz_dt1 - r.dz_dt1).max(), abs(c_cost - r_cost)])
     return worst
 
 
@@ -90,12 +91,12 @@ def test_the_compiled_flow_is_the_numpy_flow(two_link: "Kernels", kernel_cache: 
         z0 = rng.uniform(-1, 1, 12) * np.array([1] * 6 + [1, 1, 2, 2, 0.05, 0.05])
         tau = rng.choice([-1, 1]) * rng.uniform(0.01, 1.0)
         assert chains is not None
-        a = chains.propagate(0.0, z0, tau, p, stm=True, cost=True)
+        a = expect_success(chains.propagate(0.0, z0, tau, p, stm=True, cost=True))
         assert ref is not None
-        b = ref.propagate(0.0, z0, tau, p, stm=True, cost=True)
-        a_stm, b_stm, a_cost, b_cost = a["stm"], b["stm"], a["cost"], b["cost"]
+        b = expect_success(ref.propagate(0.0, z0, tau, p, stm=True, cost=True))
+        a_stm, b_stm, a_cost, b_cost = a.stm, b.stm, a.cost, b.cost
         assert a_stm is not None and b_stm is not None and a_cost is not None and b_cost is not None
-        for x, y in ((a["z"], b["z"]), (a_stm, b_stm), (a["dz_dt1"], b["dz_dt1"])):
+        for x, y in ((a.z, b.z), (a_stm, b_stm), (a.dz_dt1, b.dz_dt1)):
             np.testing.assert_allclose(x, y, rtol=1e-12, atol=1e-13)
         assert abs(a_cost - b_cost) < 1e-12
 
@@ -123,9 +124,7 @@ def test_a_solve_is_the_same_with_closed_free_arcs(kernel_cache: "Path") -> None
                 r = h.solve([1.0, 0.3, 1.0, 2.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
         finally:
             MultiArcShooting.closed_free_default = before
-        assert r.shooting is not None
-        assert r.exact and (r.shooting._chains is not None) == on
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess) and (r.shooting._chains is not None) == on
         out.append((float(r.solution.tf), r.arcs))
     assert out[0][1] == out[1][1]
     assert abs(out[0][0] - out[1][0]) < 1e-10
@@ -157,11 +156,11 @@ def test_rule_r60_arcs_on_chain_states_are_the_pinned_free_flow(kernel_cache: "P
             continue
         z0 = rng.uniform(-0.5, 0.5, k.N_Z)
         tau = rng.choice([-1, 1]) * rng.uniform(0.05, 0.5)
-        r = k.propagate_boundary(c, 0.0, z0, tau, p, stm=True, rtol=1e-13, atol=1e-13)
-        f = chains.propagate(0.0, z0, tau, p, stm=True, pinned=pins)
-        f_stm, r_stm = f["stm"], r["stm"]
+        r = expect_success(k.propagate_boundary(c, 0.0, z0, tau, p, stm=True, rtol=1e-13, atol=1e-13))
+        f = expect_success(chains.propagate(0.0, z0, tau, p, stm=True, pinned=pins))
+        f_stm, r_stm = f.stm, r.stm
         assert f_stm is not None and r_stm is not None
-        assert np.abs(f["z"] - r["z"]).max() < 1e-11
+        assert np.abs(f.z - r.z).max() < 1e-11
         assert np.abs(f_stm - r_stm).max() < 1e-8 * max(1.0, np.abs(r_stm).max())
         checked += 1
     assert checked >= 4

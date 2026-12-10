@@ -6,6 +6,18 @@ Do not edit: regenerate with ``auto_optimal_control.build.build_kernels``.
 
 import numpy as np
 
+from auto_optimal_control.kernel_types import (
+    BatchPropagation,
+    FreePropagationFailure,
+    FreePropagationSuccess,
+    HeldPropagationSuccess,
+    PropagationFailure,
+    PropagationFailureReason,
+    PropagationSuccess,
+    ResidualJacobian,
+    TangentWork,
+)
+
 from libc.math cimport INFINITY, fabs
 from libc.string cimport memcmp, memcpy
 
@@ -731,8 +743,8 @@ def residual_jacobian(z0, zf, nu=None, double tf=np.nan, params=None):
     cdef double[::1] vp = rp
     _check(P_residual_jac(&a[0], &b[0], &c[0], tf, &pv[0], &v0[0], &vf[0], &vn[0], &vt[0], &vp[0]),
            "residual_jacobian")
-    return {"z0": r0.reshape(NR, NZ), "zf": rf.reshape(NR, NZ),
-            "nu": rn[:NR * NNU].reshape(NR, NNU), "tf": rt[:NR], "p": rp[:NR * NP].reshape(NR, NP)}
+    return ResidualJacobian(z0=r0.reshape(NR, NZ), zf=rf.reshape(NR, NZ), nu=rn[:NR * NNU].reshape(NR, NNU),
+                            tf=rt[:NR], p=rp[:NR * NP].reshape(NR, NP))
 
 
 def stm_jump(int k, double t, y, params=None, arc=None, param_sensitivity=False):
@@ -1160,26 +1172,29 @@ def propagate(double t0, z0, double t1, params=None, *, stm=False, param_sensiti
     arc_end = np.array([ctx.arc[k] for k in range(NM)], dtype=np.intc)
     o = NZ + n_phi
     st, sk, ct, ck = _split_events(sw_t[:n_sw], sw_k[:n_sw])
+    st, ct, a0 = st.copy(), ct.copy(), np.asarray(arc0, dtype=np.intc)
+    if status != 0:
+        return FreePropagationFailure(reason=PropagationFailureReason(status), t=t_final, z=y_out[:NZ].copy(),
+                                      nfev=nfev, switch_times=st, switch_index=sk, constraint_times=ct,
+                                      constraint_index=ck, arc0=a0, arc=arc_end)
     if stm:
         phi = np.zeros(NZ * NZ)
         phi[PHI_ENTRIES if sparse else slice(None)] = y_out[NZ:o]
-    return {
-        "t": t_final,
-        "z": y_out[:NZ].copy(),
-        "stm": phi.reshape(NZ, NZ) if stm else None,
-        "dz_dp": y_out[o:o + NZ * NP].reshape(NZ, NP).copy() if param_sensitivity else None,
-        "cost": float(y_out[ny - 1]) if cost else None,
-        "dz_dt1": rhs_arc(t_final, y_out[:NZ], p_arr[:NP] if NP else None,
-                          arc_end if NM else None),
-        "switch_times": st.copy(),
-        "switch_index": sk,
-        "constraint_times": ct.copy(),
-        "constraint_index": ck,
-        "arc0": np.asarray(arc0, dtype=np.intc),
-        "arc": arc_end,
-        "nfev": nfev,
-        "status": status,
-    }
+    return FreePropagationSuccess(
+        t=t_final,
+        z=y_out[:NZ].copy(),
+        stm=phi.reshape(NZ, NZ) if stm else None,
+        dz_dp=y_out[o:o + NZ * NP].reshape(NZ, NP).copy() if param_sensitivity else None,
+        cost=float(y_out[ny - 1]) if cost else None,
+        dz_dt1=rhs_arc(t_final, y_out[:NZ], p_arr[:NP] if NP else None, arc_end if NM else None),
+        nfev=nfev,
+        switch_times=st,
+        switch_index=sk,
+        constraint_times=ct,
+        constraint_index=ck,
+        arc0=a0,
+        arc=arc_end,
+    )
 
 
 cdef int _propagate_rows(int meth, int do_stm, int with_p, int with_cost, Py_ssize_t ny,
@@ -1318,23 +1333,23 @@ def propagate_batch(t0, z0, t1, params=None, *, stm=False, param_sensitivity=Fal
     o = NZ + NZ * NZ
     st, sk, sn, ct, ck, cn = _split_events_rows(sw_t[:, :max_switches],
                                                 sw_k[:, :max_switches].astype(np.intp), n_sw)
-    return {
-        "t": t_final,
-        "z": y_out[:, :NZ].copy(),
-        "stm": y_out[:, NZ:o].reshape(m, NZ, NZ).copy() if stm else None,
-        "dz_dp": y_out[:, o:o + NZ * NP].reshape(m, NZ, NP).copy() if param_sensitivity else None,
-        "cost": y_out[:, ny - 1].copy() if cost else None,
-        "switch_times": st,
-        "switch_index": sk,
-        "n_switches": sn.astype(np.intp),
-        "constraint_times": ct,
-        "constraint_index": ck,
-        "n_crossings": cn.astype(np.intp),
-        "arc0": arcs0[:, :NM].copy(),
-        "arc": arc_end[:, :NM].copy(),
-        "nfev": nfev,
-        "status": status,
-    }
+    return BatchPropagation(
+        t=t_final,
+        z=y_out[:, :NZ].copy(),
+        stm=y_out[:, NZ:o].reshape(m, NZ, NZ).copy() if stm else None,
+        dz_dp=y_out[:, o:o + NZ * NP].reshape(m, NZ, NP).copy() if param_sensitivity else None,
+        cost=y_out[:, ny - 1].copy() if cost else None,
+        switch_times=st,
+        switch_index=sk,
+        n_switches=sn.astype(np.intp),
+        constraint_times=ct,
+        constraint_index=ck,
+        n_crossings=cn.astype(np.intp),
+        arc0=arcs0[:, :NM].copy(),
+        arc=arc_end[:, :NM].copy(),
+        nfev=nfev,
+        status=status,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -2141,21 +2156,19 @@ def _propagate_held(int c, double t0, z0, double t1, params, stm, cost, method, 
         P_b_held_fix(c, NULL)
     if rc != FNI_OK or shared.failed or st.status != 0:
         return None
-    return {
-        "t": st.t_final,
-        "z": y_out[:NZ].copy(),
-        "stm": (X.reshape(NZ, NZ) if decoupled else
-                y_out[NZ:NZ + NZ * NZ].reshape(NZ, NZ).copy() if stm else None),
-        "cost": float(y_out[ny - 1]) if cost else None,
-        "dz_dp": (y_out[NZ + NZ * NZ:NZ + NZ * NZ + n_psi].reshape(NZ, NP).copy()
-                  if param_sensitivity else None),
-        "dz_dt1": boundary_rhs(c, st.t_final, y_out[:NZ], p_arr[:NP] if NP else None),
-        "nfev": st.nfev,
-        "status": st.status,
-        "held_resets": st.n_records,
-        "tangent_pieces": tg.n_pieces if decoupled else None,
-        "tangent_jacs": tg.n_jac if decoupled else None,
-    }
+    return HeldPropagationSuccess(
+        t=st.t_final,
+        z=y_out[:NZ].copy(),
+        stm=(X.reshape(NZ, NZ) if decoupled else
+             y_out[NZ:NZ + NZ * NZ].reshape(NZ, NZ).copy() if stm else None),
+        cost=float(y_out[ny - 1]) if cost else None,
+        dz_dp=(y_out[NZ + NZ * NZ:NZ + NZ * NZ + n_psi].reshape(NZ, NP).copy()
+               if param_sensitivity else None),
+        dz_dt1=boundary_rhs(c, st.t_final, y_out[:NZ], p_arr[:NP] if NP else None),
+        nfev=st.nfev,
+        held_resets=st.n_records,
+        tangent=TangentWork(pieces=tg.n_pieces, jacobians=tg.n_jac) if decoupled else None,
+    )
 
 
 def _propagate_on(int c, int singular, double t0, z0, double t1, params, stm, cost, method,
@@ -2197,19 +2210,20 @@ def _propagate_on(int c, int singular, double t0, z0, double t1, params, stm, co
                            &opt, NULL, 0, &yo[0], NULL, NULL, NULL, 0, &st)
     if rc != FNI_OK:
         raise RuntimeError(f"integration failed with code {rc}")
-    return {
-        "t": st.t_final,
-        "z": y_out[:NZ].copy(),
-        "stm": y_out[NZ:NZ + NZ * NZ].reshape(NZ, NZ).copy() if stm else None,
-        "cost": float(y_out[ny - 1]) if cost else None,
-        "dz_dt1": (singular_rhs if singular else boundary_rhs)(
+    if st.status != 0:
+        return PropagationFailure(reason=PropagationFailureReason(st.status), t=st.t_final,
+                                  z=y_out[:NZ].copy(), nfev=st.nfev)
+    return PropagationSuccess(
+        t=st.t_final,
+        z=y_out[:NZ].copy(),
+        stm=y_out[NZ:NZ + NZ * NZ].reshape(NZ, NZ).copy() if stm else None,
+        cost=float(y_out[ny - 1]) if cost else None,
+        dz_dp=(y_out[NZ + NZ * NZ:NZ + NZ * NZ + n_psi].reshape(NZ, NP).copy()
+               if param_sensitivity else None),
+        dz_dt1=(singular_rhs if singular else boundary_rhs)(
             ctx.c, st.t_final, y_out[:NZ], p_arr[:NP] if NP else None),
-        "dz_dp": (y_out[NZ + NZ * NZ:NZ + NZ * NZ + n_psi].reshape(NZ, NP).copy()
-                  if param_sensitivity else None),
-        "nfev": st.nfev,
-        "status": st.status,
-        "held_resets": None,
-    }
+        nfev=st.nfev,
+    )
 
 
 # -----------------------------------------------------------------------------

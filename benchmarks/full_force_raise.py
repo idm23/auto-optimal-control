@@ -49,7 +49,7 @@ import sys
 import time
 import warnings
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict
@@ -63,7 +63,7 @@ from auto_optimal_control import rules
 from auto_optimal_control.averaged import averaged_transfer, through_average
 from auto_optimal_control.build import Trajectory
 from auto_optimal_control.diagnostics import Json
-from auto_optimal_control.homotopy import Homotopy, HomotopyResult
+from auto_optimal_control.homotopy import Homotopy, HomotopyResult, HomotopySuccess, reached
 from auto_optimal_control.orbit_forces import ForcePerturbation, per_mass
 from auto_optimal_control.orbits import low_thrust_transfer
 from auto_optimal_control.shooting import ArcTrajectory, Tolerances
@@ -81,12 +81,13 @@ T = 1e-6 / UNITS.acceleration                     # 1 mN/kg = 1e-6 km/s^2
 FROM, TO, INCLINATION = 400.0, 550.0, 53.0       # km, km, degrees
 EPOCH = (2026, 6, 1)                             # 0h UTC
 FUEL_FACTOR = 1.5
-TIGHT: Tolerances = {"rtol": 1e-13, "atol": 1e-14}            # the trajectories' tolerances
+TIGHT = Tolerances(rtol=1e-13, atol=1e-14)            # the trajectories' tolerances
 # The spacecraft for drag and radiation pressure: 150 kg at the start, 1.5 m^2 (0.01 m^2/kg).
 MASS, AREA, CD, CR = 150.0, 1.5, 2.2, 1.5
 
 
-class TransferCase(TypedDict):
+@dataclass(frozen=True, eq=False)
+class TransferCase:
     """The raise for one objective: its parameters, end states and distributions."""
 
     objective: str
@@ -189,14 +190,14 @@ class Schedule:
 
     def __init__(self, tr: Trajectory | ArcTrajectory) -> None:
         from scipy.interpolate import CubicSpline
-        t = np.asarray(tr["t"]) * UNITS.time
-        z, u = np.asarray(tr["z"]), np.asarray(tr["u"])
+        t = np.asarray(tr.t) * UNITS.time
+        z, u = np.asarray(tr.z), np.asarray(tr.u)
         throttle = u[:, 3] if u.shape[1] > 3 else np.ones(len(t))
         a = (T * UNITS.acceleration) * throttle / z[:, 6]
         acc = np.column_stack([u[:, :3] * a[:, None], 1 / z[:, 6]])
         # pieces between the throttle's switches, at their exact times (``switch_times``)
         # when the extremal gives them; each piece's spline extrapolates to its ends
-        exact = np.sort(np.asarray(tr.get("switch_times", []), float)) * UNITS.time
+        exact = np.sort(np.asarray(tr.switch_times if isinstance(tr, Trajectory) else [], float)) * UNITS.time
         if len(exact) == 0:
             on = throttle > 0.5
             exact = np.array([t[k] for k in range(1, len(t)) if on[k] != on[k - 1]])
@@ -331,7 +332,7 @@ def resolve_forces() -> "list[Force]":
 
 
 def resolve(
-    objective: str, r: HomotopyResult, c: TransferCase, q: NDArray[np.float64], frame: str, cache: str | None,
+    objective: str, r: HomotopySuccess, c: TransferCase, q: NDArray[np.float64], frame: str, cache: str | None,
     target: str = "osculating",
 ) -> tuple[HomotopyResult | None, float]:
     """Step 2: the J2 extremal ``r`` (of ``case`` ``c``) continued to the full forces.
@@ -339,25 +340,25 @@ def resolve(
     from analytical_astro_prop.timescales import Epoch
 
     from auto_optimal_control import orbit_forces
-    tf = c["final_time"][1] if objective == "time" else c["params"][-1]
+    tf = c.final_time[1] if objective == "time" else c.params[-1]
     pert = orbit_forces.perturbation(resolve_forces(), Epoch.from_utc(*EPOCH), 1.05 * tf * UNITS.time, UNITS,
                                      rotation=q, name=f"ffr_all_{frame}")
     # a mean target stays J2's (the conventional mean): the field's other short-period
     # terms, its eclipses and its atmosphere's tables would make the target rough
-    zonal = [c["params"][2]] if target == "mean" else []
+    zonal = [c.params[2]] if target == "mean" else []
     h = homotopy(objective, cache, perturbation=pert, target="zonal_mean" if target == "mean" else target)
-    start = replace(r, params=np.array([*c["params"], 0.0, *zonal], dtype=float))
-    full = [*c["params"], 1.0, *zonal]
+    start = replace(r, params=np.array([*c.params, 0.0, *zonal], dtype=float))
+    full = [*c.params, 1.0, *zonal]
     full[2] = 0.0                                          # J_2: the field has it
     t0 = time.time()
-    out = h.solve(full, c["costates"], c["final_time"], start=start, start_only=True)
-    return (out if out.exact else None), time.time() - t0
+    out = h.solve(full, c.costates, c.final_time, start=start, start_only=True)
+    return (out if isinstance(out, HomotopySuccess) else None), time.time() - t0
 
 
 def _directions(tr: Trajectory | ArcTrajectory, ts: NDArray[np.float64]) -> NDArray[np.float64]:
     """The thrust's unit vector (RTN) and throttle at times ``ts`` (s) of a trajectory."""
-    t = np.asarray(tr["t"]) * UNITS.time
-    u = np.asarray(tr["u"])
+    t = np.asarray(tr.t) * UNITS.time
+    u = np.asarray(tr.u)
     d = np.array([np.interp(ts, t, u[:, j]) for j in range(3)]).T
     d /= np.linalg.norm(d, axis=1)[:, None]
     return d
@@ -567,42 +568,42 @@ def main() -> None:
         if args.averaged and objective == "time":
             ha = homotopy(objective, args.cache, averaged=args.averaged, target=args.target)
             t0 = time.time()
-            r, ra = through_average(h, ha, c["params"], c["costates"], c["final_time"])
+            r, ra = through_average(h, ha, c.params, c.costates, c.final_time)
             sec = time.time() - t0
-            averaged = {"nodes": args.averaged, "exact": bool(ra.exact),
-                        "tf_days": None if ra.solution is None else float(ra.solution.tf) * UNITS.time / 86400}
+            sa = reached(ra)
+            averaged = {"nodes": args.averaged, "exact": isinstance(ra, HomotopySuccess),
+                        "tf_days": None if sa is None else float(sa.tf) * UNITS.time / 86400}
             logger.info(f"  averaged: {averaged}")
         else:
             t0 = time.time()
-            r = h.solve(c["params"], c["costates"], c["final_time"])
+            r = h.solve(c.params, c.costates, c.final_time)
             sec = time.time() - t0
         logger.info(f"{objective}: exact {r.exact} in {sec:.1f} s: {r.message}")
-        if not r.exact:
+        if not isinstance(r, HomotopySuccess):
             continue
-        assert r.shooting is not None
-        assert r.solution is not None
-        tr = r.shooting.trajectory(r.solution.v, n_points=40000, **TIGHT)
-        z = np.asarray(tr["z"])
+        assert isinstance(r, HomotopySuccess), r.message
+        tr = r.shooting.trajectory(r.solution.v, n_points=40000, rtol=TIGHT.rtol, atol=TIGHT.atol)
+        z = np.asarray(tr.z)
         if objective == "time":
-            assert r.solution is not None
+            assert isinstance(r, HomotopySuccess), r.message
             tf_min = float(r.solution.tf)
         sched = Schedule(tr)
         row = RaiseRow(frame=args.frame, target=args.target, solve_sec=sec, averaged=averaged,
                        tf_days=float(r.solution.tf) * UNITS.time / 86400,
                        revolutions=float((z[-1, 5] - z[0, 5]) / (2 * np.pi)), mass_final=float(z[-1, 6]),
-                       switches=len(sched.switches), aoc_end=summary(z[-1, :6], c["xf"]), replays={})
+                       switches=len(sched.switches), aoc_end=summary(z[-1, :6], c.xf), replays={})
         logger.info(json.dumps({k: v for k, v in row.items() if k != "replays"}))
-        np.savez(out / f"{objective}_extremal.npz", t=np.asarray(tr["t"]), z=z, u=np.asarray(tr["u"]),
-                 switch_times=np.asarray(tr.get("switch_times", []), float))
+        np.savez(out / f"{objective}_extremal.npz", t=np.asarray(tr.t), z=z, u=np.asarray(tr.u),
+                 switch_times=np.asarray(tr.switch_times if isinstance(tr, Trajectory) else [], float))
         times = np.linspace(0.0, sched.tf, args.samples + 1)
         states: dict[str, NDArray[np.float64]] = {}
         for key, forces in force_sets(args.frame).items():
-            st, mee, mean, s = replay(sched, c["x0"], forces, f"ffr_{objective}_{key}", times, q,
+            st, mee, mean, s = replay(sched, c.x0, forces, f"ffr_{objective}_{key}", times, q,
                                       in_frame=key == "j2")
             states[key] = st
             # "j2" is flown first: the others are against it
             ref = row["replays"]["j2"]["mean"] if "j2" in row["replays"] else mean
-            row["replays"][key] = Replay(**summary(mee, c["xf"]), mean=mean, sec=s, mean_vs_J2={
+            row["replays"][key] = Replay(**summary(mee, c.xf), mean=mean, sec=s, mean_vs_J2={
                 "a_m": (mean["a"] - ref["a"]) * 1e3, "e": mean["e"] - ref["e"],
                 "i_mdeg": (mean["i_deg"] - ref["i_deg"]) * 1e3})
             logger.info(f"  {LABELS[key]:40s} {json.dumps(row['replays'][key])}")
@@ -617,39 +618,39 @@ def main() -> None:
 
 
 def step_two(
-    objective: str, r: HomotopyResult, tr: Trajectory | ArcTrajectory, sched: Schedule, c: TransferCase,
+    objective: str, r: HomotopySuccess, tr: Trajectory | ArcTrajectory, sched: Schedule, c: TransferCase,
     q: NDArray[np.float64], args: argparse.Namespace, out: Path,
 ) -> dict[str, Json] | None:
     """Re-solve under the full forces, fly both plans through them, and compare."""
     from analytical_astro_prop import Gravity
     rf, sec = resolve(objective, r, c, q, args.frame, args.cache, args.target)
     logger.info(f"  re-solved under the full forces: exact {rf is not None} in {sec:.1f} s")
-    if rf is None or rf.shooting is None or rf.solution is None:
+    if not isinstance(rf, HomotopySuccess):
         return None
     # sampled at tighter tolerances than the shooting's: a bang-bang extremal's switch
     # times decide its arrival, a hundredth of a second a decimetre
-    trf = rf.shooting.trajectory(rf.solution.v, n_points=40000, **TIGHT)
-    zf = np.asarray(trf["z"])
+    trf = rf.shooting.trajectory(rf.solution.v, n_points=40000, rtol=TIGHT.rtol, atol=TIGHT.atol)
+    zf = np.asarray(trf.z)
     schedf = Schedule(trf)
-    np.savez(out / f"{objective}_resolved.npz", t=np.asarray(trf["t"]), z=zf, u=np.asarray(trf["u"]),
-             switch_times=np.asarray(trf.get("switch_times", []), float))
+    np.savez(out / f"{objective}_resolved.npz", t=np.asarray(trf.t), z=zf, u=np.asarray(trf.u),
+             switch_times=np.asarray(trf.switch_times if isinstance(trf, Trajectory) else [], float))
     flown = [Gravity(EARTH.mu), *resolve_forces()]
     plans: dict[str, Json] = {}
     for key, sc in (("resolved", schedf), ("j2", sched)):
-        _, mee, mean, _ = replay(sc, c["x0"], flown, f"ffr_{objective}_flown_{key}", np.zeros(1), q)
-        m = summary(mee, c["xf"])
+        _, mee, mean, _ = replay(sc, c.x0, flown, f"ffr_{objective}_flown_{key}", np.zeros(1), q)
+        m = summary(mee, c.xf)
         plans[key] = {"a_m": m["a_km"] * 1e3, "e": m["e"], "i_mdeg": m["i_deg"] * 1e3, "mean": mean}
     ts = np.linspace(0.0, min(sched.tf, schedf.tf), 4001)
     on = np.ones(len(ts), bool)
     if objective == "fuel":
-        u0, uf = np.asarray(tr["u"]), np.asarray(trf["u"])
-        t0_, tf_ = np.asarray(tr["t"]) * UNITS.time, np.asarray(trf["t"]) * UNITS.time
+        u0, uf = np.asarray(tr.u), np.asarray(trf.u)
+        t0_, tf_ = np.asarray(tr.t) * UNITS.time, np.asarray(trf.t) * UNITS.time
         on = (np.interp(ts, t0_, u0[:, 3]) > 0.5) & (np.interp(ts, tf_, uf[:, 3]) > 0.5)
     cos = np.sum(_directions(tr, ts) * _directions(trf, ts), axis=1)[on]
     res: dict[str, Json] = {
         "solve_sec": sec, "tf_days": float(rf.solution.tf) * UNITS.time / 86400,
         "residual": float(np.abs(rf.shooting.residual(rf.solution.v)).max()),
-        "aoc_end_a_m": summary(zf[-1, :6], c["xf"])["a_km"] * 1e3,
+        "aoc_end_a_m": summary(zf[-1, :6], c.xf)["a_km"] * 1e3,
         "mass_final": float(zf[-1, 6]), "switches": len(schedf.switches),
         "switch_times_s": [float(x) for x in schedf.switches],
         "j2_switch_times_s": [float(x) for x in sched.switches],

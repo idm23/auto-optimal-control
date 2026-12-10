@@ -23,7 +23,6 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
 
 import numpy as np
 from matplotlib.artist import Artist
@@ -40,6 +39,7 @@ from auto_optimal_control.shooting import (
     MultiArcShooting,
     ShootingSolution,
     SingleShooting,
+    SolveOptions,
     arc_values,
     continuation,
     parameter_continuation,
@@ -68,7 +68,8 @@ V, D, UMAX = 1.0, 3.0, 1.0
 N_T = 401
 
 
-class _Parts(TypedDict):
+@dataclass(frozen=True)
+class _Parts:
     """The steps of :func:`speed_limit_record`: the penalty path, the multi-arc seed
     and the smoothing path, as ``(value, solution)``."""
 
@@ -102,7 +103,7 @@ def speed_limit_record(
     sol, _ = single.multistart(sample, n_tries=200, seed=0)
     assert sol is not None
     path = parameter_continuation(ks, [*base, 1.0, 1.0], "rho", np.logspace(0, 1.5, 7), sol.v,
-                                  solve_options={"tol": 1e-9})
+                                  solve_options=SolveOptions(tol=1e-9))
     rho, pen = path[-1]
     arcs = [("boundary", "v_max")]
     shoot, v = RecordingMultiArcShooting.from_penalty(ks, [*base, 1.0, 0.0], arcs, pen,
@@ -161,8 +162,8 @@ def _sample(
     shoot: MultiArcShooting, v: NDArray[np.float64], tt: NDArray[np.float64],
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], float, NDArray[np.float64]]:
     tr = shoot.trajectory(v, n_points=1200)
-    _, idx = np.unique(tr["t"], return_index=True)
-    times, zs, us = tr["t"][idx], tr["z"][idx], tr["u"][idx, 0]
+    _, idx = np.unique(tr.t, return_index=True)
+    times, zs, us = tr.t[idx], tr.z[idx], tr.u[idx, 0]
     tf = float(times[-1])
     s = tt * tf                          # on [0, t_f], resampled on a fixed grid of N_T points
     return (np.column_stack([np.interp(s, times, zs[:, i]) for i in range(4)]),
@@ -178,19 +179,19 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     us: list[NDArray[np.float64]] = []
     tfs: list[float] = []
     viol: list[float] = []
-    for rho, s in parts["penalty"]:
+    for rho, s in parts.penalty:
         tr = ks.trajectory(0, s.z0, s.tf, [V, D, UMAX, 1.0, rho], t_eval=tt * s.tf)
-        zs.append(tr["z"])
-        us.append(tr["u"][:, 0])
+        zs.append(tr.z)
+        us.append(tr.u[:, 0])
         tfs.append(s.tf)
         viol.append(s.max_violation)
-    out.update(rho=np.array([r for r, _ in parts["penalty"]]), pen_z=np.array(zs),
+    out.update(rho=np.array([r for r, _ in parts.penalty]), pen_z=np.array(zs),
                pen_u=np.array(us), pen_tf=np.array(tfs), pen_viol=np.array(viol))
     # 2. Smoothing continuation with exact arcs.
 
     zs, us, tfs = [], [], []
     epss: list[float] = []
-    for eps, s in parts["eps"]:
+    for eps, s in parts.eps:
         shoot = MultiArcShooting(ks, [V, D, UMAX, eps, 0.0], [("boundary", "v_max")])
         z, u, tf, _ = _sample(shoot, s.v, tt)
         zs.append(z)
@@ -201,7 +202,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     # 3. Bang-bang exact arcs: every residual evaluation.
     zs, us, tfs = [], [], []
     res: list[float] = []
-    seed = parts["eps"][-1][1].v
+    seed = parts.eps[-1][1].v
     for w, r in [(seed, float(np.linalg.norm(bang.residual(seed)))), *bang.evaluations]:
         try:
             z, u, tf, _ = _sample(bang, w, tt)
@@ -222,7 +223,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     xr, vr, ur, tfr = _no_limit(clock)
     out.update(ref_x=xr, ref_v=vr, ref_u=ur, ref_tf=np.asarray(tfr))
     if verbose:
-        logger.info(f"{len(parts['penalty'])} penalty solves, {len(epss)} smoothing steps to "
+        logger.info(f"{len(parts.penalty)} penalty solves, {len(epss)} smoothing steps to "
                     f"eps = {epss[-1]:.0e}, bang-bang in {len(bang.evaluations)} evaluations: "
                     f"t_f = {sol.tf:.15f} (closed form {D / V + V / UMAX})")
     return out

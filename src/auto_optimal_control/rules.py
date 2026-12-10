@@ -15,7 +15,7 @@ a value) or a class default of :class:`~auto_optimal_control.shooting.MultiArcSh
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -442,13 +442,27 @@ CENSUS_RULES = ("R1", "R2", "R15", "R16", "R20", "R25", "R26", "R29", "R32", "R4
                 "R48", "R50", "R54", "R55", "R60", "R61", "R63", "R64", "R65", "R66", "R28",
                 "R72", "R74", "R75", "R78", "R90", "R91", "R95")
 
+@dataclass(frozen=True)
+class Route:
+    """One route of rule R15's portfolio: the :class:`~auto_optimal_control.homotopy.Homotopy`
+    settings it changes (None: as the homotopy has it)."""
+
+    offset_seed: int | None = None
+    weight_start: float | None = None
+    weight_path: str | None = None
+
+    def settings(self) -> list[tuple[str, int | float | str]]:
+        """The ``(attribute, value)`` pairs this route sets."""
+        return [(f.name, v) for f in fields(self) if (v := getattr(self, f.name)) is not None]
+
+
 #: The portfolio rule R15 turns on: another draw of the offsets and sequential births,
 #: and (Rule R24, for a policy with a numeric secondary weight) the first route and these
 #: two again, started at 10 w.
-DEFAULT_PORTFOLIO = ({"offset_seed": 1}, {"weight_start": 10},
-                     {"weight_start": 10, "offset_seed": 1}, {"weight_start": 100},
-                     {"weight_start": 100, "weight_path": "diagonal"},
-                     {"weight_start": 300, "weight_path": "diagonal"})
+DEFAULT_PORTFOLIO = (Route(offset_seed=1), Route(weight_start=10),
+                     Route(weight_start=10, offset_seed=1), Route(weight_start=100),
+                     Route(weight_start=100, weight_path="diagonal"),
+                     Route(weight_start=300, weight_path="diagonal"))
 
 
 def enabled(h: "Homotopy") -> dict[str, bool]:

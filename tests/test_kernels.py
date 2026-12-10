@@ -15,6 +15,8 @@ from numpy.typing import ArrayLike, NDArray
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.codegen import _ArcGraph
 from auto_optimal_control.examples import all_examples, double_integrator_min_energy
+from auto_optimal_control.homotopy import HomotopySuccess
+from auto_optimal_control.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 
 if TYPE_CHECKING:
@@ -105,12 +107,12 @@ def test_derivative_kernels_match_finite_differences(
         # Hamiltonian away from its kink.
         nu, tf = rng.normal(size=len(bc.nu)), rng.uniform(0.5, 2.0)
         jac = k.residual_jacobian(z0, zf, nu, tf, p)
-        np.testing.assert_allclose(jac["z0"], fd(lambda a, nu=nu, p=p, tf=tf, zf=zf: k.residual(a, zf, nu, tf, p), z0),
+        np.testing.assert_allclose(jac.z0, fd(lambda a, nu=nu, p=p, tf=tf, zf=zf: k.residual(a, zf, nu, tf, p), z0),
                                    rtol=1e-6, atol=1e-7)
-        np.testing.assert_allclose(jac["zf"], fd(lambda a, nu=nu, p=p, tf=tf, z0=z0: k.residual(z0, a, nu, tf, p), zf),
+        np.testing.assert_allclose(jac.zf, fd(lambda a, nu=nu, p=p, tf=tf, z0=z0: k.residual(z0, a, nu, tf, p), zf),
                                    rtol=1e-6, atol=1e-7)
         if len(nu):
-            np.testing.assert_allclose(jac["nu"], fd(lambda a, p=p, tf=tf, z0=z0, zf=zf: k.residual(z0, zf, a, tf, p),
+            np.testing.assert_allclose(jac.nu, fd(lambda a, p=p, tf=tf, z0=z0, zf=zf: k.residual(z0, zf, a, tf, p),
                                                      nu), rtol=1e-6, atol=1e-7)
         if pmp.problem.free_final_time:
             def at_tf(
@@ -118,8 +120,8 @@ def test_derivative_kernels_match_finite_differences(
                 z0: NDArray[np.float64] = z0, zf: NDArray[np.float64] = zf,
             ) -> NDArray[np.float64]:
                 return k.residual(z0, zf, nu, a[0], p)
-            np.testing.assert_allclose(jac["tf"], fd(at_tf, [tf])[:, 0], rtol=1e-6, atol=1e-7)
-        np.testing.assert_allclose(jac["p"], fd(lambda a, nu=nu, tf=tf, z0=z0, zf=zf: k.residual(z0, zf, nu, tf, a), p),
+            np.testing.assert_allclose(jac.tf, fd(at_tf, [tf])[:, 0], rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(jac.p, fd(lambda a, nu=nu, tf=tf, z0=z0, zf=zf: k.residual(z0, zf, nu, tf, a), p),
                                    rtol=1e-6, atol=1e-7)
 
 
@@ -195,7 +197,7 @@ def test_argument_validation(compiled: "Mapping[str, tuple[PontryaginSystem, Num
     with pytest.raises(ValueError, match="arc"):
         k.rhs_arc(0.0, np.zeros(4), [1, 1, 0], [2])
     with pytest.raises(ValueError, match="param_sensitivity"):
-        k.propagate(0.0, np.zeros(4), 1.0, [1, 1, 0], param_sensitivity=True)
+        expect_success(k.propagate(0.0, np.zeros(4), 1.0, [1, 1, 0], param_sensitivity=True))
     with pytest.raises(ValueError, match="out of range"):
         k.Switching(1, [1, 1, 0])
 
@@ -220,10 +222,10 @@ def test_a_problems_kinks_join_the_kernels_kink_guards(kernel_cache: "Path") -> 
     assert k_mat[:-2] == pytest.approx(base.kinks(t, z, p), rel=1e-14)
     assert k_mat[-2:] == pytest.approx([t - 0.5, z[0] - 0.25], rel=1e-14)
     z0 = np.array([1.0, -0.5, 0.3, 0.2])
-    a = base.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12)
-    b = k.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12)
-    assert b["z"] == pytest.approx(a["z"], rel=1e-10, abs=1e-12)
-    assert b["stm"] == pytest.approx(a["stm"], rel=1e-9, abs=1e-11)
+    a = expect_success(base.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12))
+    b = expect_success(k.propagate(0.0, z0, 1.0, p, stm=True, rtol=1e-12, atol=1e-12))
+    assert b.z == pytest.approx(a.z, rel=1e-10, abs=1e-12)
+    assert b.stm == pytest.approx(a.stm, rel=1e-9, abs=1e-11)
 
 
 def test_a_start_on_a_graph(kernel_cache: "Path") -> None:
@@ -253,9 +255,7 @@ def test_a_start_on_a_graph(kernel_cache: "Path") -> None:
     x, _, _ = k.start_gradients(p)
     assert pytest.approx(np.array([[0, dx0, 0], [0, 0, 1]]), rel=1e-12) == x
     r = Homotopy(q, cache_dir=kernel_cache).solve(p, ([-10, -10], [10, 10]))
-    assert r.exact
-    assert r.shooting is not None
-    assert r.solution is not None
-    z = np.asarray(r.shooting.trajectory(r.solution.v, n_points=5)["z"])
+    assert isinstance(r, HomotopySuccess)
+    z = np.asarray(r.shooting.trajectory(r.solution.v, n_points=5).z)
     assert z[0, :2] == pytest.approx([x0, -0.4], rel=1e-12)
     assert z[-1, :2] == pytest.approx([0, 0], abs=1e-10)

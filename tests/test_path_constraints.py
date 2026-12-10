@@ -9,15 +9,16 @@ grows.
 
 import warnings
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import sympy as sp
 
+from auto_optimal_control.kernel_types import FreePropagationFailure, PropagationFailureReason, expect_success
 from auto_optimal_control.pontryagin import constraint_derivatives, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
-from auto_optimal_control.shooting import ShootingError, SingleShooting, parameter_continuation
+from auto_optimal_control.shooting import ShootingError, SingleShooting, SolveOptions, parameter_continuation
 
 if TYPE_CHECKING:
     from auto_optimal_control.build import Kernels
@@ -132,43 +133,36 @@ def test_monitor_constraint_leaves_the_dynamics_alone(
     k = build_kernels(derive(prob), cache_dir=None)
     sol = SingleShooting(k).solve([0, 2.0, 0, 0])     # x = t - t^2, u = -2
     np.testing.assert_allclose(sol.lam0, [0.0, 2.0], atol=1e-9)
-    r = k.propagate(0, sol.z0, 1.0, cost=True)
-    assert r["cost"] == pytest.approx(2.0, rel=1e-12)
+    r = expect_success(k.propagate(0, sol.z0, 1.0, cost=True))
+    assert r.cost == pytest.approx(2.0, rel=1e-12)
     roots = np.roots([1, -1, 0.2])                # t - t^2 = 0.2
-    np.testing.assert_allclose(r["constraint_times"], np.sort(roots), rtol=1e-9)
+    np.testing.assert_allclose(r.constraint_times, np.sort(roots), rtol=1e-9)
     assert sol.max_violation == pytest.approx(0.05, rel=1e-6)
-
-
-class Outputs(TypedDict, total=False):
-    """What a run carries besides the flow."""
-
-    stm: bool
-    cost: bool
-    param_sensitivity: bool
 
 
 def test_every_run_sees_the_same_crossings(bd: "Kernels") -> None:
     """The residual, cost, STM and fine-step runs of one extremal agree on the
     crossings, so Newton's residual and Jacobian describe the same dynamics."""
-    ref = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, max_step=1e-3)["constraint_times"]
+    ref = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, max_step=1e-3)).constraint_times
     assert ref.size == 2
-    runs: list[Outputs] = [{}, {"cost": True}, {"stm": True}, {"stm": True, "cost": True},
-                           {"stm": True, "param_sensitivity": True}]
-    for kw in runs:
-        r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, **kw)
-        np.testing.assert_allclose(r["constraint_times"], ref, rtol=1e-9, err_msg=str(kw))
+    # (stm, cost, param_sensitivity): what a run carries besides the flow
+    runs = [(False, False, False), (False, True, False), (True, False, False), (True, True, False),
+            (True, False, True)]
+    for stm, cost, sens in runs:
+        r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=stm, cost=cost, param_sensitivity=sens))
+        np.testing.assert_allclose(r.constraint_times, ref, rtol=1e-9, err_msg=str((stm, cost, sens)))
 
 
 def test_stm_matches_finite_differences_across_crossings(bd: "Kernels") -> None:
-    r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=True)
+    r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=True))
     h = 1e-7
     fd = np.empty((4, 4))
     for j in range(4):
         dz = np.zeros(4)
         dz[j] = h
-        fd[:, j] = (bd.propagate(0, TOUCH_Z0 + dz, 1.0, TOUCH_P)["z"]
-                    - bd.propagate(0, TOUCH_Z0 - dz, 1.0, TOUCH_P)["z"]) / (2 * h)
-    stm = r["stm"]
+        fd[:, j] = (expect_success(bd.propagate(0, TOUCH_Z0 + dz, 1.0, TOUCH_P)).z
+                    - expect_success(bd.propagate(0, TOUCH_Z0 - dz, 1.0, TOUCH_P)).z) / (2 * h)
+    stm = r.stm
     assert stm is not None
     np.testing.assert_allclose(stm, fd, rtol=1e-5, atol=1e-6 * np.abs(fd).max())
 
@@ -177,8 +171,8 @@ def test_endpoint_only_detection_misses_the_overshoot(bd: "Kernels") -> None:
     """Why interior detection is on by default with path constraints: the STM
     run's long step holds both zeros of dg/dt, so with only endpoint tests
     neither the peak guard nor the constraint fires."""
-    r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=True, n_interior=0)
-    assert r["constraint_times"].size == 0
+    r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=True, n_interior=0))
+    assert r.constraint_times.size == 0
 
 
 def test_touch_point_continuation_converges(bd: "Kernels", bd_start: "ShootingSolution") -> None:
@@ -187,13 +181,13 @@ def test_touch_point_continuation_converges(bd: "Kernels", bd_start: "ShootingSo
     path = parameter_continuation(bd, [0.2, 1.0], "rho", np.logspace(0, 7, 29), bd_start.v)
     rho, sol = path[-1]
     assert rho == pytest.approx(1e7)
-    r = bd.propagate(0, sol.z0, 1.0, [0.2, rho], cost=True)
+    r = expect_success(bd.propagate(0, sol.z0, 1.0, [0.2, rho], cost=True))
     exact = touch_cost(0.2)
     assert exact == pytest.approx(2.24)
-    cost = r["cost"]
+    cost = r.cost
     assert cost is not None
     assert exact - 1e-3 < cost < exact
-    np.testing.assert_allclose(r["constraint_times"], [0.5, 0.5], atol=0.02)
+    np.testing.assert_allclose(r.constraint_times, [0.5, 0.5], atol=0.02)
     assert sol.max_violation < 1e-4
 
 
@@ -202,24 +196,24 @@ def test_boundary_arc_continuation_approaches_closed_form(bd: "Kernels") -> None
     ell = 0.1
     v = SingleShooting(bd, [ell, 1.0]).solve([0, 2.0, 0, 0]).v
     path = parameter_continuation(bd, [ell, 1.0], "rho", np.logspace(0, 5, 21), v,
-                                  solve_options={"tol": 1e-8})
+                                  solve_options=SolveOptions(tol=1e-8))
     rho, sol = path[-1]
-    r = bd.propagate(0, sol.z0, 1.0, [ell, rho], cost=True)
+    r = expect_success(bd.propagate(0, sol.z0, 1.0, [ell, rho], cost=True))
     exact = 4 / (9 * ell)
-    cost = r["cost"]
+    cost = r.cost
     assert cost is not None
     assert exact * 0.99 < cost < exact
-    c = r["constraint_times"]
+    c = r.constraint_times
     assert c.size >= 2 and c[0] < 0.3 and c[-1] > 0.7     # the soft limit spreads the arc
 
 
 def test_trajectory_reports_g_and_crossings(bd: "Kernels") -> None:
     tr = bd.trajectory(0, TOUCH_Z0, 1.0, TOUCH_P, n_points=2001)
-    r = bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P)
-    np.testing.assert_allclose(tr["constraint_times"], r["constraint_times"], rtol=1e-9)
-    np.testing.assert_allclose(tr["g"][:, 0], tr["z"][:, 0] - 0.2, atol=1e-15)
-    inside = (tr["t"] > r["constraint_times"][0]) & (tr["t"] < r["constraint_times"][1])
-    assert np.all(tr["g"][inside, 0] > 0) and np.all(tr["g"][~inside, 0] <= 1e-12)
+    r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P))
+    np.testing.assert_allclose(tr.constraint_times, r.constraint_times, rtol=1e-9)
+    np.testing.assert_allclose(tr.g[:, 0], tr.z[:, 0] - 0.2, atol=1e-15)
+    inside = (tr.t > r.constraint_times[0]) & (tr.t < r.constraint_times[1])
+    assert np.all(tr.g[inside, 0] > 0) and np.all(tr.g[~inside, 0] <= 1e-12)
 
 
 # --- termination -------------------------------------------------------------------------------
@@ -227,27 +221,28 @@ def test_trajectory_reports_g_and_crossings(bd: "Kernels") -> None:
 def test_terminate_stops_at_the_first_violation(bd: "Kernels", bd_start: "ShootingSolution") -> None:
     z0 = bd_start.z0
     p = [0.2, 1.0]
-    full = bd.propagate(0, z0, 1.0, p)
-    entry = full["constraint_times"][0]
+    full = expect_success(bd.propagate(0, z0, 1.0, p))
+    entry = full.constraint_times[0]
     for terminate in (True, 0, "x_max", ["x_max"]):
         r = bd.propagate(0, z0, 1.0, p, terminate=terminate)
-        assert r["status"] == bd.module.STATUS_VIOLATED
-        assert r["t"] == pytest.approx(entry, rel=1e-12)
-        np.testing.assert_allclose(r["constraint_times"], [entry])
-        assert r["z"][0] == pytest.approx(0.2, abs=1e-12)
+        assert isinstance(r, FreePropagationFailure) and r.reason is PropagationFailureReason.CONSTRAINT_VIOLATED
+        assert r.t == pytest.approx(entry, rel=1e-12)
+        np.testing.assert_allclose(r.constraint_times, [entry])
+        assert r.z[0] == pytest.approx(0.2, abs=1e-12)
     tr = bd.trajectory(0, z0, 1.0, p, terminate=True)
-    assert tr["status"] == bd.module.STATUS_VIOLATED
-    assert tr["t"][-1] == pytest.approx(entry, rel=1e-9)
+    assert tr.status == bd.module.STATUS_VIOLATED
+    assert tr.t[-1] == pytest.approx(entry, rel=1e-9)
     batch = bd.propagate_batch(0, np.tile(z0, (3, 1)), 1.0, p, terminate=True)
-    np.testing.assert_array_equal(batch["status"], bd.module.STATUS_VIOLATED)
-    np.testing.assert_allclose(batch["t"], entry, rtol=1e-12)
+    np.testing.assert_array_equal(batch.status, bd.module.STATUS_VIOLATED)
+    np.testing.assert_allclose(batch.t, entry, rtol=1e-12)
 
 
 def test_terminate_on_an_already_violated_start(bd: "Kernels") -> None:
     z0 = np.array([0.3, 1.0, 0.0, 0.0])          # x = 0.3 > l = 0.2
     r = bd.propagate(0, z0, 1.0, [0.2, 1.0], terminate=True)
-    assert r["status"] == bd.module.STATUS_VIOLATED and r["t"] == 0.0
-    np.testing.assert_array_equal(r["z"], z0)
+    assert isinstance(r, FreePropagationFailure) and r.reason is PropagationFailureReason.CONSTRAINT_VIOLATED
+    assert r.t == 0.0
+    np.testing.assert_array_equal(r.z, z0)
 
 
 def test_shooting_with_terminate_rejects_violating_guesses(bd: "Kernels", bd_start: "ShootingSolution") -> None:
@@ -255,4 +250,4 @@ def test_shooting_with_terminate_rejects_violating_guesses(bd: "Kernels", bd_sta
     with pytest.raises(ShootingError):
         shoot.residual(bd_start.v)
     with pytest.raises(ValueError, match="out of range"):
-        bd.propagate(0, np.zeros(4), 1.0, [0.2, 1.0], terminate=3)
+        expect_success(bd.propagate(0, np.zeros(4), 1.0, [0.2, 1.0], terminate=3))

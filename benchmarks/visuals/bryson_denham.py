@@ -31,7 +31,7 @@ from numpy.typing import NDArray
 from problems import _kernels, bryson_denham_exact, examples
 
 from auto_optimal_control.build import running_cost
-from auto_optimal_control.shooting import SingleShooting, arc_values, parameter_continuation
+from auto_optimal_control.shooting import SingleShooting, SolveOptions, arc_values, parameter_continuation
 from visuals.common import (
     BLUE,
     GRID,
@@ -82,7 +82,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     for name, ell, rmax, tol, seed_exp in CASES:
         v = SingleShooting(k, [ell, 1.0]).solve([0, 2.0, 0, 0]).v
         path = parameter_continuation(k, [ell, 1.0], "rho", np.logspace(0, rmax, 4 * rmax + 1), v,
-                                      solve_options={"tol": tol})
+                                      solve_options=SolveOptions(tol=tol))
         rho: list[float] = []
         zs: list[NDArray[np.float64]] = []
         us: list[NDArray[np.float64]] = []
@@ -90,10 +90,10 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
         viol: list[float] = []
         for r_, s in path:
             tr = k.trajectory(0, s.z0, 1.0, [ell, r_], n_points=401)
-            out[f"{name}_t"] = tr["t"]
+            out[f"{name}_t"] = tr.t
             rho.append(r_)
-            zs.append(tr["z"])
-            us.append(tr["u"][:, 0])
+            zs.append(tr.z)
+            us.append(tr.u[:, 0])
             cost.append(running_cost([k.propagate(0, s.z0, 1.0, [ell, r_], cost=True)]))
             viol.append(s.max_violation)
         out[f"{name}_rho"], out[f"{name}_pen_z"] = np.array(rho), np.array(zs)
@@ -117,8 +117,8 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
                 arc_tr = shoot.trajectory(v, n_points=600)
             except Exception:                   # times out of order, failed propagation
                 continue
-            ze.append(np.column_stack([np.interp(tt, arc_tr["t"], arc_tr["z"][:, i]) for i in range(4)]))
-            ue.append(np.interp(tt, arc_tr["t"], arc_tr["u"][:, 0]))
+            ze.append(np.column_stack([np.interp(tt, arc_tr.t, arc_tr.z[:, i]) for i in range(4)]))
+            ue.append(np.interp(tt, arc_tr.t, arc_tr.u[:, 0]))
             re.append(res)
         out[f"{name}_exact_z"], out[f"{name}_exact_u"] = np.array(ze), np.array(ue)
         out[f"{name}_exact_R"] = np.array(re)

@@ -31,7 +31,7 @@ wheels = [
 
 [[package]]
 name = "analytical-astro-prop"
-version = "0.4.0"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fast-numerical-integration" },
@@ -40,9 +40,9 @@ dependencies = [
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "sympy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c6/97/203a8f73399fabc56214ff3cac4470b6620db3ffa2f2dccb98f39c82fdcc/analytical_astro_prop-0.4.0.tar.gz", hash = "sha256:00b0be9cc8923911ed52c44319f172a59b30512a10e031484be5c233225a1662", size = 149551, upload-time = "2026-12-06T16:46:05.283Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f4/69/91bb3cce4d8a854869a6780c02c5546038741c0ee3be0ab3bac02469574b/analytical_astro_prop-0.5.0.tar.gz", hash = "sha256:f14f46f98d109235cd6da6b5747da35aa42bcd5c76c8a8863e006a8acce0ac96", size = 150120, upload-time = "2026-12-09T23:00:31.969Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5f/31/7472b54e1acdd49a5f6414a96edd5d94773f8a7ad4a0d02336131b02869f/analytical_astro_prop-0.4.0-py3-none-any.whl", hash = "sha256:e0401383751abe22dc742efd2b5b4e8982b00759da2be87a033bd6c81aae5474", size = 129972, upload-time = "2026-12-06T16:46:03.977Z" },
+    { url = "https://files.pythonhosted.org/packages/44/2d/2ab3e571574e51f999a378775fe748d68798007949c597f83a6cdd3e3e18/analytical_astro_prop-0.5.0-py3-none-any.whl", hash = "sha256:6596d688f16e6fbc283377e52b8c7f36c7a74cf71e5027c47e348317c2e995f6", size = 130581, upload-time = "2026-12-09T23:00:30.551Z" },
 ]
 
 [[package]]
@@ -127,11 +127,11 @@ viz = [
 
 [package.metadata]
 requires-dist = [
-    { name = "analytical-astro-prop", specifier = ">=0.4.0" },
+    { name = "analytical-astro-prop", specifier = ">=0.5.0" },
     { name = "casadi", marker = "extra == 'direct'", specifier = ">=3.6" },
     { name = "cython", specifier = ">=3.0" },
-    { name = "fast-numerical-integration", specifier = ">=0.7.0" },
-    { name = "hybrid-variational-compiler", specifier = ">=0.5.0" },
+    { name = "fast-numerical-integration", specifier = ">=0.8.0" },
+    { name = "hybrid-variational-compiler", specifier = ">=0.6.0" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "scipy", marker = "extra == 'shooting'", specifier = ">=1.13" },
     { name = "setuptools", specifier = ">=77" },
@@ -218,7 +218,7 @@ name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
+    { name = "pycparser" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
 wheels = [
@@ -494,7 +494,7 @@ resolution-markers = [
     "python_full_version < '3.11.5'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/58/01/1253e6698a07380cd31a736d248a3f2a50a7c88779a1813da27503cadc2a/contourpy-1.3.3.tar.gz", hash = "sha256:083e12155b210502d0bca491432bb04d56dc3432f95a979b429f2848c3dbe880", size = 13466174, upload-time = "2025-07-26T12:03:12.549Z" }
 wheels = [
@@ -580,7 +580,7 @@ resolution-markers = [
     "python_full_version == '3.12.*'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/83/5a/a55177dd22553a277388e8a1b3220e92de91bacb28356cdc73caa240121d/contourpy-1.4.0.tar.gz", hash = "sha256:20156f5a1ac4f8ce02656e39a61e82164a3d359796dc8026f75b062783d500e1", size = 13323726, upload-time = "2026-09-11T19:05:05.808Z" }
 wheels = [
@@ -697,40 +697,40 @@ wheels = [
 
 [package.optional-dependencies]
 cublas = [
-    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cublas", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-cuda-nvrtc", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 cudart = [
-    { name = "nvidia-cuda-runtime", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cuda-runtime", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 cufft = [
-    { name = "nvidia-cufft", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cufft", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-nvjitlink", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 cufile = [
-    { name = "nvidia-cufile", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "nvidia-cufile", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 cupti = [
-    { name = "nvidia-cuda-cupti", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cuda-cupti", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 cusolver = [
-    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-cusolver", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cublas", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-cusolver", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-cusparse", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-nvjitlink", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 cusparse = [
-    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cusparse", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
+    { name = "nvidia-nvjitlink", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 nvjitlink = [
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-nvjitlink", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 nvrtc = [
-    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cuda-nvrtc", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 nvtx = [
-    { name = "nvidia-nvtx", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-nvtx", marker = "platform_machine == 'aarch64' or platform_machine == 'x86_64'" },
 ]
 
 [[package]]
@@ -829,7 +829,7 @@ wheels = [
 
 [[package]]
 name = "fast-numerical-integration"
-version = "0.7.0"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -837,16 +837,16 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f3/61/93cb667564f589debc2a53e84e8869b100da689f476f10392e73a21ee15c/fast_numerical_integration-0.7.0.tar.gz", hash = "sha256:9e25f2db991283510efb584f7afd09a2ae9216e45afd1b8c2ecc86c6ef7d6e10", size = 163142, upload-time = "2026-12-06T04:00:10.977Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2b/ac/c39a2b23fcc8cb90dcbf06522ec7cbdc289fba98c0a7c7c8fdf803467a1b/fast_numerical_integration-0.8.0.tar.gz", hash = "sha256:e696d76bdc0252b6ebc0f2be7034359b94e12b751ae33f74b9647814fcc5151b", size = 166570, upload-time = "2026-12-09T23:10:50.124Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/93/d5/a2bb9db42a3004026433d91ea6beaa2ea8d0e937f7d71a8bb2ea9ae441a9/fast_numerical_integration-0.7.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:bafdc7cd10a400c8f66eda1196b0a40bb28a41adc16cfb6e7343fce5d3d2a33b", size = 704333, upload-time = "2026-12-06T03:59:56.242Z" },
-    { url = "https://files.pythonhosted.org/packages/71/62/3a935131a27c7c5219022d30a4f87a5c23edcc0429f5f4e11288f96a44b2/fast_numerical_integration-0.7.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2fa35a21c81e063dfd9ab1e5e230233d083be000e8ceca4b3e1fee5563b8a9a9", size = 4210143, upload-time = "2026-12-06T03:59:58.15Z" },
-    { url = "https://files.pythonhosted.org/packages/91/a1/b75ddafeb66b3dc310950f984946797fc4a4fca5f53ba84cf7e7d0b86ae5/fast_numerical_integration-0.7.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:763bb08b832b95603de92bb370168b236595502fb1f6d5e8922502b070908920", size = 709358, upload-time = "2026-12-06T04:00:00.12Z" },
-    { url = "https://files.pythonhosted.org/packages/48/bb/1f108ceb12796e4b3945079eba33efaa5067ed05e669f8fedb866f1a831f/fast_numerical_integration-0.7.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d671df029c0a6aaf7aac966fbfb8edd5a3373fe4c5a84f2f0e42349663dcde77", size = 4191836, upload-time = "2026-12-06T04:00:01.808Z" },
-    { url = "https://files.pythonhosted.org/packages/24/1d/24d50b153ec8da8ff3197b914a0758a3639e805f780cd2e758ef2f7488fe/fast_numerical_integration-0.7.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:77834064d30f368d76d64569bb02c39f6a6ed60c86571c8a6cf3aecefaa45165", size = 709042, upload-time = "2026-12-06T04:00:03.674Z" },
-    { url = "https://files.pythonhosted.org/packages/f4/f7/9814dabe48a96dc3f15d7c758a5aeec37aa8f65f1d8044e6f4e9abf2c42e/fast_numerical_integration-0.7.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:47bd9a4a8e2aff5046604dd817b672a8ac1a4693263d285b71b1589d6c8bf9a1", size = 4166249, upload-time = "2026-12-06T04:00:06.002Z" },
-    { url = "https://files.pythonhosted.org/packages/6a/56/2678c3299b17098da601fb53b1eb0aea16d0683ec3c2f8bd87a40fe02d20/fast_numerical_integration-0.7.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:1713bc75cb3aa2480db3440bb1048c060b709cef8000761651560a1b1f717eb2", size = 712334, upload-time = "2026-12-06T04:00:07.694Z" },
-    { url = "https://files.pythonhosted.org/packages/4c/9a/f4b7ed37e56986c87f868d7b3318ec5d9d6b4d8d178867cdc8e523444756/fast_numerical_integration-0.7.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:308b525e11793b112b44db799d94e6e2bbd31082b91f74bbe02f9c7d3c35e414", size = 4129404, upload-time = "2026-12-06T04:00:09.654Z" },
+    { url = "https://files.pythonhosted.org/packages/72/e2/a61842c44b825cdb451626608d9f82c6cd8c6cb7a80569a1c86ce46aadab/fast_numerical_integration-0.8.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:e8312bf850b7dcf218db1cae3a379ae40f8d5c322860fcf10ef95dd3fb3e7518", size = 711928, upload-time = "2026-12-09T23:10:38.384Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/94/90f799765208bf0e755d4cff1af6c2dab17fdc6d2fdf0703ef0ba75531f9/fast_numerical_integration-0.8.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1bd1164be5229d2cb2651b758e01d3860f169893e04fd7108904618424419437", size = 4253544, upload-time = "2026-12-09T23:10:39.822Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/da/a1a1a56f2edb8fcbdde699931a7cf06a78fc8d0467b238380966a910ab50/fast_numerical_integration-0.8.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:1b724dfde5e9b703c1aa0e451847b713343ddabb6edf4f50610552b62775097a", size = 716071, upload-time = "2026-12-09T23:10:41.466Z" },
+    { url = "https://files.pythonhosted.org/packages/96/01/d5a28477cf004b56868d6be495a3a61756402148cca4ce96fb145c4a9b6b/fast_numerical_integration-0.8.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:009dc96bcf2659ac63b1ead4b32964b4383240f0850f3eb8bade354f39180058", size = 4206754, upload-time = "2026-12-09T23:10:42.844Z" },
+    { url = "https://files.pythonhosted.org/packages/21/fc/e765e9c59a8e009ef432a4b6bb6ead03f56720fc8cda924dabd23ea3ea23/fast_numerical_integration-0.8.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:21f7020ce097aab398fe760d311b3bcf38d04082190759bf59626cd0bcd1f911", size = 715507, upload-time = "2026-12-09T23:10:44.273Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/3d/76844b1bfe0b57f29509b90c957ebd14638171be51c87a0e1695a087c9ef/fast_numerical_integration-0.8.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:314cbc0249ef5e9547faa7ad6fb7503212445d3102d5e390dbad786c117f7508", size = 4187175, upload-time = "2026-12-09T23:10:45.734Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/ad/9b89f6939b5a956c929e1a900acf38c71cbd9727a75dd91fd40a1d434ca9/fast_numerical_integration-0.8.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:3f999c7d864efedd5343e8e2237bc57aad9d43b06da6e6129fc3861e76d347d6", size = 719297, upload-time = "2026-12-09T23:10:47.442Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/d6/18563906a679e07885838263264fbc534ceb888cf30e4fad50a4832a3949/fast_numerical_integration-0.8.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:904b83bf915496be16b6e3c5318b5af5730446ce1e42db3b69980d11675df0bf", size = 4147057, upload-time = "2026-12-09T23:10:48.82Z" },
 ]
 
 [[package]]
@@ -950,7 +950,7 @@ wheels = [
 
 [[package]]
 name = "hybrid-variational-compiler"
-version = "0.5.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cython" },
@@ -960,9 +960,9 @@ dependencies = [
     { name = "setuptools" },
     { name = "sympy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/91/c86c438381bf4672efb6ea941915340c05e6f17ed6825593b92935a92040/hybrid_variational_compiler-0.5.0.tar.gz", hash = "sha256:453c32add63c184710e54ecf67e7de5f8450823da01b968f59c3068c5eeb2363", size = 58425, upload-time = "2026-12-06T16:29:57.684Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/9c/4773e1f512aaeaf343fc36279e3c8dab0428f5d19f53d48fec27990e1e13/hybrid_variational_compiler-0.6.0.tar.gz", hash = "sha256:c751411ed2cd2678370d7477148ed599e1c064bdc961d731dd0e9547b88ad000", size = 60048, upload-time = "2026-12-09T19:42:28.715Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4f/e0/b22c33fc7bafac8d8ceba4a6b27450cb2b05a7ffb4a97866f20ee997fbf1/hybrid_variational_compiler-0.5.0-py3-none-any.whl", hash = "sha256:d361693aa5dd164f6e8aa91c61e6657a82c164b380035fd940427a529287e767", size = 45327, upload-time = "2026-12-06T16:29:56.474Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/dd/d3a3a36cf10c75e40aca303a2f318370677d0f7b007eae9546868d114ee6/hybrid_variational_compiler-0.6.0-py3-none-any.whl", hash = "sha256:05fb62ce7f8827ddcb8a02ac315a4e42b4329d3771237f25ab6c31c2a0dd7252", size = 46994, upload-time = "2026-12-09T19:42:27.165Z" },
 ]
 
 [[package]]
@@ -2594,7 +2594,7 @@ resolution-markers = [
     "python_full_version < '3.11.5'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7a/97/5a3609c4f8d58b039179648e62dd220f89864f56f7357f5d4f45c29eb2cc/scipy-1.17.1.tar.gz", hash = "sha256:95d8e012d8cb8816c226aef832200b1d45109ed4464303e997c5b13122b297c0", size = 30573822, upload-time = "2026-02-23T00:26:24.851Z" }
 wheels = [
@@ -2669,7 +2669,7 @@ resolution-markers = [
     "python_full_version == '3.12.*'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef08f35f9f2ac017a52cacd5081714d239ff1a442d458/scipy-1.18.1.tar.gz", hash = "sha256:52c4b7422442aba924d03ad4019852b08a92e64ea187b933135687bfe2747307", size = 30781235, upload-time = "2026-08-21T23:28:50.599Z" }
 wheels = [
@@ -2788,23 +2788,23 @@ resolution-markers = [
     "python_full_version < '3.11.5'",
 ]
 dependencies = [
-    { name = "alabaster", marker = "python_full_version < '3.12'" },
-    { name = "babel", marker = "python_full_version < '3.12'" },
-    { name = "colorama", marker = "python_full_version < '3.12' and sys_platform == 'win32'" },
-    { name = "docutils", marker = "python_full_version < '3.12'" },
-    { name = "imagesize", marker = "python_full_version < '3.12'" },
-    { name = "jinja2", marker = "python_full_version < '3.12'" },
-    { name = "packaging", marker = "python_full_version < '3.12'" },
-    { name = "pygments", marker = "python_full_version < '3.12'" },
-    { name = "requests", marker = "python_full_version < '3.12'" },
-    { name = "roman-numerals", marker = "python_full_version < '3.12'" },
-    { name = "snowballstemmer", marker = "python_full_version < '3.12'" },
-    { name = "sphinxcontrib-applehelp", marker = "python_full_version < '3.12'" },
-    { name = "sphinxcontrib-devhelp", marker = "python_full_version < '3.12'" },
-    { name = "sphinxcontrib-htmlhelp", marker = "python_full_version < '3.12'" },
-    { name = "sphinxcontrib-jsmath", marker = "python_full_version < '3.12'" },
-    { name = "sphinxcontrib-qthelp", marker = "python_full_version < '3.12'" },
-    { name = "sphinxcontrib-serializinghtml", marker = "python_full_version < '3.12'" },
+    { name = "alabaster" },
+    { name = "babel" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "docutils" },
+    { name = "imagesize" },
+    { name = "jinja2" },
+    { name = "packaging" },
+    { name = "pygments" },
+    { name = "requests" },
+    { name = "roman-numerals" },
+    { name = "snowballstemmer" },
+    { name = "sphinxcontrib-applehelp" },
+    { name = "sphinxcontrib-devhelp" },
+    { name = "sphinxcontrib-htmlhelp" },
+    { name = "sphinxcontrib-jsmath" },
+    { name = "sphinxcontrib-qthelp" },
+    { name = "sphinxcontrib-serializinghtml" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/42/50/a8c6ccc36d5eacdfd7913ddccd15a9cee03ecafc5ee2bc40e1f168d85022/sphinx-9.0.4.tar.gz", hash = "sha256:594ef59d042972abbc581d8baa577404abe4e6c3b04ef61bd7fc2acbd51f3fa3", size = 8710502, upload-time = "2025-12-04T07:45:27.343Z" }
 wheels = [
@@ -2819,23 +2819,23 @@ resolution-markers = [
     "python_full_version == '3.12.*'",
 ]
 dependencies = [
-    { name = "alabaster", marker = "python_full_version == '3.12.*'" },
-    { name = "babel", marker = "python_full_version == '3.12.*'" },
-    { name = "colorama", marker = "python_full_version == '3.12.*' and sys_platform == 'win32'" },
-    { name = "docutils", marker = "python_full_version == '3.12.*'" },
-    { name = "imagesize", marker = "python_full_version == '3.12.*'" },
-    { name = "jinja2", marker = "python_full_version == '3.12.*'" },
-    { name = "packaging", marker = "python_full_version == '3.12.*'" },
-    { name = "pygments", marker = "python_full_version == '3.12.*'" },
-    { name = "requests", marker = "python_full_version == '3.12.*'" },
-    { name = "roman-numerals", marker = "python_full_version == '3.12.*'" },
-    { name = "snowballstemmer", marker = "python_full_version == '3.12.*'" },
-    { name = "sphinxcontrib-applehelp", marker = "python_full_version == '3.12.*'" },
-    { name = "sphinxcontrib-devhelp", marker = "python_full_version == '3.12.*'" },
-    { name = "sphinxcontrib-htmlhelp", marker = "python_full_version == '3.12.*'" },
-    { name = "sphinxcontrib-jsmath", marker = "python_full_version == '3.12.*'" },
-    { name = "sphinxcontrib-qthelp", marker = "python_full_version == '3.12.*'" },
-    { name = "sphinxcontrib-serializinghtml", marker = "python_full_version == '3.12.*'" },
+    { name = "alabaster" },
+    { name = "babel" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "docutils" },
+    { name = "imagesize" },
+    { name = "jinja2" },
+    { name = "packaging" },
+    { name = "pygments" },
+    { name = "requests" },
+    { name = "roman-numerals" },
+    { name = "snowballstemmer" },
+    { name = "sphinxcontrib-applehelp" },
+    { name = "sphinxcontrib-devhelp" },
+    { name = "sphinxcontrib-htmlhelp" },
+    { name = "sphinxcontrib-jsmath" },
+    { name = "sphinxcontrib-qthelp" },
+    { name = "sphinxcontrib-serializinghtml" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/fc/73/567727fc8c8d85bc3adc88a246e12937cfda8d565cf1d80e85bceaa61fe5/sphinx-9.1.1.tar.gz", hash = "sha256:48b627f02908f22c601b3ba9c7b17265b4f315dd05c8bc64cd4da41183f44fbc", size = 8725638, upload-time = "2026-10-20T00:41:13.96Z" }
 wheels = [
@@ -2850,23 +2850,23 @@ resolution-markers = [
     "python_full_version >= '3.13'",
 ]
 dependencies = [
-    { name = "alabaster", marker = "python_full_version >= '3.13'" },
-    { name = "babel", marker = "python_full_version >= '3.13'" },
-    { name = "colorama", marker = "python_full_version >= '3.13' and sys_platform == 'win32'" },
-    { name = "docutils", marker = "python_full_version >= '3.13'" },
-    { name = "imagesize", marker = "python_full_version >= '3.13'" },
-    { name = "jinja2", marker = "python_full_version >= '3.13'" },
-    { name = "packaging", marker = "python_full_version >= '3.13'" },
-    { name = "pygments", marker = "python_full_version >= '3.13'" },
-    { name = "requests", marker = "python_full_version >= '3.13'" },
-    { name = "roman-numerals", marker = "python_full_version >= '3.13'" },
-    { name = "snowballstemmer", marker = "python_full_version >= '3.13'" },
-    { name = "sphinxcontrib-applehelp", marker = "python_full_version >= '3.13'" },
-    { name = "sphinxcontrib-devhelp", marker = "python_full_version >= '3.13'" },
-    { name = "sphinxcontrib-htmlhelp", marker = "python_full_version >= '3.13'" },
-    { name = "sphinxcontrib-jsmath", marker = "python_full_version >= '3.13'" },
-    { name = "sphinxcontrib-qthelp", marker = "python_full_version >= '3.13'" },
-    { name = "sphinxcontrib-serializinghtml", marker = "python_full_version >= '3.13'" },
+    { name = "alabaster" },
+    { name = "babel" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "docutils" },
+    { name = "imagesize" },
+    { name = "jinja2" },
+    { name = "packaging" },
+    { name = "pygments" },
+    { name = "requests" },
+    { name = "roman-numerals" },
+    { name = "snowballstemmer" },
+    { name = "sphinxcontrib-applehelp" },
+    { name = "sphinxcontrib-devhelp" },
+    { name = "sphinxcontrib-htmlhelp" },
+    { name = "sphinxcontrib-jsmath" },
+    { name = "sphinxcontrib-qthelp" },
+    { name = "sphinxcontrib-serializinghtml" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/64/d4/413466f0be8b1cb0e3e43893a148b96d7462d0923d82b4166b21afc5f30c/sphinx-9.2.0.tar.gz", hash = "sha256:90470459f3cab15d9dfed146c71cf77694b0445df17b2e0e69059cb9f7fc9ee4", size = 8782438, upload-time = "2026-10-21T00:05:15.019Z" }
 wheels = [

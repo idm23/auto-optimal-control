@@ -50,7 +50,7 @@ from scipy.optimize import root_scalar
 
 from auto_optimal_control import examples
 from auto_optimal_control.build import Kernels, build_kernels
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess, reached
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
 from auto_optimal_control.robot import GRAVITY, SIX_JOINT_LINKS, joint_torques
@@ -117,11 +117,17 @@ def brachistochrone_exact(g: float, xf: float, yf: float) -> float:
 
 def _details(r: "HomotopyResult") -> "dict[str, Detail]":
     """What a :class:`~auto_optimal_control.homotopy.HomotopyResult` found, for the report."""
-    assert r.solution is not None
-    return {"residual": r.solution.residual_norm,
-            "unknowns scale": float(max(1.0, np.abs(r.solution.v).max())),
+    solution = reached(r)
+    assert solution is not None, r.message
+    return {"residual": solution.residual_norm,
+            "unknowns scale": float(max(1.0, np.abs(solution.v).max())),
             "random draws": r.tries, "continuation steps": len(r.steps),
-            "structure": list(r.arcs) or "free arcs"}
+            "structure": (list(r.arcs) if isinstance(r, HomotopySuccess) else []) or "free arcs"}
+
+
+def _objective(r: "HomotopyResult") -> float:
+    """The exact cost of a success; NaN (a failed row) otherwise."""
+    return r.objective if isinstance(r, HomotopySuccess) else float("nan")
 
 
 def run_brachistochrone(cache_dir: "Path | None" = None, seed: int = 0) -> list[Result]:
@@ -132,7 +138,7 @@ def run_brachistochrone(cache_dir: "Path | None" = None, seed: int = 0) -> list[
         start = time.perf_counter()
         r = h.solve(
             [g, xf, yf], ([-1] * 3, [1] * 3), (0.2, 3.0), n_tries=100, seed=rng)
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         rows.append(Result("brachistochrone", f"t_f (g={g}, x_f={xf}, y_f={yf})", r.solution.tf,
                            brachistochrone_exact(g, xf, yf), "closed form (cycloid)", 1e-10,
                            time.perf_counter() - start, _details(r)))
@@ -165,11 +171,11 @@ def run_orbit_raising(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
     start = time.perf_counter()
     r = Homotopy(orbit_raising_problem(), cache_dir=cache_dir).solve(
         ORBIT_PARAMS, ([-2] * 4, [2] * 4), seed=seed)
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess), r.message
     k, sol = r.shooting.kernels, r.solution
     assert sol is not None
     rf = k.propagate(sol.t0, sol.z0, sol.tf, r.params)
-    return [Result("orbit_raising", "r(t_f)", rf["z"][0], 1.5252775945,
+    return [Result("orbit_raising", "r(t_f)", rf.z[0], 1.5252775945,
                    "YAPSS orbit-raising example (IPOPT); Bryson & Ho 1975 pp. 66-69 give 1.525",
                    1e-6, time.perf_counter() - start, _details(r))]
 
@@ -249,12 +255,12 @@ def run_earth_mars(cache_dir: "Path | None" = None, seed: int = 0) -> list[Resul
     base = MARS.params()
     r = Homotopy(earth_mars_problem(False), cache_dir=cache_dir).solve(
         base, ([0] * 7, [1] * 7), seed=seed)
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess), r.message
     k, sol = r.shooting.kernels, r.solution
     assert sol is not None
     rf = k.propagate(sol.t0, sol.z0, sol.tf, r.params)
-    days = rf["switch_times"] * TU / 86400.0
-    return [Result("earth_mars", "m(t_f) [kg]", rf["z"][6] * MARS.m0, 603.935,
+    days = rf.switch_times * TU / 86400.0
+    return [Result("earth_mars", "m(t_f) [kg]", rf.z[6] * MARS.m0, 603.935,
                    "arXiv:2409.01490 Table 2 (HTS/L2 smoothing, rho = 1e-5)", 2e-5,
                    time.perf_counter() - start,
                    {**_details(r), "switches (days)": np.round(days, 3).tolist()})]
@@ -286,16 +292,16 @@ def run_robot_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Result
     r = Homotopy(robot_arm_problem(), cache_dir=cache_dir).solve(
         [5.0], lambda rng: rng.uniform(-1, 1, 6) * 10 ** rng.uniform(-1, 1, 6), (5.0, 15.0),
         n_tries=300, seed=seed)
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess), r.message
     k, sol = r.shooting.kernels, r.solution
     assert sol is not None
     rf = k.propagate(sol.t0, sol.z0, sol.tf, r.params)
     return [Result("robot_arm", "t_f", sol.tf, 9.1409,
                    "COPS robot arm; GAMS NOA / PROPT (nh = 800 discretization)", 2e-5,
                    time.perf_counter() - start,
-                   {**_details(r), "switches": np.round(rf["switch_times"], 6).tolist(),
+                   {**_details(r), "switches": np.round(rf.switch_times, 6).tolist(),
                     "switching control": [("u_rho", "u_theta", "u_phi")[i]
-                                          for i in rf["switch_index"]]})]
+                                          for i in rf.switch_index]})]
 
 
 # =============================================================================
@@ -386,7 +392,7 @@ def run_cart_pole(cache_dir: "Path | None" = None, seed: int = 0, n_random: int 
     found = {}
     for _ in range(n_random):
         r = h.solve(p, ([-60] * 4, [60] * 4), n_tries=1, seed=rng)
-        if r.exact:
+        if isinstance(r, HomotopySuccess):
             key = round(r.objective, 6)
             hits = found[key][1] + 1 if key in found else 1
             found[key] = (r, hits)
@@ -396,12 +402,12 @@ def run_cart_pole(cache_dir: "Path | None" = None, seed: int = 0, n_random: int 
     tr = r.shooting.trajectory(r.solution.v, n_points=2001)
     seconds = time.perf_counter() - start
     _, _, _, j_direct = cart_pole_direct(p)
-    return [Result("cart_pole", "J (cheapest extremal found)", r.objective, float(j_sim),
+    return [Result("cart_pole", "J (cheapest extremal found)", _objective(r), float(j_sim),
                    "independent SciPy simulation of Kelly's equations under this u(t)", 1e-8,
                    seconds,
                    {"residual": r.solution.residual_norm, "random draws": n_random,
                     "extremals found (J: hits)": {j: found[j][1] for j in sorted(found)},
-                    "max |x|": float(np.abs(tr["z"][:, 0]).max()),
+                    "max |x|": float(np.abs(tr.z[:, 0]).max()),
                     "simulated end-state error": float(np.abs(x_end - [p[5], np.pi, 0, 0]).max()),
                     "published J (Kelly 2017, direct)": 58.80819,
                     "Kelly's direct method here (HS, N = 40), comparison only": float(j_direct)})]
@@ -416,7 +422,7 @@ def simulate_cart_pole(
 
     duration = p[6]
     tr = k.trajectory(0.0, np.concatenate([np.zeros(4), lam0]), duration, p, n_points=n)
-    u = CubicSpline(tr["t"], tr["u"][:, 0])
+    u = CubicSpline(tr.t, tr.u[:, 0])
 
     def f(t: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
         ut = float(u(t))
@@ -448,8 +454,8 @@ def run_bryson_denham(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
         r = h.solve(
             [ell, 0.0], ([-10, -10], [10, 10]), seed=seed)
         regime = "touch" if ell >= 1 / 6 else "boundary arc"
-        assert r.solution is not None
-        rows.append(Result("bryson_denham", f"J (l={ell}, {regime})", r.objective,
+        assert isinstance(r, HomotopySuccess), r.message
+        rows.append(Result("bryson_denham", f"J (l={ell}, {regime})", _objective(r),
                            bryson_denham_exact(ell), "closed form (Bryson, Denham & Dreyfus 1963)",
                            1e-10, time.perf_counter() - start,
                            {**_details(r), "max_violation": r.solution.max_violation}))
@@ -465,7 +471,7 @@ def run_velocity_limit(cache_dir: "Path | None" = None, seed: int = 0) -> list[R
         r = h.solve(
             [vmax, 0.0], ([-20, -20], [20, 20]), seed=seed)
         t1 = 3 * (vmax - 1) / (2 * vmax)
-        rows.append(Result("velocity_limit", f"J (V={vmax})", r.objective, 4 * vmax ** 2 / (3 * t1),
+        rows.append(Result("velocity_limit", f"J (V={vmax})", _objective(r), 4 * vmax ** 2 / (3 * t1),
                            "closed form (order-1 boundary arc)", 1e-10,
                            time.perf_counter() - start, _details(r)))
     h = Homotopy(examples.velocity_limited_move(bounded=True), cache_dir=cache_dir)
@@ -476,7 +482,7 @@ def run_velocity_limit(cache_dir: "Path | None" = None, seed: int = 0) -> list[R
         # The cost carries the integration error at the saturation corner (the
         # restart state comes from the dense output of the step that found it):
         # about 1e-9, though the unknowns match the closed form to 1e-13.
-        rows.append(Result("velocity_limit", f"J (V={vmax}, |u|<={umax})", r.objective, cost,
+        rows.append(Result("velocity_limit", f"J (V={vmax}, |u|<={umax})", _objective(r), cost,
                            "closed form (saturated, then a boundary arc)", 2e-9,
                            time.perf_counter() - start, {**_details(r), "full_force": s_full}))
     return rows
@@ -490,7 +496,7 @@ def run_speed_limit(cache_dir: "Path | None" = None, seed: int = 0) -> list[Resu
         start = time.perf_counter()
         r = h.solve(
             [vmax, dist, umax], ([-3, -3], [0, 3]), (1.0, 20.0), seed=seed)
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         rows.append(Result("speed_limit", f"t_f (V={vmax}, D={dist}, u_max={umax})", r.solution.tf,
                            dist / vmax + vmax / umax, "closed form (full power, cruise, brake)", 1e-10,
                            time.perf_counter() - start, _details(r)))
@@ -508,8 +514,8 @@ def run_jerk_limited(cache_dir: "Path | None" = None, seed: int = 0) -> list[Res
     for jerk, accel, vmax, dist in JERK_CASES:
         start = time.perf_counter()
         r = h.solve([jerk, accel, vmax, dist], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0), seed=seed)
+        assert isinstance(r, HomotopySuccess), r.message
         arcs = ", ".join(name for _, name in r.arcs) or "no arcs"
-        assert r.solution is not None
         rows.append(Result("jerk_limited", f"t_f (J={jerk}, A={accel}, V={vmax}, D={dist}; {arcs})",
                            r.solution.tf, examples.jerk_limited_min_time(jerk, accel, vmax, dist)[0],
                            "closed form (S-curve)", 1e-9, time.perf_counter() - start,
@@ -529,17 +535,16 @@ def simulate_two_link_arm(
     from scipy.integrate import solve_ivp
     from scipy.interpolate import interp1d
 
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     tr = r.shooting.trajectory(r.solution.v, n_points=20001)
-    t, u = tr["t"], tr["u"]
+    t, u = tr.t, tr.u
     keep = np.concatenate([[True], np.diff(t) > 0])
     jerk = interp1d(t[keep], u[keep], axis=0)
     duration = params[4]
     sol = solve_ivp(lambda s, x: np.concatenate([x[2:6], jerk(min(s, t[-1]))]), (0, duration),
                     np.zeros(6), rtol=1e-10, atol=1e-12, max_step=1e-3)
     m1, m2, l1, l2 = params[:4]
-    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
     tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     cost = float(np.trapezoid(0.5 * (u[keep] ** 2).sum(axis=1), t[keep]))
     return cost, sol.y[:, -1], float(np.abs(tau1).max()), float(np.abs(tau2).max())
@@ -558,7 +563,7 @@ def run_two_link_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Res
         cost, xf, tau1, tau2 = simulate_two_link_arm(r, p)
         details = {**_details(r), "max |tau1|": tau1, "max |tau2|": tau2,
                    "final state error": float(np.abs(xf - [p[5], p[6], 0, 0, 0, 0]).max())}
-        rows.append(Result("two_link_arm", f"J (tau <= {t1}/{t2}, {how})", r.objective, cost,
+        rows.append(Result("two_link_arm", f"J (tau <= {t1}/{t2}, {how})", _objective(r), cost,
                            "independent SciPy simulation of the arm under this jerk", 1e-5,
                            seconds, details))
     return rows
@@ -578,17 +583,16 @@ def simulate_two_link_arm_min_time(
     from scipy.integrate import solve_ivp
     from scipy.interpolate import interp1d
 
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     tr = r.shooting.trajectory(r.solution.v, n_points=20001)
-    t, u = tr["t"], tr["u"]
+    t, u = tr.t, tr.u
     keep = np.concatenate([[True], np.diff(t) > 0])
     jerk = interp1d(t[keep], u[keep], axis=0)
     tf, jmax = t[-1], params[6]
     sol = solve_ivp(lambda s, x: np.concatenate([x[2:6], jerk(min(s, tf))]), (0, tf),
                     np.zeros(6), rtol=1e-10, atol=1e-12, max_step=1e-3)
     m1, m2, l1, l2 = params[:4]
-    q2, w1, w2, a1, a2 = tr["z"][:, 1:6].T
+    q2, w1, w2, a1, a2 = tr.z[:, 1:6].T
     tau1, tau2 = examples.two_link_arm_torques(m1, m2, l1, l2, q2, w1, w2, a1, a2)
     cost = tf + weight * float(np.trapezoid(0.5 * ((u[keep] / jmax) ** 2).sum(axis=1), t[keep]))
     return (cost, sol.y[:, -1], float(np.abs(tau1).max()), float(np.abs(tau2).max()),
@@ -606,7 +610,7 @@ def run_two_link_arm_min_time(cache_dir: "Path | None" = None, seed: int = 0) ->
         r = h.solve(p, ([-3] * 6, [3] * 6), (1.0, 20.0), seed=seed)
         seconds = time.perf_counter() - start
         cost, xf, tau1, tau2, jerk = simulate_two_link_arm_min_time(r, p)
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         details = {**_details(r), "t_f": r.solution.tf, "max |tau1|": tau1,
                    "max |tau2|": tau2, "max |j|": jerk,
                    "final state error": float(np.abs(xf - [p[4], p[5], 0, 0, 0, 0]).max())}
@@ -659,7 +663,7 @@ def run_six_joint_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
 
     start = time.perf_counter()
     r = h.solve([duration, *np.zeros(6), *qf, *(1.5 * peak)], box, seed=seed)
-    rows.append(Result("six_joint_arm", "J (limits loose: six quintics)", r.objective,
+    rows.append(Result("six_joint_arm", "J (limits loose: six quintics)", _objective(r),
                        360.0 * float(qf @ qf) / duration ** 5, "closed form (minimum-jerk quintics)",
                        1e-10, time.perf_counter() - start, _details(r)))
 
@@ -668,10 +672,9 @@ def run_six_joint_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
         limits = ends + (peak - ends) * np.array(fractions)
         r = h.solve([duration, *np.zeros(6), *qf, *limits], box, seed=seed)
         seconds = time.perf_counter() - start
-        assert r.shooting is not None
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         tr = r.shooting.trajectory(r.solution.v, n_points=40001)
-        t, u = tr["t"], tr["u"]
+        t, u = tr.t, tr.u
         keep = np.concatenate([[True], np.diff(t) > 0])
         jerk = interp1d(t[keep], u[keep], axis=0)
         sol = solve_ivp(lambda ti, x, jerk=jerk, t=t: np.concatenate([x[6:], jerk(min(ti, t[-1]))]), (0, t[-1]),
@@ -682,7 +685,7 @@ def run_six_joint_arm(cache_dir: "Path | None" = None, seed: int = 0) -> list[Re
         details = {**_details(r), "final state error":
                    float(np.abs(sol.y[:, -1] - np.concatenate([qf, np.zeros(12)])).max()),
                    "largest torque over its limit": float(over.max())}
-        rows.append(Result("six_joint_arm", f"J ({how})", r.objective, cost,
+        rows.append(Result("six_joint_arm", f"J ({how})", _objective(r), cost,
                            "independent SciPy replay of the arm under this jerk", 1e-6, seconds,
                            details))
     return rows
@@ -711,14 +714,14 @@ def run_six_joint_arm_min_time(cache_dir: "Path | None" = None, seed: int = 0) -
 
     start = time.perf_counter()
     r = h.solve([*base, *([1e4] * 6)], box, times, seed=seed)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     rows.append(Result("six_joint_arm_min_time", "t_f (limits loose: the slowest joint alone)",
                        r.solution.tf, (32 * float(np.abs(qf).max()) / jerk_) ** (1 / 3),
                        "closed form, without the small jerk cost", 1e-4,
                        time.perf_counter() - start, _details(r)))
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess), r.message
     tr = r.shooting.trajectory(r.solution.v, n_points=4001)
-    tau = torques(tr["z"][:, :6], tr["z"][:, 6:12], tr["z"][:, 12:18])
+    tau = torques(tr.z[:, :6], tr.z[:, 6:12], tr.z[:, 12:18])
     peak = np.abs(tau).max(axis=0)
     ends = 1.001 * np.maximum(np.abs(tau[0]), np.abs(tau[-1]))
 
@@ -727,10 +730,9 @@ def run_six_joint_arm_min_time(cache_dir: "Path | None" = None, seed: int = 0) -
         limits = ends + fraction * (peak - ends).clip(0)
         r = h.solve([*base, *limits], box, times, seed=seed)
         seconds = time.perf_counter() - start
-        assert r.shooting is not None
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         tr = r.shooting.trajectory(r.solution.v, n_points=40001)
-        t, u = tr["t"], tr["u"]
+        t, u = tr.t, tr.u
         keep = np.concatenate([[True], np.diff(t) > 0])
         jerk = interp1d(t[keep], u[keep], axis=0)
         sol = solve_ivp(lambda ti, x, jerk=jerk, t=t: np.concatenate([x[6:], jerk(min(ti, t[-1]))]), (0, t[-1]),
@@ -768,17 +770,16 @@ def run_goddard(cache_dir: "Path | None" = None, seed: int = 0) -> list[Result]:
         start = time.perf_counter()
         r = Homotopy(examples.goddard(q), cache_dir=cache_dir).solve(
             list(params), GODDARD_COSTATES, GODDARD_FINAL_TIME, seed=seed)
-        assert r.shooting is not None
-        assert r.solution is not None
+        assert isinstance(r, HomotopySuccess), r.message
         assert isinstance(r.shooting, MultiArcShooting)
         d = r.shooting.diagnostics(r.solution.v)
         details = {**_details(r), "junctions": [np.round(np.atleast_1d(a[:2] if isinstance(
                        a, tuple) else a), 6).tolist() for a in r.shooting.unpack_arcs(r.solution.v)],
-                   "Legendre-Clebsch min": d["singular_legendre"][0][0]}
+                   "Legendre-Clebsch min": d.singular_legendre[0][0]}
         if q:
-            assert r.solution is not None
+            assert isinstance(r, HomotopySuccess), r.message
             details["max q - q_max"] = r.solution.max_violation
-            details["mu min"] = d["boundary_mu"][0][0]
+            details["mu min"] = d.boundary_mu[0][0]
         seconds = time.perf_counter() - start
         label = ", q <= 10" if q else ""
         refs = (hq_ref, tfq_ref) if q else (h_ref, tf_ref)

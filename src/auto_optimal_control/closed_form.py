@@ -39,10 +39,10 @@ import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.expressions import substitute
+from auto_optimal_control.kernel_types import PropagationSuccess
 from auto_optimal_control.problem import Box
 
 if TYPE_CHECKING:
-    from auto_optimal_control.kernel_types import Propagation
     from auto_optimal_control.pontryagin import PontryaginSystem
     from auto_optimal_control.problem import OptimalControlProblem
 
@@ -333,7 +333,7 @@ class IntegratorChains:
         stm: bool = False,
         cost: bool = False,
         pinned: Sequence[int] = (),
-    ) -> "Propagation":
+    ) -> "PropagationSuccess":
         """``z(t1)`` from ``z(t0) = z0`` along the free arc, with ``Phi = dz(t1)/dz0``
         and ``int L dt`` on request: the keys of ``propagate`` that shooting reads.
         ``pinned``: chains whose control is held at 0, an arc riding limits on their
@@ -454,7 +454,7 @@ class IntegratorChains:
         stm: bool,
         cost: bool,
         pinned: Sequence[int] = (),
-    ) -> "Propagation":
+    ) -> "PropagationSuccess":
         law = self._law_of(p, tuple(pinned))
         tau = float(t1) - float(t0)
         z, phi, total, f = law.propagate(tau, z0, bool(stm), bool(cost))
@@ -476,7 +476,7 @@ class IntegratorChains:
             lo, hi, r, c = self._pinned_constants(p, tuple(pinned))[:4]
             z = self._law_of(p, tuple(pinned)).sample(times - float(t0), z0)
         else:
-            z = np.array([self.propagate(t0, z0, ti, p, pinned=pinned)["z"] for ti in times])
+            z = np.array([self.propagate(t0, z0, ti, p, pinned=pinned).z for ti in times])
             lo, hi, r, c = self._law(p)
             if pinned:
                 lo, hi = lo.copy(), hi.copy()
@@ -506,8 +506,7 @@ class IntegratorChains:
 def _record(
     t1: float, z: NDArray[np.float64], stm: NDArray[np.float64] | None, cost: float | None,
     dz_dt1: NDArray[np.float64],
-) -> "Propagation":
+) -> "PropagationSuccess":
     """A closed-form free arc's propagation record: no evaluations and no parameter
     sensitivities."""
-    return {"t": float(t1), "z": z, "stm": stm, "cost": cost, "dz_dt1": dz_dt1, "nfev": 0,
-            "status": 0, "dz_dp": None}
+    return PropagationSuccess(t=float(t1), z=z, stm=stm, cost=cost, dz_dp=None, dz_dt1=dz_dt1, nfev=0)

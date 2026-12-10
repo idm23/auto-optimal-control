@@ -13,7 +13,8 @@ from numpy.typing import NDArray
 from auto_optimal_control import examples, homotopy
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.expressions import substitute
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
+from auto_optimal_control.kernel_types import HeldPropagationSuccess, expect_success
 from auto_optimal_control.numeric import NumericSystem
 from auto_optimal_control.policy import SecondaryCost, analyze
 from auto_optimal_control.pontryagin import derive
@@ -290,7 +291,6 @@ def test_held_set_events_follow_the_riding_in_fewer_steps(clipped_two_ways: "tup
     ks, kn = clipped_two_ways
     p = np.array([1, 1, 1, 1, 1.5, 1, 1.0, 2.2, 2.0])
     rng = np.random.default_rng(3)
-    opts: Tolerances = {"rtol": 1e-12, "atol": 1e-12}
     nfev_old = nfev_new = changed = unchanged = 0
     err_old: list[float] = []
     err_new: list[float] = []
@@ -300,23 +300,24 @@ def test_held_set_events_follow_the_riding_in_fewer_steps(clipped_two_ways: "tup
             z[ks.N_STATES:] *= rng.choice([0.01, 0.05, 0.3])
             try:
                 kn.boundary_control(arc, 0.3, z, p)
-                a = kn.propagate_boundary(arc, 0.3, z, 0.8, p, stm=True, **opts)
+                a = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, stm=True, rtol=1e-12, atol=1e-12))
             except RuntimeError:
                 continue
-            b = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True, **opts)
-            assert b["held_resets"] is not None          # no fallback
-            np.testing.assert_allclose(b["z"], a["z"], rtol=0, atol=1e-9)
-            a_stm, b_stm = a["stm"], b["stm"]
+            b = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
+                                                     rtol=1e-12, atol=1e-12))
+            assert isinstance(b, HeldPropagationSuccess)          # no fallback
+            np.testing.assert_allclose(b.z, a.z, rtol=0, atol=1e-9)
+            a_stm, b_stm = a.stm, b.stm
             assert a_stm is not None and b_stm is not None
-            if not b["held_resets"]:
+            if not b.held_resets:
                 unchanged += 1
                 np.testing.assert_allclose(b_stm, a_stm, rtol=0, atol=1e-10)
                 continue
             changed += 1
-            nfev_old += a["nfev"]
-            nfev_new += b["nfev"]
-            ref = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
-                                        rtol=1e-14, atol=1e-15)["stm"]
+            nfev_old += a.nfev
+            nfev_new += b.nfev
+            ref = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
+                                        rtol=1e-14, atol=1e-15)).stm
             assert ref is not None
             err_old.append(float(np.max(np.abs(a_stm - ref))))
             err_new.append(float(np.max(np.abs(b_stm - ref))))
@@ -324,7 +325,7 @@ def test_held_set_events_follow_the_riding_in_fewer_steps(clipped_two_ways: "tup
     assert nfev_new < 0.5 * nfev_old
     assert np.median(err_new) < 0.1 * np.median(err_old) and max(err_new) < 1e-8
     z = np.zeros(ks.N_Z)
-    assert ks.propagate_boundary(0, 0.0, z, 0.1, p, held_events=True)["held_resets"] is None
+    assert not isinstance(ks.propagate_boundary(0, 0.0, z, 0.1, p, held_events=True), HeldPropagationSuccess)
 
 
 @pytest.mark.slow
@@ -340,7 +341,7 @@ def test_held_guards_tested_inside_steps_find_a_saturation_within_one_step(
     _, kn = clipped_two_ways
     p = np.array([1, 1, 1, 1, 1.5, 1, 1.0, 2.2, 2.0])
     rng = np.random.default_rng(3)
-    loose: Tolerances = {"rtol": 1e-6, "atol": 1e-6}
+    loose = Tolerances(rtol=1e-6, atol=1e-6)
     lost = compared = 0
     for arc in range(4):
         for _ in range(200):
@@ -349,20 +350,23 @@ def test_held_guards_tested_inside_steps_find_a_saturation_within_one_step(
             try:
                 kn.boundary_control(arc, 0.3, z, p)
                 # Without events the riding program is solved at every evaluation: the law.
-                ref = kn.propagate_boundary(arc, 0.3, z, 0.8, p, rtol=1e-13, atol=1e-14)
+                ref = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, rtol=1e-13, atol=1e-14))
             except RuntimeError:
                 continue
-            ends = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, **loose)
-            inner = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, held_interior=4, **loose)
-            inner_stm = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, held_interior=4,
-                                              stm=True, **loose)
-            n_ends, n_inner = ends["held_resets"], inner["held_resets"]
-            if n_ends is None or n_inner is None or inner_stm["held_resets"] is None:
+            ends = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True,
+                                                        rtol=loose.rtol, atol=loose.atol))
+            inner = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, held_interior=4,
+                                                         rtol=loose.rtol, atol=loose.atol))
+            inner_stm = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, held_interior=4,
+                                              stm=True, rtol=loose.rtol, atol=loose.atol))
+            if not (isinstance(ends, HeldPropagationSuccess) and isinstance(inner, HeldPropagationSuccess)
+                    and isinstance(inner_stm, HeldPropagationSuccess)):
                 continue                   # fell back to the integration without events
+            n_ends, n_inner = ends.held_resets, inner.held_resets
             compared += 1
-            assert n_inner == inner_stm["held_resets"]
-            assert np.abs(inner["z"] - ref["z"]).max() < 1e-5
-            lost += (n_inner > n_ends and np.abs(ends["z"] - ref["z"]).max() > 1e-3)
+            assert n_inner == inner_stm.held_resets
+            assert np.abs(inner.z - ref.z).max() < 1e-5
+            lost += (n_inner > n_ends and np.abs(ends.z - ref.z).max() > 1e-3)
     assert compared > 400 and lost >= 1
 
 
@@ -381,25 +385,25 @@ def test_the_decoupled_tangent_gives_the_riding_stm(clipped_two_ways: "tuple[Ker
             z[ks.N_STATES:] *= rng.choice([0.01, 0.05, 0.3])
             try:
                 kn.boundary_control(arc, 0.3, z, p)
-                ref = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
-                                            rtol=1e-13, atol=1e-13)
+                ref = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
+                                            rtol=1e-13, atol=1e-13))
             except RuntimeError:
                 continue
-            plain = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True,
-                                          rtol=1e-10, atol=1e-10)
-            ref_stm = ref["stm"]
+            plain = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True,
+                                          rtol=1e-10, atol=1e-10))
+            ref_stm = ref.stm
             assert ref_stm is not None
             scale = np.abs(ref_stm).max()
             for tol, bound in ((1e-4, 5e-6), (1e-5, 1e-6)):
-                t = kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
-                                          rtol=1e-10, atol=1e-10, tangent_rtol=tol)
-                assert np.array_equal(t["z"], plain["z"])
-                assert (t.get("tangent_pieces") or 0) >= 1
-                t_stm = t["stm"]
+                t = expect_success(kn.propagate_boundary(arc, 0.3, z, 0.8, p, held_events=True, stm=True,
+                                          rtol=1e-10, atol=1e-10, tangent_rtol=tol))
+                assert np.array_equal(t.z, plain.z)
+                assert isinstance(t, HeldPropagationSuccess) and t.tangent is not None and t.tangent.pieces >= 1
+                t_stm = t.stm
                 assert t_stm is not None
                 assert np.abs(t_stm - ref_stm).max() < bound * scale
             checked += 1
-            changed += bool(t["held_resets"])
+            changed += isinstance(t, HeldPropagationSuccess) and bool(t.held_resets)
     assert checked >= 20 and changed >= 5
 
 
@@ -411,8 +415,7 @@ def test_minimum_time_through_run_time_arcs(kernel_cache: "Path", taus: tuple[fl
         h = Homotopy(examples.two_link_arm_min_time(), cache_dir=kernel_cache, outline_above=0)
     assert h.kr.system.riding is not None
     r = h.solve([1, 1, 1, 1, 1.5, 1.0, 1.0, *taus], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and r.tries == 0
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and r.tries == 0
     assert r.solution.tf == pytest.approx(t_f, abs=2e-6)
 
 
@@ -445,10 +448,9 @@ def test_rule_r24_ends_at_the_stated_weight(kernel_cache: "Path", taus: tuple[fl
                  policy=SecondaryCost(), outline_above=0)
     h.weight_start = 10
     r = h.solve([1, 1, 1, 1, 1.5, 1.0, 1.0, *taus], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and r.diagnostics["rules"].get("R24") == 1
-    assert r.shooting is not None
+    assert isinstance(r, HomotopySuccess) and r.diagnostics.rules.get("R24") == 1
     assert r.shooting.params[len(h.problem.params)] == 0.01
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.solution.tf == pytest.approx(t_f, abs=2e-6)
 
 
@@ -467,8 +469,7 @@ def test_axes_with_exactly_tied_moves_solve(kernel_cache: "Path") -> None:
     with pytest.warns(UserWarning, match="not unique"):
         h = Homotopy(examples.two_axes_min_time(), cache_dir=kernel_cache)
     r = h.solve([1.0, 1.0, 1.0], ([-3] * 6, [3] * 6), (1.0, 20.0))
-    assert r.exact and r.tries == 0
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and r.tries == 0
     assert r.solution.tf == pytest.approx(32 ** (1 / 3), abs=1e-3) and r.solution.tf > 32 ** (1 / 3)
 
 
@@ -606,11 +607,11 @@ def test_the_arm_integrates_only_the_entries_of_phi_a_free_arc_can_hold(
     assert k.STM_IS_SPARSE and k.N_PHI == 21 * 6
     p = _arm_params(k)
     z0 = np.linspace(-0.4, 0.5, n)
-    dense = k.propagate(0.0, z0, 0.8, p, stm=True, sparse_stm=False, rtol=1e-11, atol=1e-11)
-    sparse = k.propagate(0.0, z0, 0.8, p, stm=True, rtol=1e-11, atol=1e-11)
-    sparse_stm, dense_stm = sparse["stm"], dense["stm"]
+    dense = expect_success(k.propagate(0.0, z0, 0.8, p, stm=True, sparse_stm=False, rtol=1e-11, atol=1e-11))
+    sparse = expect_success(k.propagate(0.0, z0, 0.8, p, stm=True, rtol=1e-11, atol=1e-11))
+    sparse_stm, dense_stm = sparse.stm, dense.stm
     assert sparse_stm is not None and dense_stm is not None
-    assert sparse["z"] == pytest.approx(dense["z"], abs=1e-9)
+    assert sparse.z == pytest.approx(dense.z, abs=1e-9)
     assert sparse_stm == pytest.approx(dense_stm, abs=1e-8)
     outside = np.ones(n * n, dtype=bool)
     outside[k.PHI_ENTRIES] = False
@@ -631,18 +632,18 @@ def test_a_penalty_that_comes_on_mid_flight_gets_the_whole_phi(kernel_cache: "Pa
     quiet = [0, 0, 0, 0, 0.1, 0.1, 0.1, 0.1]
     across = [0, 1, 0, 1, 0, 0, 0, 0]
     for z0, crosses in ((quiet, False), (across, True)):
-        dense = k.propagate(0.0, z0, 1.0, stm=True, sparse_stm=False, rtol=1e-11, atol=1e-11)
-        sparse = k.propagate(0.0, z0, 1.0, stm=True, rtol=1e-11, atol=1e-11)
-        assert len(dense["constraint_times"]) == int(crosses)
-        sparse_stm, dense_stm = sparse["stm"], dense["stm"]
+        dense = expect_success(k.propagate(0.0, z0, 1.0, stm=True, sparse_stm=False, rtol=1e-11, atol=1e-11))
+        sparse = expect_success(k.propagate(0.0, z0, 1.0, stm=True, rtol=1e-11, atol=1e-11))
+        assert len(dense.constraint_times) == int(crosses)
+        sparse_stm, dense_stm = sparse.stm, dense.stm
         assert sparse_stm is not None and dense_stm is not None
-        assert sparse["z"] == pytest.approx(dense["z"], abs=1e-12)
+        assert sparse.z == pytest.approx(dense.z, abs=1e-12)
         assert sparse_stm == pytest.approx(dense_stm, abs=1e-12)
         outside = np.ones(64, dtype=bool)
         outside[k.PHI_ENTRIES] = False
         assert np.abs(dense_stm.reshape(-1)[outside]).max() > 0.0 if crosses else True
     # Starting on the penalty, and integrating sensitivities to the parameters, are dense too.
-    on = k.propagate(0.0, [2, 0, 0, 0, 0, 0, 0, 0], 0.5, stm=True, rtol=1e-11, atol=1e-11)["stm"]
+    on = expect_success(k.propagate(0.0, [2, 0, 0, 0, 0, 0, 0, 0], 0.5, stm=True, rtol=1e-11, atol=1e-11)).stm
     assert on is not None
     assert np.abs(on.reshape(-1)[outside]).max() > 0.0
 
@@ -687,7 +688,7 @@ def test_a_limit_broken_at_the_end_state_is_reported_at_once(kernel_cache: "Path
         path_constraints=[PathConstraint(x - ell, "x_max")])
     h = Homotopy(problem, cache_dir=kernel_cache)
     r = h.solve([0.5], ([-5], [5]))
-    assert not r.exact and "the final state violates x_max by 0.5" in r.message
+    assert not isinstance(r, HomotopySuccess) and "the final state violates x_max by 0.5" in r.message
     assert h.solve([1.5], ([-5], [5])).exact
 
 
@@ -700,11 +701,9 @@ def test_the_arm_solves_with_overlapping_limits(
     duration, qf = 1.0, np.array([1.0, -1.0, 0.8, 1.0, -0.8, 1.0])
     limits = [18.8, 66.5, 20.4, 2.0, 0.2, 0.01]
     r = h.solve([duration, *np.zeros(6), *qf, *limits], ([-50] * 18, [50] * 18))
-    assert r.exact and any(kind == "enter" for kind, _ in r.arcs)
-    assert r.shooting is not None
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess) and any(kind == "enter" for kind, _ in r.arcs)
     tr = r.shooting.trajectory(r.solution.v, n_points=2001)
-    assert np.max(tr["g"]) < 1e-7
+    assert np.max(tr.g) < 1e-7
     assert r.objective > 360 * qf @ qf / duration ** 5
 
 

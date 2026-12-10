@@ -72,7 +72,7 @@ def test_a_failed_step_takes_the_first_rule_that_answers() -> None:
     assert p.first(_ctx(h)) == 0.05                       # halving
     located = p.first(_ctx(h, located=0.3))
     assert located is not None and np.isclose(located, 0.03)  # R16: the birth's fraction
-    assert h.diagnostics.as_dict()["rules"].get("R16") == 1
+    assert h.diagnostics.summary().rules.get("R16") == 1
 
 
 def test_a_rule_of_ones_own_slots_into_a_hook() -> None:

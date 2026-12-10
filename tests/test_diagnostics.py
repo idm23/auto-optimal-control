@@ -11,9 +11,9 @@ from numpy.typing import ArrayLike, NDArray
 from auto_optimal_control import examples
 from auto_optimal_control.build import Kernels
 from auto_optimal_control.diagnostics import Diagnostics, load_snapshot, replay
-from auto_optimal_control.homotopy import Homotopy
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
-from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution
+from auto_optimal_control.shooting import ArcTrajectory, MultiArcShooting, ShootingSolution, Tolerances
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -58,16 +58,16 @@ def axis(kernel_cache: "Path", tmp_path_factory: "TempPathFactory") -> "tuple[Ho
 
 def test_a_solve_reports_what_it_ran_into(axis: "tuple[Homotopy, HomotopyResult]") -> None:
     _, r = axis
-    assert r.exact
+    assert isinstance(r, HomotopySuccess)
     d = r.diagnostics
-    assert set(d) == {"evaluations", "steps", "rejected", "rules", "oracles", "snapshots", "routes"}
-    assert d["steps"].get("converged", 0) > 0
-    assert set(d["evaluations"]) <= CLASSES
+    assert set(d.record()) == {"evaluations", "steps", "rejected", "rules", "oracles", "snapshots", "routes"}
+    assert d.steps.get("converged", 0) > 0
+    assert set(d.evaluations) <= CLASSES
 
 
 def test_a_snapshot_rebuilds_its_step(axis: "tuple[Homotopy, HomotopyResult]") -> None:
     h, r = axis
-    paths = r.diagnostics["snapshots"]
+    paths = r.diagnostics.snapshots
     assert paths
     for path in paths:
         snap = load_snapshot(path)
@@ -191,6 +191,18 @@ def test_split_fraction_is_the_secant_root(monkeypatch: pytest.MonkeyPatch) -> N
     start[0] = (1, t, np.full(11, 2.0), 0.0, 5.0)
     end[0] = (1, t, np.full(11, 2.0), 0.1, 5.0)
     assert h._split_fraction(before, _V, after, _V) is None
+
+
+def _sampled(
+    t: NDArray[np.float64], z: NDArray[np.float64], arc: NDArray[np.int64] | None = None,
+    active: NDArray[np.bool_] | None = None, u: NDArray[np.float64] | None = None,
+) -> ArcTrajectory:
+    """A stub trajectory with the samples a rule reads (the rest empty)."""
+    n = len(t)
+    return ArcTrajectory(t=t, z=z, u=np.zeros((n, 0)) if u is None else u, g=np.zeros((n, 0)),
+                         arc=np.full(n, -1) if arc is None else arc,
+                         active=np.zeros((n, 0), bool) if active is None else active,
+                         singular=np.full(n, -1), held=np.zeros((n, 0), int), junctions=np.zeros(0))
 
 
 def _stub_structure(
@@ -361,9 +373,9 @@ def _two_rising_arcs(
     monkeypatch.setattr(shoot, "kernels", types.SimpleNamespace(
         N_CONSTRAINTS=2, arc_constraints=lambda aid: (0, 1),
         boundary_multiplier=lambda aid, t_, z, p: np.array([mu0(t_), mu1(t_)])), raising=False)
-    monkeypatch.setattr(shoot, "trajectory", lambda v, n: {
-        "t": t, "z": t, "arc": np.full(len(t), 2),
-        "active": np.stack([(t >= 0.1) & (t <= 0.9), (t >= 0.2) & (t <= 0.8)], axis=1)})
+    monkeypatch.setattr(shoot, "trajectory", lambda v, n: _sampled(
+        t, t, arc=np.full(len(t), 2),
+        active=np.stack([(t >= 0.1) & (t <= 0.9), (t >= 0.2) & (t <= 0.8)], axis=1)))
     return h, shoot, values
 
 
@@ -536,8 +548,8 @@ def test_a_convex_order2_touch_becomes_an_arc_under_r35(monkeypatch: "MonkeyPatc
         h.touch_curvature = True
         monkeypatch.setattr(shoot, "kernels", None, raising=False)
         monkeypatch.setattr(shoot, "params", None, raising=False)
-        monkeypatch.setattr(shoot, "trajectory", lambda v, n_points=801: {
-            "t": t, "z": t[:, None], "u": np.zeros((len(t), 1))})
+        monkeypatch.setattr(shoot, "trajectory", lambda v, n_points=801: _sampled(
+            t, t[:, None], u=np.zeros((len(t), 1))))
 
         class Objects:                     # g_c' = curv_c (t - t_touch)
             def __init__(self, k: None, p: None) -> None:
@@ -597,9 +609,8 @@ def test_an_order2_arc_whose_multiplier_rises_is_split_only_under_r36(monkeypatc
         N_CONSTRAINTS=1, arc_constraints=lambda aid: (0,),
         boundary_multiplier=lambda aid, t_, z, p: mu(t_),
         boundary_multiplier_rate_batch=lambda aid, duration, z_mat, p: dmu(duration)), raising=False)
-    monkeypatch.setattr(shoot, "trajectory", lambda v, n: {
-        "t": t, "z": t, "arc": np.zeros(len(t), int),
-        "active": ((t >= 0.2) & (t <= 0.9))[:, None]})
+    monkeypatch.setattr(shoot, "trajectory", lambda v, n: _sampled(
+        t, t, arc=np.zeros(len(t), int), active=((t >= 0.2) & (t <= 0.9))[:, None]))
     h.order2_rise = False
     assert h._split_rising(shoot, _V) is None
     h.order2_rise = True
@@ -673,7 +684,7 @@ def test_junctions_crossed_below_the_integration_tolerance_coincide_without_r38(
     values = [(0.5, 0.8, None), (0.5 - 7.7e-17, 0.8, None)]
     h, shoot = _stub_structure(monkeypatch, arcs, values, [2, 2], duration=1.0)
     shoot.event_times = lambda v: [values[0][0], values[1][0]]
-    h.options = {"rtol": 1e-12, "atol": 1e-12}
+    h.options = Tolerances(rtol=1e-12, atol=1e-12)
     h.coincident_junctions, h.coincide_tol = False, 1e-8
     assert h._coincide() == 1e-12
     assert MultiArcShooting.in_order(shoot, _V, tol=h._coincide())
@@ -742,9 +753,8 @@ def test_r36_seeds_stay_finite_where_a_junction_is_sampled_twice(monkeypatch: py
         N_CONSTRAINTS=1, arc_constraints=lambda aid: (0,),
         boundary_multiplier=lambda aid, t_, z, p: mu(t_),
         boundary_multiplier_rate_batch=lambda aid, duration, z_mat, p: dmu(duration)), raising=False)
-    monkeypatch.setattr(shoot, "trajectory", lambda v, n: {
-        "t": t, "z": t, "arc": np.zeros(len(t), int),
-        "active": ((t >= 0.2) & (t <= 0.9))[:, None]})
+    monkeypatch.setattr(shoot, "trajectory", lambda v, n: _sampled(
+        t, t, arc=np.zeros(len(t), int), active=((t >= 0.2) & (t <= 0.9))[:, None]))
     out = h._split_rising(shoot, _V)
     assert out
     for _, vals in out:

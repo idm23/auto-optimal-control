@@ -7,7 +7,9 @@ are their signatures and results, for the type checker. Every function takes
 ``system.params``.
 """
 
-from typing import NotRequired, Protocol, TypedDict
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Protocol, TypeAlias, overload
 
 import numpy as np
 from fast_numerical_integration.integrators import EventFunction, OdeSystem
@@ -17,7 +19,8 @@ from numpy.typing import ArrayLike, NDArray
 Floats = NDArray[np.float64]
 
 
-class ResidualJacobian(TypedDict):
+@dataclass(frozen=True, eq=False)
+class ResidualJacobian:
     """``residual_jacobian``: the boundary residual's derivatives in each argument."""
 
     z0: Floats
@@ -27,25 +30,49 @@ class ResidualJacobian(TypedDict):
     p: Floats
 
 
-class Propagation(TypedDict):
+class PropagationFailureReason(IntEnum):
+    """Why a propagation stopped early (the kernels' negative status codes)."""
+
+    #: The step size fell below the spacing between floating-point numbers (FNI's).
+    STEP_TOO_SMALL = -1
+    #: More switches than ``max_switches``.
+    TOO_MANY_SWITCHES = -2
+    #: The state transition matrix could not jump at a switch (a tangential crossing).
+    JUMP_FAILED = -3
+    #: A path constraint the arc may not cross was violated (``STATUS_VIOLATED``).
+    CONSTRAINT_VIOLATED = -4
+
+
+@dataclass(frozen=True, eq=False)
+class PropagationSuccess:
     """One arc's propagation (``propagate``, ``propagate_boundary``, ``propagate_singular``
-    and the closed-form free arcs): the end ``t, z``, ``stm = dz/dz0`` and the running
-    ``cost`` when asked for, ``dz_dt1`` (the flow at the end), the evaluations and the
-    status (0 on success), and the parameter sensitivities ``dz_dp`` when asked for."""
+    and the closed-form free arcs): the end ``t, z``; ``stm = dz/dz0``, the running
+    ``cost`` and the parameter sensitivities ``dz_dp``, each when asked for (None
+    otherwise); ``dz_dt1`` (the flow at the end) and the evaluations."""
 
     t: float
     z: Floats
     stm: Floats | None
     cost: float | None
+    dz_dp: Floats | None
     dz_dt1: Floats
     nfev: int
-    status: int
-    dz_dp: Floats | None
 
 
-class FreePropagation(Propagation):
-    """``propagate``: :class:`Propagation` with the switches and constraint crossings on
-    the way, and the free arc's mode flags at both ends."""
+@dataclass(frozen=True, eq=False)
+class PropagationFailure:
+    """A propagation that stopped early: why, and where (``t, z``)."""
+
+    reason: PropagationFailureReason
+    t: float
+    z: Floats
+    nfev: int
+
+
+@dataclass(frozen=True, eq=False)
+class SwitchLog:
+    """The switches and constraint crossings on a free arc, in order, and its mode flags
+    at both ends."""
 
     switch_times: Floats
     switch_index: NDArray[np.intp]
@@ -55,19 +82,43 @@ class FreePropagation(Propagation):
     arc: NDArray[np.intc]
 
 
-class HeldPropagation(Propagation):
-    """``propagate_boundary`` and ``propagate_singular``: :class:`Propagation` with the
-    held set's restarts (None on a singular arc) and the tangent integrator's work."""
-
-    held_resets: int | None
-    tangent_pieces: NotRequired[int | None]
-    tangent_jacs: NotRequired[int | None]
+@dataclass(frozen=True, eq=False)
+class FreePropagationSuccess(PropagationSuccess, SwitchLog):
+    """``propagate``: a :class:`PropagationSuccess` with the switches on the way."""
 
 
+@dataclass(frozen=True, eq=False)
+class FreePropagationFailure(PropagationFailure, SwitchLog):
+    """``propagate`` stopped early, with the switches before it stopped."""
 
-class BatchPropagation(TypedDict):
-    """``propagate_batch``: :class:`FreePropagation` per row, events padded with NaN and
-    -1 (``n_switches`` and ``n_crossings`` of them valid)."""
+
+@dataclass(frozen=True)
+class TangentWork:
+    """The decoupled tangent integrator's work on a held arc."""
+
+    pieces: int
+    jacobians: int
+
+
+@dataclass(frozen=True, eq=False)
+class HeldPropagationSuccess(PropagationSuccess):
+    """``propagate_boundary`` on a held set: a :class:`PropagationSuccess` with the held
+    set's restarts and, with the decoupled tangent integrator, its work."""
+
+    held_resets: int
+    tangent: TangentWork | None
+
+
+PropagationResult: TypeAlias = PropagationSuccess | PropagationFailure
+FreePropagationResult: TypeAlias = FreePropagationSuccess | FreePropagationFailure
+
+
+@dataclass(frozen=True, eq=False)
+class BatchPropagation:
+    """``propagate_batch``: :class:`FreePropagationSuccess` per row, events padded with
+    NaN and -1 (``n_switches`` and ``n_crossings`` of them valid), and each row's
+    ``status`` (0, or a :class:`PropagationFailureReason`). ``stm``, ``dz_dp`` and
+    ``cost`` are None unless asked for."""
 
     t: Floats
     z: Floats
@@ -84,6 +135,11 @@ class BatchPropagation(TypedDict):
     arc: NDArray[np.intc]
     nfev: NDArray[np.intp]
     status: NDArray[np.intc]
+
+    @property
+    def succeeded(self) -> NDArray[np.bool_]:
+        """Which rows reached their end."""
+        return self.status == 0
 
 
 class DynamicsType(Protocol):
@@ -118,3 +174,14 @@ class ArcEventType(Protocol):
         self, c: int, params: ArrayLike | None = None, arc: ArrayLike | None = None, terminal: bool = False,
         direction: float = 0.0,
     ) -> EventFunction: ...
+
+
+@overload
+def expect_success(r: FreePropagationResult) -> FreePropagationSuccess: ...
+@overload
+def expect_success(r: PropagationResult) -> PropagationSuccess: ...
+def expect_success(r: PropagationResult) -> PropagationSuccess:
+    """``r``, which must have succeeded: raises RuntimeError with the reason if it failed."""
+    if isinstance(r, PropagationFailure):
+        raise RuntimeError(f"propagation failed at t = {r.t}: {r.reason.name}")
+    return r

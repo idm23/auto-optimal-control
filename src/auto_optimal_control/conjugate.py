@@ -29,23 +29,22 @@ differentiation of the flow), with the exact STM in place of the dual numbers.
 
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root_scalar
 
-from auto_optimal_control.shooting import IntegrationOptions
+from auto_optimal_control.kernel_types import FreePropagationResult, PropagationFailure
 
 if TYPE_CHECKING:
     from auto_optimal_control.shooting import SingleShooting
 
 
-@dataclass
-class ConjugateReport:
-    """What :func:`conjugate_times` found.
+@dataclass(frozen=True, eq=False)
+class ConjugateTimes:
+    """What :func:`conjugate_times` found where the test applies.
 
-    ``applies`` says whether the test applies to this extremal (``reason`` says why not).
     ``times`` are the conjugate times found in ``(t_0, t_f]``, each to 1e-12 (Brent's
     method on ``det X`` between the grid times that bracket it); ``det`` samples
     ``det X(t)``, normalized by the product of its columns' norms, on the grid ``t``.
@@ -53,25 +52,31 @@ class ConjugateReport:
     extremal is not a local minimum.
     """
 
-    applies: bool
-    reason: str = ""
-    times: tuple[float, ...] = ()
-    t: NDArray[np.float64] | None = None
-    det: NDArray[np.float64] | None = None
-    fixed_final_state: bool = False
+    times: tuple[float, ...]
+    t: NDArray[np.float64]
+    det: NDArray[np.float64]
+    fixed_final_state: bool
 
     @property
     def inside(self) -> tuple[float, ...]:
         """The conjugate times strictly inside ``(t_0, t_f)``."""
-        if not self.applies or self.t is None:
-            return ()
         tf = self.t[-1]
         return tuple(s for s in self.times if s < tf - 1e-9 * max(1.0, abs(tf)))
 
     @property
     def local_minimum_refuted(self) -> bool:
         """True when a conjugate time inside ``(t_0, t_f)`` refutes a local minimum."""
-        return bool(self.applies and self.fixed_final_state and self.inside)
+        return bool(self.fixed_final_state and self.inside)
+
+
+@dataclass(frozen=True)
+class ConjugateNotApplicable:
+    """:func:`conjugate_times` could not run the test on this extremal, and why."""
+
+    reason: str
+
+
+ConjugateReport: TypeAlias = ConjugateTimes | ConjugateNotApplicable
 
 
 def _normalized_det(x: NDArray[np.float64]) -> float:
@@ -86,16 +91,16 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     ``shooting`` is a :class:`~auto_optimal_control.shooting.SingleShooting` with a fixed
     final time and a free arc only (no switching functions: a bang-bang extremal's
     second-order conditions are on its switching times, not on Jacobi fields). ``n`` is
-    the number of grid steps. Returns a :class:`ConjugateReport`.
+    the number of grid steps. Returns :class:`ConjugateTimes`, or :class:`ConjugateNotApplicable` with the reason.
     """
     k = shooting.kernels
     if k.FREE_FINAL_TIME:
-        return ConjugateReport(False, "free final time: the test needs the H = const "
+        return ConjugateNotApplicable("free final time: the test needs the H = const "
                                       "reduction (not implemented)")
     if getattr(shooting, "arcs", ()):
-        return ConjugateReport(False, "a multi-arc extremal (constrained or singular arcs)")
+        return ConjugateNotApplicable("a multi-arc extremal (constrained or singular arcs)")
     if k.system.switching_functions:
-        return ConjugateReport(False, "bang-bang controls: second-order conditions are on "
+        return ConjugateNotApplicable("bang-bang controls: second-order conditions are on "
                                       "the switching times")
     x0, lam0, _nu, tf = shooting.unpack(v)
     nx = k.N_STATES
@@ -108,16 +113,21 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     grid = np.linspace(t0, tf, n + 1)
     z = np.concatenate([x0, lam0])
     phi = np.eye(2 * nx)
-    opts = IntegrationOptions(**shooting.options)
-    opts.pop("terminate", None)
+    o, sw = shooting.options, shooting.switches
+
+    def propagate(ta: float, za: NDArray[np.float64], tb: float) -> FreePropagationResult:
+        # The shooting's integration, carried past a violation (no terminate).
+        return k.propagate(ta, za, tb, shooting.params, stm=True, method=o.method, rtol=o.rtol,
+                           atol=o.atol, max_switches=sw.max_switches, n_interior=sw.n_interior,
+                           constraint_events=sw.constraint_events)
+
     dets, starts = [0.0], [(z, phi)]
     for a, b in pairwise(grid):
-        r = k.propagate(a, z, b, shooting.params, stm=True, **opts)
-        if r["status"] != 0:
-            return ConjugateReport(False, f"propagation failed at t = {a} (status "
-                                          f"{r['status']})")
-        z = r["z"]
-        phi = np.asarray(r["stm"]) @ phi
+        r = propagate(a, z, b)
+        if isinstance(r, PropagationFailure):
+            return ConjugateNotApplicable(f"propagation failed at t = {a} (status {int(r.reason)})")
+        z = r.z
+        phi = np.asarray(r.stm) @ phi
         dets.append(_normalized_det((phi @ y0)[:nx]))
         starts.append((z, phi))
     dets = np.array(dets)
@@ -127,14 +137,19 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
         za, pa = starts[j - 1]
         if s <= grid[j - 1]:
             return dets[j - 1]
-        r = k.propagate(grid[j - 1], za, s, shooting.params, stm=True, **opts)
-        return _normalized_det((np.asarray(r["stm"]) @ pa @ y0)[:nx])
+        r = propagate(grid[j - 1], za, s)
+        if isinstance(r, PropagationFailure):
+            raise RuntimeError(f"propagation failed at t = {s} (status {int(r.reason)})")
+        return _normalized_det((np.asarray(r.stm) @ pa @ y0)[:nx])
 
     times = []
     for j in range(2, n + 1):      # (t_0, t_f]: the first point is 0 by construction
         if dets[j - 1] * dets[j] < 0:
-            root = root_scalar(lambda s, j=j: det_at(s, j), bracket=(grid[j - 1], grid[j]), method="brentq",
-                               xtol=1e-12)
+            try:
+                root = root_scalar(lambda s, j=j: det_at(s, j), bracket=(grid[j - 1], grid[j]), method="brentq",
+                                   xtol=1e-12)
+            except RuntimeError as exc:
+                return ConjugateNotApplicable(str(exc))
             times.append(float(root.root))
         elif dets[j] == 0:
             times.append(float(grid[j]))
@@ -143,7 +158,7 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     times = [s for s in times if s < tf - 1e-9 * max(1.0, abs(tf))] + \
         [s for s in times if s >= tf - 1e-9 * max(1.0, abs(tf))]
     fixed_final = _final_state_fixed(shooting)
-    return ConjugateReport(True, "", tuple(times), grid, dets, fixed_final)
+    return ConjugateTimes(tuple(times), grid, dets, fixed_final)
 
 
 def _final_state_fixed(shooting: "SingleShooting") -> bool:

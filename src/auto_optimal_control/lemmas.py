@@ -23,6 +23,7 @@ how many of its conclusions fail there.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -122,20 +123,32 @@ class LimitObjects:
         return float(a @ u + d), interior
 
 
+@dataclass
+class LemmaFailures:
+    """Per lemma, how many of its conclusions fail on a solution (see :func:`check`)."""
+
+    #: Lemma H: mu >= 0 and does not rise on an arc.
+    h: int = 0
+    #: Lemma I: the margin is >= 0 on an arc.
+    i: int = 0
+    #: Lemma J: the free law's rate vanishes at each entry (before) and exit (after).
+    j: int = 0
+    #: Lemma E: mu = alpha * free rate on an arc where the free law is interior.
+    e: int = 0
+
+    def failed(self) -> tuple[str, ...]:
+        """The lemmas with a failing conclusion, by letter."""
+        return tuple(name for name, n in (("H", self.h), ("I", self.i), ("J", self.j), ("E", self.e)) if n)
+
+
 def check(
     shoot: "MultiArcShooting | SingleShooting", v: NDArray[np.float64], n_points: int = 401,
-) -> dict[str, int]:
+) -> LemmaFailures:
     """Lemma oracles on a solution of ``shoot`` (none on a ``SingleShooting``): per lemma, how
-    many of its conclusions fail. Only single-limit order-1 arcs are checked.
-
-    - ``"H"``: mu >= 0 and does not rise on an arc;
-    - ``"I"``: the margin is >= 0 on an arc;
-    - ``"J"``: the free law's rate vanishes at each entry (before) and exit (after);
-    - ``"E"``: mu = alpha * free rate on an arc where the free law is interior.
-    """
+    many of its conclusions fail. Only single-limit order-1 arcs are checked."""
     from auto_optimal_control.shooting import MultiArcShooting
 
-    out = {"H": 0, "I": 0, "J": 0, "E": 0}
+    out = LemmaFailures()
     if not isinstance(shoot, MultiArcShooting) or not shoot.arcs:
         return out
     try:
@@ -145,9 +158,9 @@ def check(
     k, p = shoot.kernels, shoot.params
     d = shoot.diagnostics(v)
     order1 = [q == 1 for kind, _, q in shoot.arcs if kind == "boundary"]
-    for o, (lo, hi), rise in zip(order1, d["boundary_mu"], d["boundary_mu_rise"], strict=True):
+    for o, (lo, hi), rise in zip(order1, d.boundary_mu, d.boundary_mu_rise, strict=True):
         if o and (lo < -1e-7 * max(1.0, abs(hi)) or rise > 1e-6 * max(1.0, abs(hi))):
-            out["H"] += 1
+            out.h += 1
     _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
     span = max(segs[-1][3] - shoot.t0, 1e-12)
     for j, (kind, aid, ta, tb, za, _flags, r) in enumerate(segs):
@@ -157,13 +170,13 @@ def check(
         scale = max(1.0, np.abs(obj.rate_parts(c, ta, za)[0]).sum())
         # J: tangential at the junctions with free arcs.
         if j > 0 and segs[j - 1][0] is None:
-            zb = segs[j - 1][6]["z"]
+            zb = segs[j - 1][6].z
             if abs(obj.free_rate(c, ta, zb)[0]) > 1e-5 * scale:
-                out["J"] += 1
+                out.j += 1
         if j + 1 < len(segs) and segs[j + 1][0] is None:
-            ze = r["z"]
+            ze = r.z
             if abs(obj.free_rate(c, tb, ze)[0]) > 1e-5 * scale:
-                out["J"] += 1
+                out.j += 1
         # I and E along the arc.
         m = max(int(n_points * (tb - ta) / span), 5)
         z = np.asarray(za, dtype=float)[:2 * obj.n]
@@ -171,8 +184,9 @@ def check(
         t_prev, bad_i, bad_e = ta, False, False
         for t in times[1:-1]:
             try:
-                z = np.asarray(k.propagate_boundary(c, t_prev, z, t, p, **shoot.integrator)["z"],
-                               dtype=float)[:2 * obj.n]
+                o = shoot.options
+                z = np.asarray(k.propagate_boundary(c, t_prev, z, t, p, method=o.method, rtol=o.rtol,
+                                                    atol=o.atol).z, dtype=float)[:2 * obj.n]
             except RuntimeError:
                 break
             t_prev = t
@@ -184,6 +198,6 @@ def check(
                 expect = obj.alpha(c, t, z) * rate
                 if abs(mu - expect) > 1e-6 * max(1.0, abs(mu), abs(expect)):
                     bad_e = True
-        out["I"] += bad_i
-        out["E"] += bad_e
+        out.i += bad_i
+        out.e += bad_e
     return out

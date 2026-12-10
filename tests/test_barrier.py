@@ -8,7 +8,7 @@ import pytest
 import sympy as sp
 
 from auto_optimal_control import examples
-from auto_optimal_control.homotopy import BAR, Homotopy, barrier, exact, regularize
+from auto_optimal_control.homotopy import BAR, Homotopy, HomotopySuccess, barrier, exact, regularize
 from auto_optimal_control.pontryagin import BARRIER_POWER, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
 
@@ -58,7 +58,7 @@ def test_the_barrier_route_finds_bryson_denhams_structure(kernel_cache: "Path", 
     h = Homotopy(examples.bryson_denham(), cache_dir=kernel_cache)
     h.barrier_route = True
     r = h.solve([ell, 0.0], ([-10, -10], [10, 10]))
-    assert r.exact and r.message.endswith("(barrier)"), r.message
+    assert isinstance(r, HomotopySuccess) and r.message.endswith("(barrier)"), r.message
     assert r.arcs == ((kind, "x_max"),)
     if kind == "boundary":
         assert abs(r.objective - bryson_denham_cost(ell)) < 1e-9
@@ -77,8 +77,8 @@ def test_the_barrier_route_finds_the_s_curve(
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
     h.barrier_route = True
     r = h.solve([j, accel, vmax, dist], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
-    assert r.exact and r.message.endswith("(barrier)"), r.message
+    assert isinstance(r, HomotopySuccess) and r.message.endswith("(barrier)"), r.message
     tf, _, _ = examples.jerk_limited_min_time(j, accel, vmax, dist)
-    assert r.solution is not None
+    assert isinstance(r, HomotopySuccess), r.message
     assert r.solution.tf == pytest.approx(tf, abs=1e-9)
     assert tuple(name for _, name in r.arcs) == arcs
