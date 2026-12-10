@@ -134,6 +134,7 @@ from auto_optimal_control.shooting import (
     NamedEntry,
     RootBudget,
     Sampler,
+    Shooting,
     ShootingError,
     SingleShooting,
     Tolerances,
@@ -359,7 +360,7 @@ Speculated = tuple[
 
 
 #: Either kind of shooting, kept through a method that copies one.
-ShootingT = TypeVar("ShootingT", bound=SingleShooting)
+ShootingT = TypeVar("ShootingT", bound=Shooting)
 
 
 def _arc_id(aid: int | None) -> int:

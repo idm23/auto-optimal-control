@@ -38,7 +38,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.build import running_cost
 from auto_optimal_control.homotopy import OFF
-from auto_optimal_control.kernel_types import PropagationFailure, PropagationSuccess
+from auto_optimal_control.kernel_types import ArcFailure, ArcPropagation
 from auto_optimal_control.shooting import MultiArcShooting, Segment, ShootingError, Tolerances
 
 if TYPE_CHECKING:
@@ -350,7 +350,7 @@ class ExtremalGenerator:
                 try:
                     r = k.propagate_boundary(aid, t_prev, z, tg, p,
                                              rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
-                    z_next = r.z if isinstance(r, PropagationSuccess) else None
+                    z_next = r.z if isinstance(r, ArcPropagation) else None
                 except RuntimeError:
                     z_next = None
                 m = mu_at(tg, z_next) if z_next is not None else np.nan
@@ -369,7 +369,7 @@ class ExtremalGenerator:
                             rm = k.propagate_boundary(aid, t_prev, z, mid, p,
                                                       rtol=self.options.rtol, atol=self.options.atol,
                                                       max_nfev=self.max_nfev)
-                            ok = isinstance(rm, PropagationSuccess) and np.isfinite(mu_at(mid, rm.z))
+                            ok = isinstance(rm, ArcPropagation) and np.isfinite(mu_at(mid, rm.z))
                         except RuntimeError:
                             ok = False
                         if ok:
@@ -581,7 +581,7 @@ class ExtremalGenerator:
             assert aid is not None, "a boundary segment names its arc"
             r = k.propagate_boundary(aid, ta, za, t, p,
                                      rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             raise ShootingError(f"propagation failed with status {int(r.reason)}")
         return r.z
 
@@ -1144,7 +1144,7 @@ class ExtremalGenerator:
             h = 1e-4
             r = k.propagate(t, z, t - h, p, constraint_events=False,
                             rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
-            if isinstance(r, PropagationFailure) or k.constraint(t - h, r.z, p)[c] >= 0:
+            if isinstance(r, ArcFailure) or k.constraint(t - h, r.z, p)[c] >= 0:
                 raise RejectedError("anchor not reached from inside") from None
             return z
         if not curvature < 0:
@@ -1169,7 +1169,7 @@ class ExtremalGenerator:
             e = self._entry_rows(c, self.t0, z)
             r = k.propagate(t_a, z, self.t0, p, stm=jac, constraint_events=False,
                             rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
-            if isinstance(r, PropagationFailure):
+            if isinstance(r, ArcFailure):
                 raise ShootingError(f"propagation failed with status {int(r.reason)}")
             res = np.r_[e, r.z[idx] - target]
             if not jac:
@@ -1256,7 +1256,7 @@ class ExtremalGenerator:
                         rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
         rb = k.propagate(t_a - eps, r.z, self.t0, p, constraint_events=False,
                          rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
-        if isinstance(rb, PropagationFailure):
+        if isinstance(rb, ArcFailure):
             raise RejectedError("propagation failed", f"status {int(rb.reason)}")
         ts = np.linspace(self.t0, t_a - eps, 400)
         tr = k.trajectory(self.t0, rb.z, t_a - eps, p, t_eval=ts, constraint_events=False,

@@ -41,15 +41,16 @@ from numpy.typing import ArrayLike, NDArray
 from auto_optimal_control.codegen import c_identifier, generate_c
 from auto_optimal_control.expressions import substitute
 from auto_optimal_control.kernel_types import (
+    AnyPropagation,
     ArcDynamicsType,
     ArcEventType,
+    ArcFailure,
     BatchPropagation,
     DynamicsType,
     EventType,
     Floats,
     FreePropagationResult,
     HeldDynamicsType,
-    PropagationFailure,
     PropagationResult,
     ResidualJacobian,
 )
@@ -309,12 +310,12 @@ class Trajectory:
     status: int
 
 
-def running_cost(records: Iterable[PropagationResult]) -> float:
+def running_cost(records: Iterable[AnyPropagation]) -> float:
     """The running cost summed over propagations made with ``cost=True``. Raises
     ValueError on a failed propagation, which has none."""
     total = 0.0
     for r in records:
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             raise ValueError(f"a failed propagation carries no running cost ({r.reason.name})")
         cost = r.cost
         if cost is None:

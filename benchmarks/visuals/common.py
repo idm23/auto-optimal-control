@@ -1,6 +1,5 @@
 """Shared pieces of the benchmark animations: palette, recording, writing."""
 
-import functools
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,34 +29,16 @@ Recorded: TypeAlias = dict[str, NDArray[np.float64]]
 Evaluation: TypeAlias = tuple[NDArray[np.float64], float]
 
 
-class RecordingShooting(SingleShooting):
-    """A :class:`SingleShooting` that keeps every point the root finder evaluates."""
+def recording(shoot: SingleShooting | MultiArcShooting) -> list[Evaluation]:
+    """Keep every point the root finder evaluates on ``shoot`` from now on: the list,
+    appended to as the solve goes (a shooting's ``observer``)."""
+    evaluations: list[Evaluation] = []
 
-    @functools.cached_property
-    def evaluations(self) -> list[Evaluation]:
-        return []
+    def note(v: NDArray[np.float64], res: NDArray[np.float64]) -> None:
+        evaluations.append((v.copy(), float(np.linalg.norm(res))))
 
-    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        res, jac = super().residual_jacobian(v)
-        self.evaluations.append((np.array(v, dtype=float), float(np.linalg.norm(res))))
-        return res, jac
-
-    __call__ = residual_jacobian
-
-
-class RecordingMultiArcShooting(MultiArcShooting):
-    """A :class:`MultiArcShooting` that keeps every point the root finder evaluates."""
-
-    @functools.cached_property
-    def evaluations(self) -> list[Evaluation]:
-        return []
-
-    def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        res, jac = super().residual_jacobian(v)
-        self.evaluations.append((np.array(v, dtype=float), float(np.linalg.norm(res))))
-        return res, jac
-
-    __call__ = residual_jacobian
+    shoot.observer = note
+    return evaluations
 
 
 @dataclass

@@ -50,12 +50,13 @@ from visuals.common import (
     INK2,
     MUTED,
     ORANGE,
+    Evaluation,
     Frame,
     Problem,
     Recorded,
-    RecordingMultiArcShooting,
     header,
     load,
+    recording,
     save,
     style,
     write,
@@ -74,17 +75,17 @@ class _Parts:
     and the smoothing path, as ``(value, solution)``."""
 
     penalty: list[tuple[float, ShootingSolution]]
-    seed: tuple[RecordingMultiArcShooting, NDArray[np.float64]]
+    seed: tuple[MultiArcShooting, NDArray[np.float64]]
     eps: list[tuple[float, ShootingSolution]]
 
 
 def speed_limit_record(
     vmax: float, dist: float, umax: float, cache_dir: Path | None = None, eps_min: float = 1e-4,
-) -> tuple[RecordingMultiArcShooting, ShootingSolution, _Parts, Kernels]:
+) -> tuple[MultiArcShooting, list[Evaluation], ShootingSolution, _Parts, Kernels]:
     """Smoothed min time, penalty -> exact arcs -> eps down -> bang-bang exact arcs.
 
-    Returns ``(bang-bang shooting, its solution, eps path, smoothed kernels)``. The
-    multi-arc shootings record their evaluations (the animation draws them).
+    Returns ``(bang-bang shooting, its solver's evaluations, its solution, eps path,
+    smoothed kernels)``: the animation draws the evaluations.
     """
     ks = _kernels(examples.speed_limited_min_time(smoothed=True), cache_dir)
     kb = _kernels(examples.speed_limited_min_time(), cache_dir)
@@ -106,17 +107,17 @@ def speed_limit_record(
                                   solve_options=SolveOptions(tol=1e-9))
     rho, pen = path[-1]
     arcs = [("boundary", "v_max")]
-    shoot, v = RecordingMultiArcShooting.from_penalty(ks, [*base, 1.0, 0.0], arcs, pen,
-                                                      [*base, 1.0, rho])
+    shoot, v = MultiArcShooting.from_penalty(ks, [*base, 1.0, 0.0], arcs, pen, [*base, 1.0, rho])
     first = shoot.solve(v)
 
     def solve_at(eps: float, guess: NDArray[np.float64]) -> ShootingSolution:
-        return RecordingMultiArcShooting(ks, [*base, eps, 0.0], arcs).solve(guess)
+        return MultiArcShooting(ks, [*base, eps, 0.0], arcs).solve(guess)
 
     n = round(4 * np.log10(1 / eps_min)) + 1
     eps_path = [(1.0, first), *continuation(solve_at, 1.0, np.logspace(0, np.log10(eps_min), n)[1:], first.v)]
-    bang = RecordingMultiArcShooting(kb, base, arcs)
-    return bang, bang.solve(eps_path[-1][1].v), _Parts(penalty=path, seed=(shoot, v), eps=eps_path), ks
+    bang = MultiArcShooting(kb, base, arcs)
+    evaluations = recording(bang)
+    return bang, evaluations, bang.solve(eps_path[-1][1].v), _Parts(penalty=path, seed=(shoot, v), eps=eps_path), ks
 
 
 PROBLEM = Problem(
@@ -171,7 +172,7 @@ def _sample(
 
 
 def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
-    bang, sol, parts, ks = speed_limit_record(V, D, UMAX, cache_dir)
+    bang, evaluations, sol, parts, ks = speed_limit_record(V, D, UMAX, cache_dir)
     tt = np.linspace(0, 1, N_T)
     out: Recorded = {}
     # 1. Smoothed penalty continuation (eps = 1).
@@ -203,7 +204,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     zs, us, tfs = [], [], []
     res: list[float] = []
     seed = parts.eps[-1][1].v
-    for w, r in [(seed, float(np.linalg.norm(bang.residual(seed)))), *bang.evaluations]:
+    for w, r in [(seed, float(np.linalg.norm(bang.residual(seed)))), *evaluations]:
         try:
             z, u, tf, _ = _sample(bang, w, tt)
         except Exception:                    # times out of order, failed propagation
@@ -224,7 +225,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     out.update(ref_x=xr, ref_v=vr, ref_u=ur, ref_tf=np.asarray(tfr))
     if verbose:
         logger.info(f"{len(parts.penalty)} penalty solves, {len(epss)} smoothing steps to "
-                    f"eps = {epss[-1]:.0e}, bang-bang in {len(bang.evaluations)} evaluations: "
+                    f"eps = {epss[-1]:.0e}, bang-bang in {len(evaluations)} evaluations: "
                     f"t_f = {sol.tf:.15f} (closed form {D / V + V / UMAX})")
     return out
 

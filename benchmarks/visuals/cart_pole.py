@@ -47,8 +47,8 @@ from visuals.common import (
     Frame,
     Problem,
     Recorded,
-    RecordingShooting,
     load,
+    recording,
     save,
     style,
     write,
@@ -214,15 +214,15 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_random: int = 400, ve
     if not search_ok.any():
         raise RuntimeError(f"none of {n_random} random costate draws converged: use more")
     first = int(np.flatnonzero(search_ok)[0])
-    shoot = RecordingShooting(k, p)
+    shoot = SingleShooting(k, p)
     v0 = shoot.guess_multipliers(draws[first])
-    shoot.evaluations.clear()
+    evaluations = recording(shoot)
     shoot.solve(v0)
     polish_t: list[NDArray[np.float64]] = []
     polish_z: list[NDArray[np.float64]] = []
     polish_u: list[NDArray[np.float64]] = []
     polish_r: list[float] = []
-    for v, res in [(v0, np.nan), *shoot.evaluations]:
+    for v, res in [(v0, np.nan), *evaluations]:
         smp = _sample(k, np.concatenate([np.zeros(4), v[:4]]), p)
         if smp is None:
             continue
@@ -232,7 +232,7 @@ def record(cache_dir: Path | None = None, seed: int = 0, n_random: int = 400, ve
         polish_r.append(res)
     out["polish_t"], out["polish_z"] = polish_t[0], np.array(polish_z)
     out["polish_u"], out["polish_R"] = np.array(polish_u), np.array(polish_r)
-    say(f"draw {first + 1}: {len(shoot.evaluations)} evaluations to converge")
+    say(f"draw {first + 1}: {len(evaluations)} evaluations to converge")
     best = int(np.nanargmin(out["search_J"]))
     out["best_J"] = out["search_J"][best]
     say(f"search: {int(search_ok.sum())}/{n_random} converged, "

@@ -35,10 +35,10 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root_scalar
 
-from auto_optimal_control.kernel_types import FreePropagationResult, PropagationFailure
+from auto_optimal_control.kernel_types import ArcFailure, FreePropagationResult
 
 if TYPE_CHECKING:
-    from auto_optimal_control.shooting import SingleShooting
+    from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
 
 
 @dataclass(frozen=True, eq=False)
@@ -85,7 +85,9 @@ def _normalized_det(x: NDArray[np.float64]) -> float:
     return float(np.linalg.det(x / norms))
 
 
-def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int = 400) -> ConjugateReport:
+def conjugate_times(
+    shooting: "SingleShooting | MultiArcShooting", v: NDArray[np.float64], n: int = 400,
+) -> ConjugateReport:
     """The conjugate times of the extremal ``v`` of a single-arc ``shooting``.
 
     ``shooting`` is a :class:`~auto_optimal_control.shooting.SingleShooting` with a fixed
@@ -93,11 +95,12 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     second-order conditions are on its switching times, not on Jacobi fields). ``n`` is
     the number of grid steps. Returns :class:`ConjugateTimes`, or :class:`ConjugateNotApplicable` with the reason.
     """
+    from auto_optimal_control.shooting import MultiArcShooting
     k = shooting.kernels
     if k.FREE_FINAL_TIME:
         return ConjugateNotApplicable("free final time: the test needs the H = const "
                                       "reduction (not implemented)")
-    if getattr(shooting, "arcs", ()):
+    if isinstance(shooting, MultiArcShooting) and shooting.arcs:
         return ConjugateNotApplicable("a multi-arc extremal (constrained or singular arcs)")
     if k.system.switching_functions:
         return ConjugateNotApplicable("bang-bang controls: second-order conditions are on "
@@ -124,7 +127,7 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     dets, starts = [0.0], [(z, phi)]
     for a, b in pairwise(grid):
         r = propagate(a, z, b)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             return ConjugateNotApplicable(f"propagation failed at t = {a} (status {int(r.reason)})")
         z = r.z
         phi = np.asarray(r.stm) @ phi
@@ -138,7 +141,7 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
         if s <= grid[j - 1]:
             return dets[j - 1]
         r = propagate(grid[j - 1], za, s)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             raise RuntimeError(f"propagation failed at t = {s} (status {int(r.reason)})")
         return _normalized_det((np.asarray(r.stm) @ pa @ y0)[:nx])
 
@@ -161,7 +164,7 @@ def conjugate_times(shooting: "SingleShooting", v: NDArray[np.float64], n: int =
     return ConjugateTimes(tuple(times), grid, dets, fixed_final)
 
 
-def _final_state_fixed(shooting: "SingleShooting") -> bool:
+def _final_state_fixed(shooting: "SingleShooting | MultiArcShooting") -> bool:
     """Whether the terminal constraints fix every state (``final_state`` for all)."""
     problem = shooting.kernels.system.problem
     fixed = {s for s in problem.states

@@ -32,7 +32,7 @@ from numpy.typing import NDArray
 from problems import _kernels, examples
 
 from auto_optimal_control.build import running_cost
-from auto_optimal_control.shooting import SingleShooting, arc_values, parameter_continuation
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, arc_values, parameter_continuation
 from visuals.common import (
     BLUE,
     GRID,
@@ -42,9 +42,9 @@ from visuals.common import (
     Frame,
     Problem,
     Recorded,
-    RecordingMultiArcShooting,
     header,
     load,
+    recording,
     save,
     style,
     write,
@@ -120,14 +120,15 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
                pen_J=np.array(cost), pen_viol=np.array(viol))
 
     rho, sol = path[-1]
-    shoot, v0 = RecordingMultiArcShooting.from_penalty(
+    shoot, v0 = MultiArcShooting.from_penalty(
         k, [V, 0.0, UMAX], [("boundary", "v_max")], sol, [V, rho, UMAX])
+    evaluations = recording(shoot)
     ex = shoot.solve(v0)
     ze: list[NDArray[np.float64]] = []
     ue: list[NDArray[np.float64]] = []
     re: list[float] = []
     te: list[NDArray[np.float64]] = []
-    for w, res in [(v0, float(np.linalg.norm(shoot.residual(v0)))), *shoot.evaluations]:
+    for w, res in [(v0, float(np.linalg.norm(shoot.residual(v0)))), *evaluations]:
         tr = shoot.trajectory(w, n_points=800)
         ze.append(np.column_stack([np.interp(tt, tr.t, tr.z[:, i]) for i in range(4)]))
         ue.append(np.interp(tt, tr.t, tr.u[:, 0]))
@@ -142,7 +143,7 @@ def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
     out["ref_J"] = np.asarray(4 * V ** 2 / (3 * (3 * (V - 1) / (2 * V))))
     if verbose:
         logger.info(f"{len(path)} penalty solves to rho = {rho:.0e}; exact arcs in "
-                    f"{len(shoot.evaluations)} evaluations: J = {out['cost']:.13f} "
+                    f"{len(evaluations)} evaluations: J = {out['cost']:.13f} "
                     f"(closed form {j_exact:.13f})")
     return out
 
