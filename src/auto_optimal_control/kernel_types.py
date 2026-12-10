@@ -83,13 +83,41 @@ class SwitchLog:
 
 
 @dataclass(frozen=True, eq=False)
-class FreePropagationSuccess(PropagationSuccess, SwitchLog):
-    """``propagate``: a :class:`PropagationSuccess` with the switches on the way."""
+class FreePropagationSuccess:
+    """``propagate``: a :class:`PropagationSuccess`'s fields, and a :class:`SwitchLog`'s
+    (the switches on the way). The classes are separate; :data:`ArcPropagation` names
+    any success."""
+
+    t: float
+    z: Floats
+    stm: Floats | None
+    cost: float | None
+    dz_dp: Floats | None
+    dz_dt1: Floats
+    nfev: int
+    switch_times: Floats
+    switch_index: NDArray[np.intp]
+    constraint_times: Floats
+    constraint_index: NDArray[np.intp]
+    arc0: NDArray[np.intc]
+    arc: NDArray[np.intc]
 
 
 @dataclass(frozen=True, eq=False)
-class FreePropagationFailure(PropagationFailure, SwitchLog):
-    """``propagate`` stopped early, with the switches before it stopped."""
+class FreePropagationFailure:
+    """``propagate`` stopped early: a :class:`PropagationFailure`'s fields, and a
+    :class:`SwitchLog`'s (the switches before it stopped)."""
+
+    reason: PropagationFailureReason
+    t: float
+    z: Floats
+    nfev: int
+    switch_times: Floats
+    switch_index: NDArray[np.intp]
+    constraint_times: Floats
+    constraint_index: NDArray[np.intp]
+    arc0: NDArray[np.intc]
+    arc: NDArray[np.intc]
 
 
 @dataclass(frozen=True)
@@ -101,16 +129,30 @@ class TangentWork:
 
 
 @dataclass(frozen=True, eq=False)
-class HeldPropagationSuccess(PropagationSuccess):
-    """``propagate_boundary`` on a held set: a :class:`PropagationSuccess` with the held
-    set's restarts and, with the decoupled tangent integrator, its work."""
+class HeldPropagationSuccess:
+    """``propagate_boundary`` on a held set: a :class:`PropagationSuccess`'s fields, the
+    held set's restarts and, with the decoupled tangent integrator, its work."""
 
+    t: float
+    z: Floats
+    stm: Floats | None
+    cost: float | None
+    dz_dp: Floats | None
+    dz_dt1: Floats
+    nfev: int
     held_resets: int
     tangent: TangentWork | None
 
 
+#: Any one arc's propagation that reached its end. The unions, not subclassing, say which
+#: results stand in for which.
+ArcPropagation: TypeAlias = PropagationSuccess | FreePropagationSuccess | HeldPropagationSuccess
+#: Any one arc's propagation that stopped early.
+ArcFailure: TypeAlias = PropagationFailure | FreePropagationFailure
 PropagationResult: TypeAlias = PropagationSuccess | PropagationFailure
 FreePropagationResult: TypeAlias = FreePropagationSuccess | FreePropagationFailure
+#: Any one arc's propagation, whatever its kind and outcome.
+AnyPropagation: TypeAlias = ArcPropagation | ArcFailure
 
 
 @dataclass(frozen=True, eq=False)
@@ -180,8 +222,8 @@ class ArcEventType(Protocol):
 def expect_success(r: FreePropagationResult) -> FreePropagationSuccess: ...
 @overload
 def expect_success(r: PropagationResult) -> PropagationSuccess: ...
-def expect_success(r: PropagationResult) -> PropagationSuccess:
+def expect_success(r: PropagationResult | FreePropagationResult) -> PropagationSuccess | FreePropagationSuccess:
     """``r``, which must have succeeded: raises RuntimeError with the reason if it failed."""
-    if isinstance(r, PropagationFailure):
+    if isinstance(r, ArcFailure):
         raise RuntimeError(f"propagation failed at t = {r.t}: {r.reason.name}")
     return r

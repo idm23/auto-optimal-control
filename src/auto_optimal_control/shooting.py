@@ -64,7 +64,9 @@ from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.expressions import substitute
 from auto_optimal_control.kernel_types import (
-    PropagationFailure,
+    ArcFailure,
+    ArcPropagation,
+    FreePropagationSuccess,
     PropagationFailureReason,
     PropagationSuccess,
 )
@@ -1025,7 +1027,9 @@ class SingleShooting:
 
     # -- the system ---------------------------------------------------------
 
-    def _propagate(self, z0: NDArray[np.float64], tf: float, stm: bool) -> PropagationSuccess:
+    def _propagate(
+        self, z0: NDArray[np.float64], tf: float, stm: bool,
+    ) -> PropagationSuccess | FreePropagationSuccess:
         _check_deadline()
         if not tf > self.t0:
             raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
@@ -1042,7 +1046,7 @@ class SingleShooting:
                                    method=o.method, rtol=o.rtol, atol=o.atol, max_switches=s.max_switches,
                                    terminate=s.terminate, n_interior=s.n_interior,
                                    constraint_events=s.constraint_events)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             if r.reason is PropagationFailureReason.CONSTRAINT_VIOLATED:
                 raise ShootingError(f"path constraint violated at t = {r.t}", "violated")
             raise ShootingError(f"propagation failed with status {int(r.reason)}", "free_failed")
@@ -1104,7 +1108,7 @@ class SingleShooting:
                         max_nfev=self.max_nfev, method=o.method, rtol=o.rtol, atol=o.atol,
                         max_switches=s.max_switches, terminate=s.terminate, n_interior=s.n_interior,
                         constraint_events=s.constraint_events)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             raise ShootingError(f"propagation failed with status {int(r.reason)}", "free_failed")
         zf, phi, psi = r.z, np.asarray(r.stm), np.asarray(r.dz_dp)
         res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
@@ -1754,7 +1758,7 @@ class MultiArcShooting:
         jac: bool,
         cost: bool = False,
         flags: Mapping[int, int] | None = None,
-    ) -> "tuple[PropagationSuccess, NDArray[np.float64]]":
+    ) -> "tuple[ArcPropagation, NDArray[np.float64]]":
         """Propagate a free (``kind is None``), boundary or singular arc; chain ``D = dz/dv``."""
         k, p = self.kernels, self.params
         if tb == ta:
@@ -1831,7 +1835,7 @@ class MultiArcShooting:
             if tb < ta:
                 failure += " backward"
             raise ShootingError(f"propagation failed on [{ta}, {tb}]: {exc}", failure) from exc
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             raise ShootingError(f"propagation failed with status {int(r.reason)}",
                                 {None: "free_failed", "boundary": "riding_failed"}.get(
                                     kind, "singular_failed"))
@@ -2194,7 +2198,7 @@ class MultiArcShooting:
             d: NDArray[np.float64],
             t_end: float,
             d_end: NDArray[np.float64],
-        ) -> "tuple[PropagationSuccess, NDArray[np.float64]]":
+        ) -> "tuple[ArcPropagation, NDArray[np.float64]]":
             """From ``(t, z)`` to ``t_end``, through the stretch's nodes."""
             ta, dta = t, dt
             for j in range(1, self.nodes):

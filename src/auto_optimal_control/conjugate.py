@@ -35,7 +35,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root_scalar
 
-from auto_optimal_control.kernel_types import FreePropagationResult, PropagationFailure
+from auto_optimal_control.kernel_types import ArcFailure, FreePropagationResult
 
 if TYPE_CHECKING:
     from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
@@ -127,7 +127,7 @@ def conjugate_times(
     dets, starts = [0.0], [(z, phi)]
     for a, b in pairwise(grid):
         r = propagate(a, z, b)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             return ConjugateNotApplicable(f"propagation failed at t = {a} (status {int(r.reason)})")
         z = r.z
         phi = np.asarray(r.stm) @ phi
@@ -141,7 +141,7 @@ def conjugate_times(
         if s <= grid[j - 1]:
             return dets[j - 1]
         r = propagate(grid[j - 1], za, s)
-        if isinstance(r, PropagationFailure):
+        if isinstance(r, ArcFailure):
             raise RuntimeError(f"propagation failed at t = {s} (status {int(r.reason)})")
         return _normalized_det((np.asarray(r.stm) @ pa @ y0)[:nx])
 
