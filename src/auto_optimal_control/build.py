@@ -36,6 +36,7 @@ import sympy as sp
 from fast_numerical_integration.integrators import EventFunction, solve_hybrid
 from fast_numerical_integration.results import DenseSolveSuccess
 from hybrid_variational_compiler import Outlined
+from hybrid_variational_compiler.rewrite import Rewriter, RewriteSettings, available
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.codegen import c_identifier, generate_c
@@ -243,6 +244,11 @@ def _load(mod: str, path: str) -> ModuleType:
     return module
 
 
+#: The rewrites the kernels' C gets by default
+#: (:class:`hybrid_variational_compiler.rewrite.RewriteSettings`).
+DEFAULT_REWRITE = RewriteSettings()
+
+
 def build_kernels(
     pmp: "PontryaginSystem",
     name: str | None = None,
@@ -250,22 +256,37 @@ def build_kernels(
     cache_dir: Path | None = None,
     force: bool = False,
     verbose: bool = False,
+    rewrite: RewriteSettings | None = DEFAULT_REWRITE,
 ) -> "Kernels":
-    """Generate, compile (or load from the cache) and return the kernels of ``pmp``."""
+    """Generate, compile (or load from the cache) and return the kernels of ``pmp``.
+
+    With ``rewrite`` (None: off) the graph steps are printed by the cheaper programs
+    equality saturation finds (:mod:`hybrid_variational_compiler.rewrite`; nothing is
+    rewritten where egglog is not installed). That takes minutes on a large problem,
+    so the cache is keyed on the plain C and the settings, and the rewrites run only
+    when the kernels are compiled.
+    """
     ident = c_identifier(name or pmp.problem.name)
     prefix, header, source, macros = generate_c(pmp, ident)
     probe = "aoc_" + ident
     wrapper = _render_wrapper(pmp, prefix, probe + "_kernels.h", macros)
-    key = _fingerprint(header, source, wrapper, _SETUP)
+    key = _fingerprint(header, source, wrapper, _SETUP, "" if rewrite is None else rewrite.fingerprint())
     mod = f"aoc_{ident}_{key[:16]}"
     header_name = mod + "_kernels.h"
     wrapper = wrapper.replace(probe + "_kernels.h", header_name)
-    source = source.replace("{header}", header_name)
 
     root = Path(cache_dir) if cache_dir is not None else cache_root()
     root.mkdir(parents=True, exist_ok=True)
     final = root / mod
     path = None if force else _find_extension(final, mod)
+    if path is not None and (final / f"{mod}_kernels.c").exists():
+        source = (final / f"{mod}_kernels.c").read_text()       # the C that was compiled
+    if path is None and rewrite is not None and available():
+        rewritten = generate_c(pmp, ident, Rewriter(rewrite))
+        if rewritten[0] != prefix or rewritten[1] != header or rewritten[3] != macros:
+            raise RuntimeError("rewriting changed the kernels' interface, not only their bodies")
+        source = rewritten[2]
+    source = source.replace("{header}", header_name)
     if path is None:
         if force and final.exists():
             shutil.rmtree(final)

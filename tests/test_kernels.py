@@ -259,3 +259,33 @@ def test_a_start_on_a_graph(kernel_cache: "Path") -> None:
     z = np.asarray(r.shooting.trajectory(r.solution.v, n_points=5).z)
     assert z[0, :2] == pytest.approx([x0, -0.4], rel=1e-12)
     assert z[-1, :2] == pytest.approx([0, 0], abs=1e-10)
+
+
+def test_rewritten_kernels_compute_what_the_plain_ones_do(kernel_cache: "Path") -> None:
+    """The kernels' graph steps rewritten into cheaper programs (where egglog is installed)
+    give the same values, and are cached apart from the plain ones."""
+    import hybrid_variational_compiler as hvc
+    from hybrid_variational_compiler.rewrite import available
+
+    from auto_optimal_control.problem import OptimalControlProblem
+    p_mat = double_integrator_min_energy()
+    duration, a, b = p_mat.params
+    graph = hvc.Graph()
+    start = graph.outlined(graph.from_sympy(a * b + a * duration - sp.sin(a) * b + sp.sin(a) * duration),
+                           {str(s): s for s in (a, b, duration)})
+    q = OptimalControlProblem(
+        name="double_integrator_min_energy_factored_start", time=p_mat.time, states=p_mat.states,
+        controls=p_mat.controls, params=p_mat.params, dynamics=p_mat.dynamics, running_cost=p_mat.running_cost,
+        initial_state=[start, b], final_state=dict.fromkeys(p_mat.states, 0), final_time=duration)
+    q.graph = graph
+    pmp = derive(q)
+    plain = build_kernels(pmp, cache_dir=kernel_cache, rewrite=None)
+    rewritten = build_kernels(pmp, cache_dir=kernel_cache)
+    if available():
+        assert rewritten.path != plain.path and rewritten.source != plain.source
+    rng = np.random.default_rng(5)
+    for _ in range(10):
+        p = rng.uniform(-2.0, 2.0, 3)
+        assert rewritten.initial_state(p) == pytest.approx(plain.initial_state(p), rel=1e-12, abs=1e-13)
+        for x, y in zip(rewritten.start_gradients(p), plain.start_gradients(p), strict=True):
+            assert np.asarray(x) == pytest.approx(np.asarray(y), rel=1e-12, abs=1e-13)

@@ -27,6 +27,7 @@ its gradient in one reverse pass, and the second derivatives of
 ``sum_k mu_k h_k^(q_k)``, one scalar however many limits are active.
 """
 
+import functools
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -38,6 +39,7 @@ from auto_optimal_control.problem import Box
 
 if TYPE_CHECKING:
     from hybrid_variational_compiler.graph import Graph
+    from hybrid_variational_compiler.rewrite import Rewriter
 
     from auto_optimal_control.codegen import _Function
     from auto_optimal_control.pontryagin import PontryaginSystem
@@ -65,10 +67,11 @@ def _tape_function(
     outputs: Sequence[tuple[str, int]],
     names: Mapping[str, str],
     zero: Sequence[tuple[str, int]] = (),
+    rewriter: "Rewriter | None" = None,
 ) -> str:
     """A C function of ``outputs``, pairs of a left-hand side and a tape step."""
     helpers, body, operand = cgen.block(tape, [s for _, s in outputs], names, f"h_{name}",
-                                        _HELPER_ARGS)
+                                        _HELPER_ARGS, rewriter=rewriter)
     lines = [f"static void {name}({args}) {{",
              "    (void)t; (void)z; (void)p; (void)u; (void)mu;"]
     lines += [f"    for (int i_ = 0; i_ < {size}; ++i_) {array}[i_] = 0.0;" for array, size in zero]
@@ -81,6 +84,7 @@ def _tape_function(
 
 def riding_kernels(
     pmp: "PontryaginSystem", p: str, make_function: "type[_Function]", mapping: Mapping[sp.Symbol, sp.Symbol],
+    rewriter: "Rewriter | None" = None,
 ) -> "tuple[list[_Function], str, str]":
     """The C of ``P_riding_*`` and the small symbolic functions it calls.
 
@@ -88,6 +92,7 @@ def riding_kernels(
     Returns ``(functions, text)``: ``functions`` to render with the others,
     ``text`` to place after them.
     """
+    tape_function = functools.partial(_tape_function, rewriter=rewriter)
     system = pmp.riding
     assert system is not None, "riding kernels for a system with a riding"
     tape = system.tape
@@ -206,24 +211,24 @@ def riding_kernels(
     args = ("double t, const double* z, const double* p, const double* u, const double* mu, "
             "double* restrict o")
     parts = [
-        _tape_function(tape, f"{p}r_limits", args,
+        tape_function(tape, f"{p}r_limits", args,
                        [(f"o[{k * m + j}]", a_mat[j][k]) for k in range(nr) for j in range(m)]
                        + [(f"o[{nr * m + k}]", b[k]) for k in range(nr)],
                        names, zero=[("o", nr * m + nr)]),
-        _tape_function(tape, f"{p}r_lagrangian_x", args,
+        tape_function(tape, f"{p}r_lagrangian_x", args,
                        [(f"o[{i}]", lx[i]) for i in range(n)], names, zero=[("o", n)]),
-        _tape_function(tape, f"{p}r_rate_grad", args,
+        tape_function(tape, f"{p}r_rate_grad", args,
                        [(f"o[{k * n + i}]", gx[k][i]) for k in range(nr) for i in range(n)],
                        names, zero=[("o", nr * n)]),
-        _tape_function(tape, f"{p}r_lagrangian_p", args,
+        tape_function(tape, f"{p}r_lagrangian_p", args,
                        [(f"o[{i * nq + j}]", lxp[i][j]) for i in range(n) for j in range(nq)]
                        + [(f"o[{(n + i) * nq + j}]", lup[i][j]) for i in range(m)
                           for j in range(nq)],
                        names, zero=[("o", (n + m) * nq)]),
-        _tape_function(tape, f"{p}r_rate_p", args,
+        tape_function(tape, f"{p}r_rate_p", args,
                        [(f"o[{k * nq + j}]", gp[k][j]) for k in range(nr) for j in range(nq)],
                        names, zero=[("o", nr * nq)]),
-        _tape_function(tape, f"{p}r_lagrangian_hess", args,
+        tape_function(tape, f"{p}r_lagrangian_hess", args,
                        [(f"o[{i * n + j}]", s) for (i, j), s in lxx.items()]
                        + [(f"o[{j * n + i}]", s) for (i, j), s in lxx.items() if i != j]
                        + [(f"o[{n * n + i * m + j}]", lxu[i][j]) for i in range(n)
@@ -239,10 +244,10 @@ def riding_kernels(
     lx_all = len(tape.reachable(lx))
     gx_all = len(tape.reachable([g for row in gx for g in row]))
     for k in range(nr):
-        parts.append(_tape_function(tape, f"{p}r_limits_root{k}", args,
+        parts.append(tape_function(tape, f"{p}r_limits_root{k}", args,
                                     [(f"o[{k * m + j}]", a_mat[j][k]) for j in range(m)]
                                     + [(f"o[{nr * m + k}]", b[k])], names))
-        parts.append(_tape_function(tape, f"{p}r_grad_root{k}", args,
+        parts.append(tape_function(tape, f"{p}r_grad_root{k}", args,
                                     [(f"o[{k * n + i}]", gx[k][i]) for i in range(n)], names))
 
     # -- the sets ---------------------------------------------------------------
