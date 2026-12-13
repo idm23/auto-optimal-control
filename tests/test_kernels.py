@@ -272,7 +272,7 @@ def test_rewritten_kernels_compute_what_the_plain_ones_do(kernel_cache: "Path") 
     duration, a, b = p_mat.params
     graph = hvc.Graph()
     start = graph.outlined(graph.from_sympy(a * b + a * duration - sp.sin(a) * b + sp.sin(a) * duration),
-                           {"a": a, "b": b, "duration": duration})
+                           {str(s): s for s in (a, b, duration)})
     q = OptimalControlProblem(
         name="double_integrator_min_energy_factored_start", time=p_mat.time, states=p_mat.states,
         controls=p_mat.controls, params=p_mat.params, dynamics=p_mat.dynamics, running_cost=p_mat.running_cost,
