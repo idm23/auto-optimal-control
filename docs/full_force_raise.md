@@ -77,6 +77,17 @@ are then flown through the same forces:
   at a given point, so the re-solved orbits' mean semi-major axes differ from the
   J2 plans' under J2 by −22 m (minimum time) and +56 m (minimum fuel). Targeting mean
   elements is the next refinement.
+- **Through the average, and to a mean target (2026-12-12).** With `--averaged 8`
+  minimum time's J2 answer comes from the averaged problem (`through_average`). Until
+  rule R105 the re-solve failed from it, for the osculating target (tf 0.9752 d, a
+  faster extremal that rides J2's short-period swing) and for the mean one
+  (`--target mean`, tf 1.0134 d): past the Earth's shadow edges the state transition
+  matrix cannot be integrated to 1e-12 (Lemma SE in `notes/lemma_register.md`). R105
+  takes it at 1e-9, and both re-solve exactly, in 623 s and 842 s; flown through the
+  forces, the osculating plan arrives within 0.04 mm and the mean plan's mean semi-major
+  axis is 29 m short of 550 km (the J2 plan's: 143 m). Minimum fuel to the mean target
+  (93 throttle switches, against 5 to the osculating one) still does not re-solve within
+  the hour.
 - **Drag and radiation pressure divide by the mass as it burns**, in AOC (its mass
   state) and in the flights; at a fixed 150 kg the J2 plans' arrivals would be 8 cm
   (minimum time) and 15 cm (minimum fuel) higher.
