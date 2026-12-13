@@ -635,6 +635,52 @@ margin is zero exactly when the corner is the only control that holds $g$.
   solve can overrun them. R104 stays off by default; the route is kept as a baseline to
   compare the others against.
 
+### Observation O24: the kernels' C rewritten by equality saturation (2026-12-13)
+
+`build_kernels` prints the graph steps of every kernel from the cheapest program that
+egglog's equality saturation finds (hybrid-variational-compiler 0.7.0,
+`hybrid_variational_compiler.rewrite`):
+
+- **Rules.** Commutativity, associativity, signs, factoring through sums and differences,
+  and divisions.
+- **Passes.** Four passes over fresh e-graphs, each bounded at 80 times its starting size.
+- **Extraction.** The cheapest tree by a flop table.
+- **Check.** A block is kept only if it costs fewer flops and agrees with the original at
+  64 random points; otherwise it is printed as before.
+- **Cost.** It takes minutes on the arm, so the cache is keyed on the plain C and the
+  rewrite settings, and the rewriting runs only when the kernels are compiled.
+
+On the arm (homebox-node-1):
+
+- **Flops.** The census arm's 46 graph blocks have 40.2% fewer flops, the four largest
+  42.9% fewer.
+- **Evaluation.** One process, both kernels, interleaved CPU time over 12 census cases:
+  residual + Jacobian is 16.4% faster (364.4 ms against 304.8 ms summed), the residual
+  alone 16.8%. Every case doing real work gains 14.6 to 17.7%.
+- **Census.** Four full censuses with the page's configuration, alternating plain and
+  rewritten. The same 115 of 117 cases solve in every run, with the same final times to
+  $10^{-6}$. The times are 543.4 s and 541.4 s plain against 499.9 s and 469.3 s
+  rewritten; under 5 s, 95 and 94 against 96 and 96.
+- **Build.** A cold build of the census arm takes about 277 s longer.
+
+These evaluation and census timings were taken with one reciprocal shared across
+divisions (below), which changes 0.02% of the flops. The census page of this change is
+run without it.
+
+What did not pay, or hurt:
+
+- **Constant folding and trigonometric identities.** The graph already folds constants,
+  and its kernels never form $\sin^2 + \cos^2$.
+- **One reciprocal for several divisions** (`share_reciprocals`). It saved 0.02% of the
+  flops, and its extra rounding sent the S-curve's barrier route (Observation O23) to the
+  active-set fallback. The route depends on the kernels' last bits: dropping any one rule
+  group changes its 6 steps to 16 to 28. Sharing is off.
+- **Shared subexpressions.** Tree extraction does not see a subexpression shared between
+  outputs, so factoring one output can cost another its sharing; the check then keeps
+  the block as it was. Extraction that prices sharing is the next gain.
+- **Python 3.11.** egglog's wheels start at 3.12, so there the kernels are printed as
+  before.
+
 ## Entries in progress
 
 ### L2. A touch of an order-2 limit at its own control's bound is ill-conditioned — sketch, with evidence
