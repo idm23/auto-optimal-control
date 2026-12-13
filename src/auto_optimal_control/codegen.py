@@ -79,6 +79,8 @@ from auto_optimal_control.problem import Box
 from auto_optimal_control.riding import riding_kernels
 
 if TYPE_CHECKING:
+    from hybrid_variational_compiler.rewrite import Rewriter
+
     from auto_optimal_control.pontryagin import PontryaginSystem, StateConstraint
 
 
@@ -205,7 +207,8 @@ class _Function:
         """Assign step ``step`` of ``self.graph`` (an :class:`_ArcGraph`) to ``lhs``."""
         self.steps.append((lhs, step))
 
-    def render(self, mapping: Mapping[sp.Symbol, sp.Symbol]) -> str:
+    def render(self, mapping: Mapping[sp.Symbol, sp.Symbol], rewriter: "Rewriter | None" = None) -> str:
+        """The function's C, its graph steps rewritten by ``rewriter`` if given."""
         mapping = self.mapping or mapping
         lines = [self.signature + " {"]
         lines += [f"    (void){a};" for a in self.args]
@@ -218,19 +221,19 @@ class _Function:
             # CSE can pull out a condition of a Piecewise (``zf[3] < 0``), so these are
             # ``Basic``, not all expressions.
             reduced = [sp.sympify(e) for e in reduced]
-            lines += self._outlined_lines([e for _, e in repl] + reduced)
+            lines += self._outlined_lines([e for _, e in repl] + reduced, rewriter)
             for s, e in repl:
                 lines.append(f"    const double {s} = {_c(e)};")
             for (lhs, _), e in zip(keep, reduced, strict=True):
                 lines.append(f"    {lhs} = {_c(e)};")
         if self.steps:
-            lines += self._step_lines()
+            lines += self._step_lines(rewriter)
         lines += self.post
         lines.append("    return 0;")
         lines.append("}")
         return "\n".join([*self.helpers, "\n".join(lines)])
 
-    def _step_lines(self) -> list[str]:
+    def _step_lines(self, rewriter: "Rewriter | None" = None) -> list[str]:
         """Statements computing the outputs given as graph steps."""
         arc = self.graph
         if arc is None:
@@ -241,12 +244,12 @@ class _Function:
             return []
         prefix = "g_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
         helpers, body, operand = cgen.block(arc.graph, [k for _, k in keep], arc.names,
-                                            prefix, arc.c_params)
+                                            prefix, arc.c_params, rewriter=rewriter)
         self.printed.append((arc.graph, [k for _, k in keep]))
         self.helpers += helpers
         return body + [f"    {lhs} = {operand(k)};" for lhs, k in keep]
 
-    def _outlined_lines(self, exprs: Sequence[sp.Basic | Outlined]) -> list[str]:
+    def _outlined_lines(self, exprs: Sequence[sp.Basic | Outlined], rewriter: "Rewriter | None" = None) -> list[str]:
         """Statements computing the :class:`~hybrid_variational_compiler.symbolic.Outlined` steps used.
 
         What each input of the tape is called here comes from the functions' own
@@ -269,7 +272,7 @@ class _Function:
                      for name, text in names.items()}
         steps = sorted({_step_of(node) for node in nodes})
         prefix = "h_" + re.sub(r"\W", "_", self.signature.split("(")[0].split()[-1])
-        helpers, body, operand = cgen.block(tape, steps, names, prefix, _TZP)
+        helpers, body, operand = cgen.block(tape, steps, names, prefix, _TZP, rewriter=rewriter)
         self.helpers = helpers
         self.printed.append((tape, steps))
         head = ["    const double t = tf; const double* z = zf; (void)t; (void)z;"] if boundary else []
@@ -524,8 +527,12 @@ def _arc_laws(pmp: "PontryaginSystem", flags: Sequence[sp.Symbol]) -> list[sp.Ex
     return [bang[u] if u in bang else as_expr(e.xreplace(on_arc)) for u, e in pmp.control_law.items()]
 
 
-def generate_c(pmp: "PontryaginSystem", name: str | None = None) -> tuple[str, str, str, dict[str, int]]:
-    """Return ``(prefix, header, source)`` C99 text for ``pmp``."""
+def generate_c(
+    pmp: "PontryaginSystem", name: str | None = None, rewriter: "Rewriter | None" = None,
+) -> tuple[str, str, str, dict[str, int]]:
+    """Return ``(prefix, header, source)`` C99 text for ``pmp``. With a ``rewriter``
+    (:class:`hybrid_variational_compiler.rewrite.Rewriter`) the graph steps are
+    printed by the cheaper programs it finds: the header is the same."""
     ident = c_identifier(name or pmp.problem.name)
     p = f"aoc_{ident}_"
     n = len(pmp.states)
@@ -812,7 +819,7 @@ def generate_c(pmp: "PontryaginSystem", name: str | None = None) -> tuple[str, s
     numeric = ridden is not None
     riding_tape, riding_text = "", ""
     if numeric:
-        small, riding_tape, riding_text = riding_kernels(pmp, p, _Function, mapping)
+        small, riding_tape, riding_text = riding_kernels(pmp, p, _Function, mapping, rewriter)
         functions += small
     first_of_root, shared_derivatives = {}, []
     for c, arc, sc in riding:
@@ -1106,7 +1113,7 @@ def generate_c(pmp: "PontryaginSystem", name: str | None = None) -> tuple[str, s
     dispatch_sigs += more_sigs
 
     body = "\n\n".join(fn.render(mapping if not fn.signature.startswith(f"int {p}residual")
-                                 else bc_map) for fn in functions)
+                                 else bc_map, rewriter) for fn in functions)
     # The externs the printed steps call (a gravity field's, say), each defined once.
     by_graph = {}
     for fn in functions:
