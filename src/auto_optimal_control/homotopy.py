@@ -6410,7 +6410,9 @@ class Homotopy:
                                  f"{time.perf_counter() - began:.1f} s")
                     ds = min(2 * ds, 1.0)
                     continue
-                ds /= 2
+                # Half the step tried, not of ds: a doubled ds clipped at the end would
+                # halve to the same end, and the same failing solve would run again.
+                ds = (s - sigma) / 2
                 if ds < min_step:
                     self._say(f"from the neighbour: stalled at {sigma:.3f}")
                     return None
