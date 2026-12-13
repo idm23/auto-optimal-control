@@ -2276,6 +2276,74 @@ full forces. Tests:
 `tests/test_averaged.py` (A1-A3 against Kepler's equation and the osculating
 equations, A4 on the derived control law, A5 against a J2 flight's window mean).
 
+### SE. At a shadow's edge the variational equation's coefficient is unbounded but integrable — proved (elementary); the step-size consequence a sketch
+
+*Setting.* Radiation pressure with a conical shadow (`analytical_astro_prop.radiation`):
+the lighting ratio $\nu$ is the part of the Sun's disk (apparent radius $r_s$) that the
+occulting body's disk ($r_o$, at the separation $\sigma$) leaves in view, and the
+propagation restarts at its guards, the penumbra's edge $\sigma = r_o + r_s$ and the
+umbra's $\sigma = r_o - r_s$ (`Kink` events).
+
+1. *The lens (SE1).* Two disks of radii $R_1, R_2$ whose boundaries overlap to the depth
+   $\delta$ (the sum of the radii less the separation) share the area
+   $A(\delta) = c\,\delta^{3/2} + O(\delta^{5/2})$, $c = \tfrac{4\sqrt2}{3}\sqrt{R_1R_2/(R_1+R_2)}$.
+   At the inner tangency (the umbra's edge, $R_1 = r_o > R_2 = r_s$) the Sun's sliver
+   still in view is the same with $R_1 + R_2$ replaced by $R_1 - R_2$. *Proof:* a disk's
+   segment of height $h$ has area $\tfrac43\sqrt{2R}\,h^{3/2}(1 + O(h/R))$; the chord's
+   half-length $a$ gives $a^2 = 2R_1h_1 + O(h^2) = 2R_2h_2 + O(h^2)$, so
+   $h_1 = \delta R_2/(R_1+R_2)$ to leading order, and the two segments sum to $c\,\delta^{3/2}$.
+2. *Orders (SE2).* So $1 - \nu \propto \delta^{3/2}$ on the shadow's side of each edge
+   and is constant on the other: $\nu$ is $C^1$, $\nu_x = O(\delta^{1/2})$ and
+   $\nu_{xx} = O(\delta^{-1/2})$, the separation being smooth in the state. Along an
+   extremal that crosses the guard transversally ($\dot\sigma \ne 0$ there), $\delta$ is
+   proportional to $|t - t_g|$. The extremal's flow $F = (f, -H_x)$ holds $\nu_x$: it is
+   continuous, of order $|t - t_g|^{1/2}$ at the edge. Its Jacobian $F_z$ holds $H_{xx}$
+   and with it $\nu_{xx}$: of order $|t - t_g|^{-1/2}$, unbounded but integrable, so the
+   state transition matrix $\dot\Phi = F_z\Phi$ exists and is continuous (Carathéodory).
+   *Proof:* differentiate SE1.
+3. *Steps (SE3, sketch).* An explicit Runge–Kutta step of length $h$ from the restart at
+   $t_g$ integrates polynomials exactly, not $\int_0^h a\,s^{-1/2}\,ds = 2a\,h^{1/2}$: its
+   local error on $\Phi$ is of order $|a|\,h^{1/2}\,\|\Phi\|$, so a relative tolerance
+   $\rho$ needs $h \lesssim (\rho/|a|)^2$, which at $\rho = 10^{-12}$ falls below the
+   spacing of the floating-point times (about $10^{-14}$ at $t \sim 10^2$). The state's
+   flow, of order $|t - t_g|^{1/2}$ in $F$, needs only $h \lesssim (\rho/|b|)^{2/3}$. At the
+   umbra's edge the Sun's segment angle $u \to 2\pi$ also leaves $1 - \cos u$ (the
+   derivative of `_u_minus_sin`) to cancellation, of absolute size $\varepsilon$ against
+   $u$'s distance from $2\pi$ squared. *Gap:* the constant $|a|$ is not bounded a priori;
+   the order is what the observation below checks.
+4. *Inexact Newton (SE4).* With the residual $R$ exact and a Jacobian $\tilde J$ of
+   $\|J^{-1}(\tilde J - J)\| \le \kappa < 1$, Newton's iteration with $\tilde J$ contracts at
+   least at the rate $\kappa/(1 - \kappa)$ near a regular root and converges to the same
+   root (Ortega & Rheinboldt 1970, 10.1.5; Deuflhard 2004, §2.1): the answer is the
+   residual's, its tolerance is the residual's. A matrix integrated to $\rho_J$ has
+   $\|\tilde J - J\| \lesssim \rho_J\|J\|$, so $\kappa \lesssim \operatorname{cond}(J)\,\rho_J$ at worst.
+
+*Observation (2026-12-12, the raise's step 2, `benchmarks/full_force_raise.py --resolve`).*
+From the J2 extremal of the mean target (tf 108.52) the residual alone propagates at every
+point of the continuation (J2 to zero, the forces' weight to one), at 2.3 s; the residual
+with the STM at the state's tolerance $10^{-12}$ stops with `STEP_TOO_SMALL` at
+$t = 59.0431$ ($s = 0.0625$, on the Earth's umbra guard, entering) and $t = 26.7443$
+($s = 0.5$, on its penumbra guard, leaving); at $\rho_J = 10^{-9}$ and $10^{-6}$ both
+pass, in fewer evaluations (75,714 and 53,670 against the failed run's 71,258 before it
+stopped). Every failed exact attempt of the continuation on 2026-12-05 was this: MINPACK,
+handed the failure's stand-in residual, threw $t_f$ to $-179$ or stalled. Plain Newton
+at $s = 1$ from the osculating target's J2 extremal contracts at $\Theta = 0.086$ on its
+first step and then meets the same failure.
+
+*A remedy not yet built:* past a guard, integrate in $\tau = \sqrt{|t - t_g|}$, where
+$d\Phi/d\tau = 2\tau F_z\Phi$ is bounded (SE2): the exact matrix at the state's tolerance.
+
+*Used by:* R105 (`SingleShooting.tangency_jacobians`: an STM integration that stops with
+steps below round-off is taken again at $10^{-9}$, then $10^{-7}$; the residual stays exact).
+Only on problems with kinks of their own (`OptimalControlProblem.kinks`, the force guards):
+a clipped law's corner has a bounded $F_z$, and there SE says nothing. On minimum fuel's J2
+raise (no kinks of its own) an unscoped R105 retried 8 matrices where they otherwise fail
+3 times, for no gain (226 s against 186 s, one run each); the arm census is unchanged by
+construction (the page of 2026-12-12: the same 115 cases, final times to $10^{-13}$).
+Then, after R105, the re-solve of step 2 succeeds for minimum time to both targets (623 s
+osculating, 842 s mean); minimum fuel to the mean target (93 switches) still fails within
+its hour.
+
 ### Observation O14: minimum fuel on the orbit census's raise (2026-11-27)
 
 The coplanar raise from 1.1 to 1.3 Earth radii (`orbit_census.py`, family `fuel`), with

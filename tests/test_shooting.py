@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import numpy as np
 import pytest
@@ -53,6 +53,18 @@ def free_start(kernel_cache: "Path") -> "Kernels":
     problem = OptimalControlProblem(
         name="free_start", time=t, states=[x], controls=[u], params=[duration], dynamics=[-x + u],
         running_cost=(x ** 2 + u ** 2) / 2, final_state={x: 1}, final_time=duration)
+    return build_kernels(derive(problem), cache_dir=kernel_cache)
+
+
+@pytest.fixture(scope="module")
+def kinked_start(kernel_cache: "Path") -> "Kernels":
+    """``free_start`` with a kink of its own declared at ``t = T/2`` (a guard where the
+    propagation restarts, as at a shadow's edge)."""
+    t, x, u = sp.symbols("t x u", real=True)
+    duration = sp.Symbol("T", positive=True)
+    problem = OptimalControlProblem(
+        name="kinked_start", time=t, states=[x], controls=[u], params=[duration], dynamics=[-x + u],
+        running_cost=(x ** 2 + u ** 2) / 2, final_state={x: 1}, final_time=duration, kinks=[t - duration / 2])
     return build_kernels(derive(problem), cache_dir=kernel_cache)
 
 
@@ -381,3 +393,80 @@ def test_rule_r55_accepts_a_step_that_contracts_newton_but_not_the_residual() ->
     residual = solve_chord(_Scripted(fun, jac), np.array([0.0, 0.01]), tol=1e-12)
     assert natural.success and np.allclose(natural.v, 0.0, atol=1e-12)
     assert natural.nfev < residual.nfev
+
+
+def _stm_fails_below(
+    k: "Kernels", monkeypatch: pytest.MonkeyPatch, floor: float,
+) -> list[float | None]:
+    """Make ``k.propagate`` stop with STEP_TOO_SMALL whenever the state transition
+    matrix is asked for at a tolerance tighter than ``floor`` (as past a shadow's edge,
+    Lemma SE); returns the STM tolerances asked for, in order."""
+    from auto_optimal_control.kernel_types import FreePropagationFailure, PropagationFailureReason
+
+    real = cast("Callable[..., object]", k.propagate)     # called with what it was given
+    asked: list[float | None] = []
+
+    def propagate(*args: object, **kw: object) -> object:
+        stm_rtol = kw.get("stm_rtol")
+        if kw.get("stm"):
+            assert stm_rtol is None or isinstance(stm_rtol, float)
+            asked.append(stm_rtol)
+            rtol = kw.get("rtol")
+            assert isinstance(rtol, float)
+            if (rtol if stm_rtol is None else stm_rtol) < floor:
+                none = np.zeros(0)
+                return FreePropagationFailure(
+                    reason=PropagationFailureReason.STEP_TOO_SMALL, t=0.5, z=np.zeros(2), nfev=1,
+                    switch_times=none, switch_index=np.zeros(0, np.intp), constraint_times=none,
+                    constraint_index=np.zeros(0, np.intp), arc0=np.zeros(0, np.intc), arc=np.zeros(0, np.intc))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(k, "propagate", propagate)
+    return asked
+
+
+def test_rule_r105_takes_the_jacobian_again_at_a_looser_tolerance(
+    kinked_start: "Kernels", monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Lemma SE: a matrix that cannot be integrated to 1e-12 is taken at 1e-9; the residual
+    # is untouched, and the Jacobian is the exact one to that tolerance.
+    shoot = SingleShooting(kinked_start, [1.0])
+    v = shoot.pack([0.3], [0.1], x0_free=[0.5])
+    exact = shoot.residual_jacobian(v)
+    asked = _stm_fails_below(kinked_start, monkeypatch, 1e-10)
+    shoot.relaxed_jacobians = 0
+    res, jac = shoot.residual_jacobian(v)
+    assert asked == [None, 1e-9] and shoot.relaxed_jacobians == 1
+    # the residual is the exact one: the state's integration does not change
+    np.testing.assert_allclose(res, exact[0], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(jac, exact[1], rtol=1e-6, atol=1e-8)
+    sol = shoot.solve(v)
+    assert sol.success and abs(sol.lam0[0]) < 1e-10
+
+
+def test_rule_r105_stops_after_its_loosest_tolerance(
+    kinked_start: "Kernels", monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shoot = SingleShooting(kinked_start, [1.0])
+    v = shoot.pack([0.3], [0.1], x0_free=[0.5])
+    asked = _stm_fails_below(kinked_start, monkeypatch, 1e-6)
+    with pytest.raises(ShootingError, match="status -1"):
+        shoot.residual_jacobian(v)
+    assert asked == [None, 1e-9, 1e-7]
+    asked.clear()
+    monkeypatch.setattr(SingleShooting, "tangency_jacobians", False)
+    with pytest.raises(ShootingError, match="status -1"):
+        shoot.residual_jacobian(v)
+    assert asked == [None]
+
+
+def test_rule_r105_leaves_a_problem_without_kinks_alone(
+    free_start: "Kernels", monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Lemma SE is about the problem's own guards; elsewhere a failed matrix stays a failure.
+    shoot = SingleShooting(free_start, [1.0])
+    v = shoot.pack([0.3], [0.1], x0_free=[0.5])
+    asked = _stm_fails_below(free_start, monkeypatch, 1e-10)
+    with pytest.raises(ShootingError, match="status -1"):
+        shoot.residual_jacobian(v)
+    assert asked == [None]

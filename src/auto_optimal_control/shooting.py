@@ -80,6 +80,16 @@ if TYPE_CHECKING:
     from auto_optimal_control.closed_form import IntegratorChains
 
 MAX_NFEV = 1000000                 # right-hand-side evaluations per propagation
+#: Rule R105 (Lemma SE): the state transition matrix's tolerances tried, in turn, after
+#: one that its steps cannot meet above round-off.
+TANGENCY_STM_RTOLS = (1e-9, 1e-7)
+
+
+def _looser_stm_rtol(stm_rtol: float | None, rtol: float) -> float | None:
+    """The next of :data:`TANGENCY_STM_RTOLS` looser than the STM's tolerance now
+    (``stm_rtol``, None: the state's ``rtol``), or None past the last."""
+    now = rtol if stm_rtol is None else stm_rtol
+    return next((x for x in TANGENCY_STM_RTOLS if x > now), None)
 
 
 
@@ -959,6 +969,11 @@ class SingleShooting:
         self.options = Integrator(rtol=rtol, atol=atol, method=method)
         self.switches = SwitchOptions(max_switches=max_switches, terminate=terminate, n_interior=n_interior)
 
+    #: Rule R105 (Lemma SE): a state transition matrix that cannot be integrated to its
+    #: tolerance (steps below round-off) is taken again at a looser one
+    #: (:data:`TANGENCY_STM_RTOLS`); :attr:`relaxed_jacobians` counts the retries.
+    tangency_jacobians = True
+    relaxed_jacobians = 0
     # Tolerance of the state transition matrix, when it may be looser than the state's
     # (None: the same). Steps fall by half or more, but a Jacobian this rough cannot bring
     # the residual below about this level times the unknowns' size.
@@ -1041,11 +1056,27 @@ class SingleShooting:
             return chains.propagate(self.t0, z0, tf, self.params, stm=stm)
         # A bound on the work: coincident saturation corners can otherwise never finish.
         o, s = self.options, self.switches
-        r = self.kernels.propagate(self.t0, z0, tf, self.params, stm=stm,
-                                   stm_rtol=self.jacobian_rtol if stm else None, max_nfev=self.max_nfev,
-                                   method=o.method, rtol=o.rtol, atol=o.atol, max_switches=s.max_switches,
-                                   terminate=s.terminate, n_interior=s.n_interior,
-                                   constraint_events=s.constraint_events)
+        stm_rtol = self.jacobian_rtol if stm else None
+        while True:
+            r = self.kernels.propagate(self.t0, z0, tf, self.params, stm=stm, stm_rtol=stm_rtol,
+                                       max_nfev=self.max_nfev, method=o.method, rtol=o.rtol, atol=o.atol,
+                                       max_switches=s.max_switches, terminate=s.terminate,
+                                       n_interior=s.n_interior, constraint_events=s.constraint_events)
+            # Rule R105 (Lemma SE): past a tangency guard (a shadow's edge) the variational
+            # equation's coefficient grows as |t - t_g|^(-1/2), integrable but out of reach
+            # of a tight tolerance in steps above round-off, while the state's flow is
+            # smooth. The residual stays exact; only its Jacobian is taken more roughly.
+            # Only where the problem has guards of its own (its dynamics' kinks): the
+            # clipped laws' corners have bounded derivatives, and the lemma says nothing there.
+            looser = (_looser_stm_rtol(stm_rtol, o.rtol)
+                      if stm and self.tangency_jacobians and self.kernels.system.problem.kinks else None)
+            if not (isinstance(r, ArcFailure) and r.reason is PropagationFailureReason.STEP_TOO_SMALL
+                    and looser is not None):
+                break
+            stm_rtol = looser
+            self.relaxed_jacobians += 1
+            if SingleShooting.sink is not None:     # the solve's diagnostics, by class
+                SingleShooting.sink["stm_relaxed"] = SingleShooting.sink.get("stm_relaxed", 0) + 1
         if isinstance(r, ArcFailure):
             if r.reason is PropagationFailureReason.CONSTRAINT_VIOLATED:
                 raise ShootingError(f"path constraint violated at t = {r.t}", "violated")
