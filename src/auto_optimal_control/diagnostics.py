@@ -6,7 +6,9 @@ failure taxonomy that solver rules are judged on
 (``docs/notes/structure_certificates.md``, "How a rule is specified"):
 
 - ``evaluations``: failed residual evaluations, by
-  :attr:`~auto_optimal_control.shooting.ShootingError.failure`;
+  :attr:`~auto_optimal_control.shooting.ShootingError.failure`, and
+  ``"stm_relaxed"``: state transition matrices that failed and were integrated again
+  at a looser tolerance (rule R105);
 - ``steps``: the route's steps, by outcome (``"converged"``, or why not);
 - ``rejected``: answers that converged but failed an acceptance check, by check;
 - ``rules``: how often each rule fired;

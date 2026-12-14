@@ -11,7 +11,8 @@ is judged on that class first and on the number of cases solved second.
 
 ``switch`` is where the rule is turned on: an attribute of the
 :class:`~auto_optimal_control.homotopy.Homotopy` (``"offset_start=staggered"`` for
-a value) or a class default of :class:`~auto_optimal_control.shooting.MultiArcShooting`.
+a value) or a class default of :class:`~auto_optimal_control.shooting.MultiArcShooting` or
+:class:`~auto_optimal_control.shooting.SingleShooting` (``"Class.attribute"``).
 """
 
 from collections.abc import Sequence
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
 
 
 @dataclass(frozen=True)
@@ -427,6 +429,14 @@ RULES = (
          "trajectory is interior, so no step of the route violates a limit and none needs a structure); heuristic "
          "beyond that: the reading is a guess the exact acceptance judges",
          "no exact structure", "barrier_route"),
+    Rule("R105", "evaluation", "a state transition matrix's integration stops with steps below round-off, "
+                               "on a problem with kinks of its own (single shooting)",
+         "integrate the matrix again at a looser tolerance (1e-9, then 1e-7); the residual stays exact", ("SE",),
+         "Lemma SE (at a tangency guard, a shadow's edge, the variational equation's coefficient grows as "
+         "|t - t_g|^(-1/2): the matrix is continuous but no step above round-off meets 1e-12, while the flow is "
+         "smooth) and inexact Newton (a Jacobian of relative error e moves a step by at most cond(J) e of itself; "
+         "the root is the residual's); on the raise's step 2 every such failure passes at 1e-9",
+         "free_failed", "SingleShooting.tangency_jacobians"),
     Rule("R9", "evaluation", "a single limit's riding fails before its exit",
          "continue past the edge on the free law", ("K",), "heuristic", "riding_failed",
          "MultiArcShooting.past_edge_default"),
@@ -465,28 +475,31 @@ DEFAULT_PORTFOLIO = (Route(offset_seed=1), Route(weight_start=10),
                      Route(weight_start=300, weight_path="diagonal"))
 
 
+def _shooting_class(switch: str) -> "type[MultiArcShooting] | type[SingleShooting] | None":
+    """The shooting class whose default a switch ``Class.attr`` sets, or None (the
+    homotopy's own attribute)."""
+    from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
+
+    return {"MultiArcShooting": MultiArcShooting, "SingleShooting": SingleShooting}.get(switch.split(".", 1)[0]) \
+        if "." in switch else None
+
+
 def enabled(h: "Homotopy") -> dict[str, bool]:
     """Which rules are on for Homotopy ``h``: ``{name: bool}``."""
-    from auto_optimal_control.shooting import MultiArcShooting
-
     out = {}
     for r in RULES:
         if r.switch == "always":
             out[r.name] = True
             continue
         name, _, value = r.switch.partition("=")
-        if name.startswith("MultiArcShooting."):
-            cur = getattr(MultiArcShooting, name.split(".", 1)[1])
-        else:
-            cur = getattr(h, name)
+        cls = _shooting_class(name)
+        cur = getattr(cls, name.split(".", 1)[1]) if cls is not None else getattr(h, name)
         out[r.name] = (str(cur) == value) if value else bool(cur)
     return out
 
 
 def set_rule(h: "Homotopy", name: str, on: bool) -> None:
     """Turn rule ``name`` on or off for Homotopy ``h`` (class defaults for the shooting's)."""
-    from auto_optimal_control.shooting import MultiArcShooting
-
     if BY_NAME[name].switch == "always":
         if not on:
             raise ValueError(f"rule {name} is part of the generated code and cannot be turned off")
@@ -496,8 +509,9 @@ def set_rule(h: "Homotopy", name: str, on: bool) -> None:
     new = (value if on else off_values.get(attr)) if value else bool(on)
     if attr == "portfolio":
         new = list(DEFAULT_PORTFOLIO) if on else []
-    if attr.startswith("MultiArcShooting."):
-        setattr(MultiArcShooting, attr.split(".", 1)[1], new)
+    cls = _shooting_class(attr)
+    if cls is not None:
+        setattr(cls, attr.split(".", 1)[1], new)
     else:
         setattr(h, attr, new)
 
