@@ -47,14 +47,23 @@ ends (R72). The census runs its
 cases in its main process, so the routes are the only other processes. Each case has 60 s in all (`--cap 60`, the reversed problem
 included); a case that takes longer counts as unsolved.
 
-115 of the 117 cases solve, all under 60 s, and 87 of them under 5 s. The mean solve time
-of the solved cases is 5.154 s. Every one of the 27 position-limit cases solves, 17 of
+115 of the 117 cases solve, all under 60 s, and 90 of them under 5 s. The mean solve time
+of the solved cases is 5.081 s. Every one of the 27 position-limit cases solves, 18 of
 them under 5 s; on the page of 2026-11-25, 26 solved, and every one touches the position
-limits it was given (Observation O8). Of the 90 older cases 88 solve, 70 under 5 s. Vgoal
+limits it was given (Observation O8). Of the 90 older cases 88 solve, 72 under 5 s. Vgoal
 0 and vgoal 3 at 70% are the two left (Observation O13). Times are
 wall-clock seconds per case, to the millisecond.
 
-The page follows the kernels' C being rewritten by equality saturation (Observation
+The page follows rule R105 (Lemma SE: a state transition matrix that cannot be
+integrated to its tolerance is taken again at a looser one), which acts only on
+problems with kinks of their own, the orbit transfers under the full forces, and so
+never on the arm. Against the page before it (below) it solves the same 115 cases with
+the same final times (to $10^{-13}$), and they take 584.3 s against 592.7 s, under the
+same desktop client's load; goal 2, pgoal 2 and vgoal 2 at 70% crossed under 5 s by
+less than half a second each, and no case moved by more than 4.4 s. R105 never acts on
+these cases, so the difference is the runs', not the rule's.
+
+The page before followed the kernels' C being rewritten by equality saturation (Observation
 O24): the same 115 cases solve, with the same final times to $10^{-6}$. Its times are
 slower than the last page's (592.7 s against 545.8 s), across most cases rather than a
 few. A desktop client was using about two thirds of a core on the census machine
