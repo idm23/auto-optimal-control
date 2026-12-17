@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from literature.classics import GODDARD_REFERENCE
 from matplotlib.artist import Artist
 from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection
@@ -27,11 +28,12 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Polygon
 from matplotlib.text import Text
 from numpy.typing import NDArray
-from problems import GODDARD_REFERENCE, build_kernels, derive
 
 from auto_optimal_control import examples
-from auto_optimal_control.build import Kernels
-from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution, arc_values
+from auto_optimal_control.arcs.records import arc_values
+from auto_optimal_control.build import Kernels, build_kernels
+from auto_optimal_control.pontryagin import derive
+from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution
 from visuals.common import (
     BLUE,
     GRID,
@@ -59,7 +61,18 @@ RHO0, QMAX, BETA, UMAX = P[5], P[6], P[1], P[3]
 
 
 def goddard_kernels(cache_dir: Path | None = None) -> tuple[Kernels, Kernels]:
-    """Kernels of Goddard's rocket without and with the dynamic-pressure limit."""
+    """Kernels of Goddard's rocket without and with the dynamic-pressure limit.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+
+    Returns
+    -------
+    tuple[Kernels, Kernels]
+        The two sets of kernels.
+    """
     free, limited = (build_kernels(derive(examples.goddard(q), singular=True), cache_dir=cache_dir)
                      for q in (False, True))
     return free, limited
@@ -69,7 +82,20 @@ def goddard_free(
     k: Kernels, guess: NDArray[np.float64] | None = None,
 ) -> tuple[MultiArcShooting, list[Evaluation], ShootingSolution]:
     """Full thrust, singular, coast, from a rough guess (or ``guess``), with the
-    solver's evaluations."""
+    solver's evaluations.
+
+    Parameters
+    ----------
+    k : Kernels
+        The compiled kernels.
+    guess : NDArray[np.float64] | None, default None
+        The unknowns to start from.
+
+    Returns
+    -------
+    tuple[MultiArcShooting, list[Evaluation], ShootingSolution]
+        The shooting problem, the solver's evaluations and the solution.
+    """
     shoot = MultiArcShooting(k, list(examples.GODDARD_PARAMS), [("singular", "u", "upper", "lower")])
     if guess is None:
         guess = shoot.pack_arcs(shoot.pack([-2.5, -0.18, 0.005], [-0.03], 0.2), [(0.03, 0.1)])
@@ -85,6 +111,20 @@ def goddard_q(
     The free extremal's q rises above the limit and falls back: the crossings
     give the boundary arc, the jump ``pi`` starts at 0 and the singular arc
     ends where the free one did. The solver's evaluations come with it.
+
+    Parameters
+    ----------
+    kq : Kernels
+        The kernels with the limit.
+    free : MultiArcShooting
+        The free problem's shooting.
+    free_sol : ShootingSolution
+        Its solution.
+
+    Returns
+    -------
+    tuple[MultiArcShooting, list[Evaluation], ShootingSolution, NDArray[np.float64]]
+        The shooting problem, the solver's evaluations, the solution and the guess.
     """
     params = list(examples.GODDARD_Q_PARAMS)
     shoot = MultiArcShooting(
@@ -167,6 +207,20 @@ def _iterates(
 
 
 def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
+    """Run the solve stages and keep what the animation needs.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    verbose : bool, default True
+        Log the stages.
+
+    Returns
+    -------
+    Recorded
+        The recording.
+    """
     k, kq = goddard_kernels(cache_dir)
     tt = np.linspace(0, 1, N_T)
     out: Recorded = {}
@@ -265,6 +319,26 @@ class _Scene:
 def animate(
     data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
 ) -> Path:
+    """Render the recording.
+
+    Parameters
+    ----------
+    data : Recorded
+        What :func:`record` kept.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int, default 30
+        Frames per second.
+    dpi : int, default 100
+        Dots per inch.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+
+    Returns
+    -------
+    Path
+        Where it was written.
+    """
     import matplotlib.pyplot as plt
 
     style()

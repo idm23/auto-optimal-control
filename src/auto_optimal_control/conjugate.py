@@ -35,10 +35,11 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import root_scalar
 
-from auto_optimal_control.kernel_types import ArcFailure, FreePropagationResult
+from auto_optimal_control.kernels.kernel_types import ArcFailure, FreePropagationResult
 
 if TYPE_CHECKING:
-    from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
+    from auto_optimal_control.arcs.multi_arc import MultiArcShooting
+    from auto_optimal_control.arcs.single import SingleShooting
 
 
 @dataclass(frozen=True, eq=False)
@@ -94,8 +95,22 @@ def conjugate_times(
     final time and a free arc only (no switching functions: a bang-bang extremal's
     second-order conditions are on its switching times, not on Jacobi fields). ``n`` is
     the number of grid steps. Returns :class:`ConjugateTimes`, or :class:`ConjugateNotApplicable` with the reason.
+
+    Parameters
+    ----------
+    shooting : SingleShooting | MultiArcShooting
+        The single-arc shooting problem.
+    v : NDArray[np.float64]
+        Its solved unknowns.
+    n : int, default 400
+        Number of grid steps.
+
+    Returns
+    -------
+    ConjugateReport
+        The conjugate times, or why the test does not apply.
     """
-    from auto_optimal_control.shooting import MultiArcShooting
+    from auto_optimal_control.arcs.multi_arc import MultiArcShooting
     k = shooting.kernels
     if k.FREE_FINAL_TIME:
         return ConjugateNotApplicable("free final time: the test needs the H = const "

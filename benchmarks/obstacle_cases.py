@@ -63,7 +63,20 @@ def tool_frame(
     p: NDArray[np.float64], s: float,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """The tool point at fraction ``s`` of the path's length, the path's unit tangent
-    there and a unit horizontal normal."""
+    there and a unit horizontal normal.
+
+    Parameters
+    ----------
+    p : NDArray[np.float64]
+        The tool path's points, a row each.
+    s : float
+        Fraction of the path's length.
+
+    Returns
+    -------
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
+        The point, the tangent and the normal.
+    """
     seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
     arc = np.concatenate([[0], np.cumsum(seg)])
     k = int(np.clip(np.searchsorted(arc, s * arc[-1]), 1, len(p) - 2))
@@ -76,7 +89,24 @@ def tool_frame(
 
 def place(kind: str, p_mat: NDArray[np.float64], s: float, side: int) -> list[float]:
     """The obstacle's params for rung ``kind`` at fraction ``s`` of the tool path, on
-    side ``side`` (+1 or -1) of it."""
+    side ``side`` (+1 or -1) of it.
+
+    Parameters
+    ----------
+    kind : str
+        The obstacle's kind.
+    p_mat : NDArray[np.float64]
+        The tool path's points, a row each.
+    s : float
+        Fraction of the path's length.
+    side : int
+        +1 or -1.
+
+    Returns
+    -------
+    list[float]
+        The obstacle's parameters.
+    """
     p, tangent, normal = tool_frame(p_mat, s)
     rt = RADII[TOOL]
     if kind == "ograze":
@@ -94,12 +124,36 @@ def place(kind: str, p_mat: NDArray[np.float64], s: float, side: int) -> list[fl
 
 
 def obstacle_kind(name: str) -> str:
+    """The kind of obstacle in a case, from its name.
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    str
+        ``"sphere"`` or ``"box"``.
+    """
     return "sphere" if name.startswith(("ograze", "oblock")) else "box"
 
 
 def choose(kind: str, q_mat: NDArray[np.float64]) -> tuple[list[float], NDArray[np.float64]] | None:
-    """The first placement whose end poses are clear, with ``g`` along the rest answer
-    ``Q`` (samples x joints): ``(params, g)`` or ``None``."""
+    """The first placement of an obstacle that both end poses are clear of.
+
+    Parameters
+    ----------
+    kind : str
+        The obstacle's kind.
+    q_mat : NDArray[np.float64]
+        The joint angles of the answer without the obstacle, a row per sample.
+
+    Returns
+    -------
+    tuple[list[float], NDArray[np.float64]] | None
+        The obstacle's parameters and the limits' values along that answer, or ``None``.
+    """
     p = np.array([body_points_numeric(SIX_JOINT_LINKS, q)[TOOL] for q in q_mat])
     shape = obstacle_kind(kind)
     for s in FRACTIONS:
@@ -112,6 +166,13 @@ def choose(kind: str, q_mat: NDArray[np.float64]) -> tuple[list[float], NDArray[
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    """Write the obstacle cases.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+    """
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(Path(__file__).with_name("obstacle_cases.json")))

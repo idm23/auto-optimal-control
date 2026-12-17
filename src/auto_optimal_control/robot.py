@@ -56,6 +56,24 @@ def joint_torques(
 
     ``q``, ``w`` and ``a`` are the joint angles, rates and accelerations and
     ``gravity`` the acceleration of gravity, along ``-z`` of the base frame.
+
+    Parameters
+    ----------
+    links : Sequence[Link]
+        The arm's links.
+    q : Sequence[sp.Symbol]
+        Joint angles.
+    w : Sequence[sp.Symbol]
+        Joint rates.
+    a : Sequence[sp.Symbol]
+        Joint accelerations.
+    gravity : int | sp.Expr, default 0
+        Acceleration of gravity.
+
+    Returns
+    -------
+    list[sp.Expr]
+        One torque per joint.
     """
     z = sp.Matrix([0, 0, 1])
     rate, accel_w = sp.zeros(3, 1), sp.zeros(3, 1)
@@ -94,7 +112,20 @@ def joint_torques(
 def link_frames(
     links: tuple[Link, Link, Link, Link, Link, Link], q: NDArray[np.float64],
 ) -> list[tuple[NDArray[np.float64], NDArray[np.float64]]]:
-    """Each link's rotation and origin in the base frame at joint angles ``q`` (NumPy)."""
+    """Each link's rotation and origin in the base frame at joint angles ``q`` (NumPy).
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    q : NDArray[np.float64]
+        Joint angles.
+
+    Returns
+    -------
+    list[tuple[NDArray[np.float64], NDArray[np.float64]]]
+        Each link's rotation matrix and origin.
+    """
     rot, p, out = np.eye(3), np.zeros(3), []
     for link, qi in zip(links, q, strict=True):
         ca, sa = _twist(link.alpha)
@@ -135,6 +166,20 @@ def jerk_controlled_arm(
     time ``T``, minimizing ``int sum j_i^2 / 2``, with ``|tau_i| <= tau_max_i``.
 
     params: ``T``, the ``q0``, the ``qf``, the ``tau_max``.
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    gravity : sp.Expr, default GRAVITY
+        Acceleration of gravity.
+    name : str, default 'arm'
+        Name of the problem.
+
+    Returns
+    -------
+    OptimalControlProblem
+        The problem.
     """
     n = len(links)
     t = sp.Symbol("t", real=True)
@@ -186,6 +231,22 @@ def joint_limits(
     ``q_min1..n, q_max1..n``). With jerk control a rate limit has order 2
     and an angle limit order 3: with a smooth control law the latter is only
     ever touched, never ridden (Jacobson, Lele & Speyer 1971).
+
+    Parameters
+    ----------
+    q : Sequence[sp.Symbol]
+        Joint angles.
+    w : Sequence[sp.Symbol]
+        Joint rates.
+    rates : bool, default False
+        Limit the rates.
+    positions : bool, default False
+        Limit the angles.
+
+    Returns
+    -------
+    tuple[list[PathConstraint], list[sp.Symbol]]
+        The constraints and their parameters.
     """
     n = len(q)
     constraints, params = [], []
@@ -208,7 +269,20 @@ def link_origins(
     links: tuple[Link, Link, Link, Link, Link, Link],
     q: tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol],
 ) -> list[sp.Matrix]:
-    """Each link's origin in the base frame at joint angles ``q``, as SymPy 3-vectors."""
+    """Each link's origin in the base frame at joint angles ``q``, as SymPy 3-vectors.
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    q : tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol]
+        Joint angles.
+
+    Returns
+    -------
+    list[sp.Matrix]
+        One vector per link.
+    """
     rot, p, out = sp.eye(3), sp.zeros(3, 1), []
     for link, qi in zip(links, q, strict=True):
         ca, sa = _twist(link.alpha)
@@ -240,7 +314,22 @@ def body_points(
     body: Sequence[BodyPoint] = SIX_JOINT_BODY,
 ) -> list[tuple[str, sp.Matrix, sp.Expr]]:
     """``[(name, point, radius)]``: the points of ``body`` at joint angles ``q`` (SymPy).
-    With NumPy angles, see :func:`body_points_numeric`."""
+    With NumPy angles, see :func:`body_points_numeric`.
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    q : tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol]
+        Joint angles.
+    body : Sequence[BodyPoint], default SIX_JOINT_BODY
+        The points kept clear of obstacles.
+
+    Returns
+    -------
+    list[tuple[str, sp.Matrix, sp.Expr]]
+        Each point's name, position and radius.
+    """
     o = link_origins(links, q)
     return [(name, sp.Matrix((1 - f) * o[a - 1] + f * o[b - 1]), r) for name, a, b, f, r in body]
 
@@ -250,7 +339,22 @@ def body_points_numeric(
     q: NDArray[np.float64],
     body: Sequence[BodyPoint] = SIX_JOINT_BODY,
 ) -> NDArray[np.float64]:
-    """The points of ``body`` at NumPy joint angles ``q``, an array (points x 3)."""
+    """The points of ``body`` at NumPy joint angles ``q``, an array (points x 3).
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    q : NDArray[np.float64]
+        Joint angles.
+    body : Sequence[BodyPoint], default SIX_JOINT_BODY
+        The points kept clear of obstacles.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        One row per point.
+    """
     o = [p for _, p in link_frames(links, q)]
     return np.array([(1 - float(f)) * o[a - 1] + float(f) * o[b - 1] for _, a, b, f, _ in body])
 
@@ -266,7 +370,7 @@ def obstacle_limits(
     ``kind`` is ``"sphere"`` (params ``obs_cx, obs_cy, obs_cz, obs_r``) or ``"box"``,
     a vertical box turned by ``obs_yaw`` about ``z``, with half-extents ``obs_a``
     (along the turned ``x``), ``obs_b`` and ``obs_c`` (params ``obs_cx, obs_cy, obs_cz,
-    obs_a, obs_b, obs_c, obs_yaw``). Each point, of radius ``r``, gives one limit
+    obs_a, obs_b, obs_c, obs_yaw``). Each point, of radius ``r``, gives one limit::
 
         sphere:  g = 1 - |p - c|^2 / (R + r)^2 <= 0
         box:     g = 1 - sum_i (d_i / (e_i + r))^n <= 0,   n = BOX_POWER
@@ -277,6 +381,27 @@ def obstacle_limits(
     obstacle from its core. The limits depend on the angles alone: with jerk control
     they have order 3, like the angle limits of :func:`joint_limits`, and with a
     smooth control law they are touched, never ridden.
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    q : tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol]
+        Joint angles.
+    kind : str
+        ``"sphere"`` or ``"box"``.
+    body : Sequence[BodyPoint], default SIX_JOINT_BODY
+        The points kept clear of obstacles.
+
+    Returns
+    -------
+    tuple[list[PathConstraint], list[sp.Symbol]]
+        The constraints and the obstacle's parameters.
+
+    Raises
+    ------
+    ValueError
+        For an unknown ``kind``.
     """
     centre = sp.symbols("obs_cx obs_cy obs_cz", real=True)
     c = sp.Matrix(centre)
@@ -309,7 +434,26 @@ def obstacle_values(
     body: Sequence[BodyPoint] = SIX_JOINT_BODY,
 ) -> NDArray[np.float64]:
     """The obstacle limits ``g`` of :func:`obstacle_limits` at NumPy angles: ``q`` is
-    (samples x joints), ``obs`` the obstacle's params; returns (samples x points)."""
+    (samples x joints), ``obs`` the obstacle's params; returns (samples x points).
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    q : NDArray[np.float64]
+        Joint angles, a row per sample.
+    kind : str
+        ``"sphere"`` or ``"box"``.
+    obs : NDArray[np.float64] | Sequence[float]
+        The obstacle's parameters.
+    body : Sequence[BodyPoint], default SIX_JOINT_BODY
+        The points kept clear of obstacles.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        One row per sample, one column per point.
+    """
     q = np.atleast_2d(q)
     radii = np.array([float(r) for *_, r in body])
     p = np.array([body_points_numeric(links, qi, body) for qi in q])     # samples x points x 3
@@ -348,6 +492,28 @@ def jerk_limited_arm(
     :func:`joint_limits` follow, with their params last. ``obstacle`` (``"sphere"`` or
     ``"box"``) keeps the arm out of one obstacle (:func:`obstacle_limits`), its params
     after all the others.
+
+    Parameters
+    ----------
+    links : tuple[Link, Link, Link, Link, Link, Link]
+        The arm's links.
+    gravity : sp.Expr, default GRAVITY
+        Acceleration of gravity.
+    name : str, default 'arm_min_time'
+        Name of the problem.
+    moving_ends : bool, default False
+        Make the rates and accelerations at both ends parameters.
+    rate_limits : bool, default False
+        Limit the joint rates too.
+    position_limits : bool, default False
+        Limit the joint angles too.
+    obstacle : str | None, default None
+        ``"sphere"`` or ``"box"``: an obstacle the arm keeps clear of.
+
+    Returns
+    -------
+    OptimalControlProblem
+        The problem.
     """
     n = len(links)
     t = sp.Symbol("t", real=True)

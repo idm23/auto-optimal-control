@@ -14,7 +14,7 @@ import pytest
 from fast_numerical_integration.integrators import solve_ivp
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.shooting import Tolerances
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 def fd_columns(
     f: Callable[[NDArray[np.float64]], NDArray[np.float64]], x0: ArrayLike, h: float,
 ) -> NDArray[np.float64]:
+    """The derivative of ``f`` at ``x0`` by central differences."""
     x = np.asarray(x0, dtype=float)
     cols = []
     for j in range(x.size):
@@ -54,6 +55,7 @@ CASES = {
 def test_min_time_switch_cost_and_endpoint(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """The minimum-time move switches, ends and costs as its closed form does."""
     _, _, k = compiled["min_time"]
     for a, umax in [(1.0, 1.0), (2.5, 0.5)]:
         ts = np.sqrt(a / umax)
@@ -67,6 +69,7 @@ def test_min_time_switch_cost_and_endpoint(
 
 
 def test_min_energy_cost(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """The integrated cost matches the closed form."""
     _, _, k = compiled["min_energy"]
     a, b, duration = 1.0, 0.5, 2.0
     c1, c2 = np.linalg.solve([[duration ** 3 / 6, -duration ** 2 / 2], [duration ** 2 / 2, -duration]],
@@ -82,6 +85,7 @@ def test_min_energy_cost(compiled: "Mapping[str, tuple[PontryaginSystem, Numeric
 def test_stm_matches_finite_differences_across_switches(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]", name: str,
 ) -> None:
+    """The sensitivities match finite differences across switches."""
     _, _, k = compiled[name]
     p, z0, t1 = CASES[name]
     r = expect_success(k.propagate(0.0, z0, t1, p, stm=True, param_sensitivity=True, rtol=KW.rtol, atol=KW.atol))
@@ -136,6 +140,7 @@ def test_jump_is_needed(compiled: "Mapping[str, tuple[PontryaginSystem, NumericS
 def test_low_thrust_switches_match_dense_trajectory(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """Low thrust's switch times have their reference values, in the dense trajectory too."""
     _, _num, k = compiled["low_thrust"]
     p, z0, t1 = CASES["low_thrust"]
     r = expect_success(k.propagate(0.0, z0, t1, p, cost=True, rtol=KW.rtol, atol=KW.atol))
@@ -157,6 +162,7 @@ def test_low_thrust_switches_match_dense_trajectory(
 def test_batch_equals_single_and_threads_agree(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """A batch gives each start's own result, on any number of threads."""
     _, _, k = compiled["low_thrust"]
     p, z0, t1 = CASES["low_thrust"]
     rng = np.random.default_rng(5)
@@ -204,6 +210,7 @@ def test_sampling_costates_from_the_fixed_initial_state(
 
 
 def test_gil_is_released(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Other threads run while a propagation does."""
     _, _, k = compiled["low_thrust"]
     p, z0, t1 = CASES["low_thrust"]
     z_mat0 = np.tile(z0, (64, 1))

@@ -24,8 +24,9 @@ import pytest
 import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
+from auto_optimal_control.arcs.records import arc_values
 from auto_optimal_control.examples import velocity_limited_move_bounded_exact
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.pontryagin import BoundaryArc, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint, UnitVector
 from auto_optimal_control.shooting import (
@@ -33,7 +34,6 @@ from auto_optimal_control.shooting import (
     ShootingError,
     SingleShooting,
     SolveOptions,
-    arc_values,
     continuation,
     parameter_continuation,
 )
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 def penalty_solution(
     k: "Kernels", first: float, rho_max: float, guess: tuple[float, float, int, int] = (0, 2.0, 0, 0),
 ) -> "tuple[float, ShootingSolution]":
+    """The last weight and solution of a continuation in the penalty."""
     v0 = SingleShooting(k, [first, 1.0]).solve(list(guess)).v
     path = parameter_continuation(k, [first, 1.0], "rho", np.logspace(0, np.log10(rho_max), 13),
                                   v0, solve_options=SolveOptions(tol=1e-9))
@@ -63,6 +64,7 @@ def exact(
     rho_max: float,
     guess: tuple[float, float, int, int] = (0, 2.0, 0, 0),
 ) -> "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]":
+    """The exact-arc shooting seeded from a penalty solution, its guess and its solution."""
     rho, pen = penalty_solution(k, first, rho_max, guess)
     shoot, v = MultiArcShooting.from_penalty(k, [first, 0.0], arcs, pen, [first, rho])
     return shoot, v, shoot.solve(v)
@@ -71,31 +73,37 @@ def exact(
 def fd_jacobian(
     f: Callable[[NDArray[np.float64]], NDArray[np.float64]], v: NDArray[np.float64], h: float = 1e-7,
 ) -> NDArray[np.float64]:
+    """The Jacobian of ``f`` by central differences."""
     return np.array([(f(v + h * e) - f(v - h * e)) / (2 * h) for e in np.eye(len(v))]).T
 
 
 @pytest.fixture(scope="module")
 def bd(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
+    """Kernels of Bryson and Denham's problem."""
     return compiled["bryson_denham"][2]
 
 
 @pytest.fixture(scope="module")
 def vel(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
+    """Kernels of the velocity-limited move."""
     return compiled["velocity_limited_move"][2]
 
 
 @pytest.fixture(scope="module")
 def bd_boundary(bd: "Kernels") -> "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]":
+    """Bryson and Denham's boundary arc, at ``l = 0.1``."""
     return exact(bd, 0.1, [("boundary", "x_max")], 1e4)
 
 
 @pytest.fixture(scope="module")
 def bd_touch(bd: "Kernels") -> "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]":
+    """Bryson and Denham's touch point, at ``l = 0.2``."""
     return exact(bd, 0.2, [("touch", "x_max")], 1e4)
 
 
 @pytest.fixture(scope="module")
 def vel_boundary(vel: "Kernels") -> "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]":
+    """The velocity-limited move on its limit."""
     return exact(vel, 1.2, [("boundary", "v_max")], 1e2, guess=(12.0, 6.0, 0, 0))
 
 
@@ -103,6 +111,7 @@ def vel_boundary(vel: "Kernels") -> "tuple[MultiArcShooting, NDArray[np.float64]
 def vel_bounded(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]":
+    """The same move with a bounded force."""
     k = compiled["velocity_limited_move_bounded"][2]
     v0 = SingleShooting(k, [1.2, 1.0, 8.0]).solve([12.0, 6.0, 0, 0]).v
     rho, pen = parameter_continuation(k, [1.2, 1.0, 8.0], "rho", np.logspace(0, 2, 9), v0)[-1]
@@ -139,6 +148,7 @@ def train(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
     train_smoothed: "Sequence[tuple[float, ShootingSolution]]",
 ) -> "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]":
+    """The speed-limited run in minimum time, from its smoothed solution."""
     shoot = MultiArcShooting(compiled["speed_limited_min_time"][2], TRAIN, [("boundary", "v_max")])
     v = train_smoothed[-1][1].v
     return shoot, v, shoot.solve(v)
@@ -147,6 +157,7 @@ def train(
 # --- derivation and kernels --------------------------------------------------------------------
 
 def test_boundary_arc_derivation(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """The held control and the multiplier of a boundary arc are derived."""
     arc = compiled["bryson_denham"][0].path_constraints[0].boundary
     assert isinstance(arc, BoundaryArc)
     u = compiled["bryson_denham"][0].controls[0]
@@ -161,6 +172,7 @@ def test_boundary_arc_derivation(compiled: "Mapping[str, tuple[PontryaginSystem,
 def test_bounded_controls_get_exact_arcs(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """A constraint on a bounded control's state gets an exact arc."""
     arc = compiled["velocity_limited_move_bounded"][0].path_constraints[0].boundary
     assert isinstance(arc, BoundaryArc)
     u = compiled["velocity_limited_move_bounded"][0].controls[0]
@@ -185,6 +197,7 @@ def test_saturation_guards(compiled: "Mapping[str, tuple[PontryaginSystem, Numer
 
 
 def test_unsupported_constraints_say_why() -> None:
+    """A constraint without an exact arc carries the reason."""
     t, p, v, a, j, s = sp.symbols("t p v a j s", real=True)
     # A position limit with jerk control has order 3: supported (touched, not ridden).
     prob = OptimalControlProblem(
@@ -225,6 +238,7 @@ def test_exact_arc_kernels_match_finite_differences(
     name: str,
     point: tuple[Sequence[float], Sequence[float]],
 ) -> None:
+    """The derivatives on exact arcs match finite differences."""
     k = compiled[name][2]
     z, p = np.array(point[0]), point[1]
     t, n = 0.37, k.N_STATES
@@ -259,6 +273,7 @@ def test_boundary_arc_holds_the_limit(bd: "Kernels") -> None:
 def test_bryson_denham_boundary_arc_is_exact(
     bd_boundary: "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]",
 ) -> None:
+    """The boundary arc has its closed-form cost and junctions."""
     shoot, _, sol = bd_boundary
     ell = 0.1
     assert sol.success
@@ -278,6 +293,7 @@ def test_bryson_denham_boundary_arc_is_exact(
 def test_bryson_denham_touch_point_is_exact(
     bd_touch: "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]",
 ) -> None:
+    """The touch point has its closed-form cost and time."""
     shoot, _, sol = bd_touch
     assert sol.success
     np.testing.assert_allclose(sol.lam0, [4.8, 3.2], rtol=1e-10)
@@ -292,6 +308,7 @@ def test_bryson_denham_touch_point_is_exact(
 def test_order_one_boundary_arc_is_exact(
     vel_boundary: "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]",
 ) -> None:
+    """The velocity limit's arc has its closed form."""
     shoot, _, sol = vel_boundary
     v = 1.2
     t1 = 3 * (v - 1) / (2 * v)
@@ -329,6 +346,7 @@ def test_bang_bang_boundary_arc_is_exact(
     train: "tuple[MultiArcShooting, NDArray[np.float64], ShootingSolution]",
     train_smoothed: "Sequence[tuple[float, ShootingSolution]]",
 ) -> None:
+    """The run between bounds and speed limit has its closed-form time."""
     shoot, _, sol = train
     assert sol.success and sol.nfev < 30
     assert sol.tf == pytest.approx(4.0, abs=1e-12)
@@ -376,6 +394,7 @@ def test_bang_bang_jacobian_matches_finite_differences(
 
 @pytest.mark.parametrize("case", ["bd_boundary", "bd_touch", "vel_boundary", "vel_bounded"])
 def test_jacobian_matches_finite_differences(request: "TopRequest", case: str) -> None:
+    """The shooting Jacobian matches finite differences."""
     shoot, v, sol = request.getfixturevalue(case)
     for w in (v, sol.v):                     # at the penalty guess and at the solution
         res, jac = shoot.residual_jacobian(w)
@@ -399,6 +418,7 @@ def test_wrong_structure_shows_as_a_free_arc_violation(bd: "Kernels") -> None:
 
 
 def test_validation(bd: "Kernels", compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Impossible arc structures are refused with a reason."""
     with pytest.raises(ValueError, match="touch points"):
         MultiArcShooting(compiled["velocity_limited_move"][2], [1.2, 0.0], [("touch", 0)])
     with pytest.raises(ValueError, match="arc kind"):

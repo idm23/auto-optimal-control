@@ -15,9 +15,9 @@ import pytest
 import sympy as sp
 
 from auto_optimal_control import examples
-from auto_optimal_control.expressions import substitute
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem, UnitVector
+from auto_optimal_control.symbolic.expressions import substitute
 
 if TYPE_CHECKING:
     from numpy.random import Generator
@@ -26,16 +26,19 @@ if TYPE_CHECKING:
 
 
 def same(a: sp.Expr, b: sp.Expr) -> bool:
+    """Whether two expressions simplify to the same one."""
     return sp.simplify(sp.sympify(a) - sp.sympify(b)) == 0
 
 
 def syms(system: "PontryaginSystem", *names: str) -> list[sp.Symbol]:
+    """The system's symbols of the given names."""
     table = {s.name: s for s in (*system.states, *system.costates, *system.controls,
                                  *system.params, system.time)}
     return [table[n] for n in names]
 
 
 def test_zermelo() -> None:
+    """Zermelo's problem has its textbook control law, Hamiltonian and costate equations."""
     s = derive(examples.zermelo())
     y, lx, ly, ux, uy, v, k = syms(s, "y", "lam_x", "lam_y", "u_x", "u_y", "V", "k")
     norm = sp.sqrt(lx ** 2 + ly ** 2)
@@ -54,6 +57,7 @@ def test_zermelo() -> None:
 
 
 def test_double_integrator_min_time_is_bang_bang() -> None:
+    """The minimum-time double integrator has a bang-bang law."""
     s = derive(examples.double_integrator_min_time())
     lx, lv, u, umax, v = syms(s, "lam_x", "lam_v", "u", "u_max", "v")
     (sw,) = s.switching_functions
@@ -66,6 +70,7 @@ def test_double_integrator_min_time_is_bang_bang() -> None:
 
 
 def test_min_energy_unconstrained_and_saturated() -> None:
+    """The minimum-energy law, with and without bounds on the control."""
     s = derive(examples.double_integrator_min_energy())
     lx, lv, u, v = syms(s, "lam_x", "lam_v", "u", "v")
     assert s.control_law[u] == -lv
@@ -83,6 +88,7 @@ def test_min_energy_unconstrained_and_saturated() -> None:
 
 
 def test_soft_terminal_transversality() -> None:
+    """A terminal cost gives the final costates."""
     s = derive(examples.soft_terminal_lq())
     w = syms(s, "w")[0]
     bc = s.boundary
@@ -92,6 +98,7 @@ def test_soft_terminal_transversality() -> None:
 
 
 def test_low_thrust_primer_vector_and_switching_function() -> None:
+    """Low thrust points along the primer vector, its throttle set by a switching function."""
     s = derive(examples.planar_low_thrust_fuel())
     lvx, lvy, lm, m, thrust, c, ax, ay, delta = syms(
         s, "lam_v_x", "lam_v_y", "lam_m", "m", "T_max", "c", "a_x", "a_y", "delta")
@@ -112,6 +119,7 @@ def test_low_thrust_primer_vector_and_switching_function() -> None:
 
 
 def test_free_initial_state_gives_zero_costate() -> None:
+    """The costate of a free initial state starts at zero."""
     t, x, u = sp.symbols("t x u", real=True)
     s = derive(OptimalControlProblem(time=t, states=[x], controls=[u], dynamics=[u],
                                      running_cost=(x - 1) ** 2 + u ** 2, final_time=1))
@@ -119,6 +127,7 @@ def test_free_initial_state_gives_zero_costate() -> None:
 
 
 def test_time_varying_problem() -> None:
+    """Dynamics that depend on time are derived, and the system is not autonomous."""
     t, x, u = sp.symbols("t x u", real=True)
     s = derive(OptimalControlProblem(time=t, states=[x], controls=[u], dynamics=[t * u],
                                      running_cost=u ** 2 / 2, initial_state=[0],
@@ -128,6 +137,7 @@ def test_time_varying_problem() -> None:
 
 
 def test_multiple_unconstrained_controls_are_solved_jointly() -> None:
+    """Unbounded controls coupled in the cost are solved together."""
     t, x, y, u1, u2 = sp.symbols("t x y u1 u2", real=True)
     s = derive(OptimalControlProblem(
         time=t, states=[x, y], controls=[u1, u2], dynamics=[u1 + u2, u1 - u2],
@@ -139,6 +149,7 @@ def test_multiple_unconstrained_controls_are_solved_jointly() -> None:
 
 
 def test_derivation_errors() -> None:
+    """Problems without a minimizing control are refused with a reason."""
     t, x, u, ux, uy = sp.symbols("t x u u_x u_y", real=True)
     base = {"time": t, "states": [x], "initial_state": [0], "final_time": 1}
     with pytest.raises(ValueError, match="positive"):          # concave in u: no minimum
@@ -170,6 +181,7 @@ _all_examples = examples.all_examples
 
 @pytest.fixture(scope="module")
 def derived() -> "dict[str, PontryaginSystem]":
+    """Every example, derived."""
     return {name: derive(p) for name, p in _all_examples().items()}
 
 
@@ -199,6 +211,7 @@ def _random_admissible_control(
 
 @pytest.mark.parametrize("name", list(_all_examples()))
 def test_control_law_minimizes_hamiltonian(derived: "Mapping[str, PontryaginSystem]", name: str) -> None:
+    """The control law minimizes the Hamiltonian over the admissible controls."""
     s = derived[name]
     rng = np.random.default_rng(1)
     args = sorted((a for a in s.hamiltonian_full.free_symbols if isinstance(a, sp.Symbol)), key=str)

@@ -98,7 +98,7 @@ The census found these bugs on its way:
   24341 s for `jincl3` and `incl4` in a probe). Then, with the draws bounded, one draw's
   root-find could still carry a case far past it (551 s and 761 s under a 300 s cap in
   this census, which ran before the fix). Now `Homotopy.solve` sets
-  `SingleShooting.deadline` and every propagation past it fails at once.
+  `SolveScope.deadline` and every propagation past it fails at once.
 - **`trajectory()` was not the extremal solved.** `SingleShooting.trajectory` integrated
   at the kernels' default tolerances, not the shooting's own. Replayed that way, a
   minimum-fuel raise with 8 switches gained a ninth and missed its target by 0.018. The

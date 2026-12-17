@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 
 @pytest.mark.slow
 def test_cart_pole_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
+    """The cart-pole's solve is recorded and rendered."""
     pytest.importorskip("matplotlib")
     from visuals import cart_pole
 
@@ -38,6 +39,7 @@ def test_cart_pole_recording_and_animation(kernel_cache: Path, tmp_path: Path) -
 
 @pytest.mark.slow
 def test_earth_mars_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
+    """The Earth-Mars transfer's solve is recorded and rendered."""
     pytest.importorskip("matplotlib")
     from visuals import earth_mars
 
@@ -58,6 +60,7 @@ def test_earth_mars_recording_and_animation(kernel_cache: Path, tmp_path: Path) 
 
 @pytest.mark.slow
 def test_bryson_denham_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
+    """Bryson and Denham's solve is recorded and rendered."""
     pytest.importorskip("matplotlib")
     from visuals import bryson_denham
 
@@ -75,6 +78,7 @@ def test_bryson_denham_recording_and_animation(kernel_cache: Path, tmp_path: Pat
 
 @pytest.mark.slow
 def test_velocity_limit_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
+    """The velocity-limited move's solve is recorded and rendered."""
     pytest.importorskip("matplotlib")
     from visuals import velocity_limit
 
@@ -92,6 +96,7 @@ def test_velocity_limit_recording_and_animation(kernel_cache: Path, tmp_path: Pa
 
 @pytest.mark.slow
 def test_speed_limit_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
+    """The speed-limited run's solve is recorded and rendered."""
     pytest.importorskip("matplotlib")
     from visuals import speed_limit
 
@@ -108,6 +113,7 @@ def test_speed_limit_recording_and_animation(kernel_cache: Path, tmp_path: Path)
 
 
 def test_every_suite_states_its_problem() -> None:
+    """Each animation has the text of its title card."""
     pytest.importorskip("matplotlib")
     from animate import SUITES
 
@@ -119,6 +125,7 @@ def test_every_suite_states_its_problem() -> None:
 
 @pytest.mark.slow
 def test_goddard_recording_and_animation(kernel_cache: Path, tmp_path: Path) -> None:
+    """Goddard's solve is recorded and rendered."""
     pytest.importorskip("matplotlib")
     from visuals import goddard
 

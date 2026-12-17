@@ -47,6 +47,10 @@ each carries its own docstring: use `help(kernels.propagate)`.
 .. automodule:: auto_optimal_control.embedding
 ```
 
+```{eval-rst}
+.. automodule:: auto_optimal_control.polishing
+```
+
 ## NumPy evaluation
 
 ```{eval-rst}
@@ -69,4 +73,32 @@ each carries its own docstring: use `help(kernels.propagate)`.
 
 ```{eval-rst}
 .. automodule:: auto_optimal_control.robot
+```
+
+## Orbit transfers
+
+```{eval-rst}
+.. automodule:: auto_optimal_control.orbits
+```
+
+```{eval-rst}
+.. automodule:: auto_optimal_control.averaged
+```
+
+## Problems without a unique solution
+
+```{eval-rst}
+.. automodule:: auto_optimal_control.policy
+```
+
+## Conjugate times
+
+```{eval-rst}
+.. automodule:: auto_optimal_control.conjugate
+```
+
+## The rules of the search
+
+```{eval-rst}
+.. automodule:: auto_optimal_control.route.rules
 ```

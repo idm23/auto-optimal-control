@@ -64,13 +64,39 @@ class _Recorded:
 
 def per_mass(force: "Force") -> bool:
     """Whether the force model's acceleration is a force divided by the spacecraft's
-    mass (it has a ``spacecraft`` with a ``mass``)."""
+    mass (it has a ``spacecraft`` with a ``mass``).
+
+    Parameters
+    ----------
+    force : Force
+        The force model.
+
+    Returns
+    -------
+    bool
+        Whether it acts on the spacecraft's surface.
+    """
     return getattr(getattr(force, "spacecraft", None), "mass", None) is not None
 
 
 def segments(propagator: Propagator, t0: float, t1: float) -> list[tuple[float, float]]:
     """The propagator's segments ``(t_a, t_b)`` (seconds since its epoch) covering
-    ``[t0, t1]``, in order."""
+    ``[t0, t1]``, in order.
+
+    Parameters
+    ----------
+    propagator : Propagator
+        The propagator.
+    t0 : float
+        Start of the interval, in seconds since its epoch.
+    t1 : float
+        End of the interval.
+
+    Returns
+    -------
+    list[tuple[float, float]]
+        The segments' ends.
+    """
     out: list[tuple[float, float]] = []
     t = float(t0)
     while True:
@@ -105,6 +131,31 @@ def perturbation(
     elements and mass (in units of the initial mass; SymPy symbols), the radial,
     transverse and normal components of the acceleration in canonical units, as SymPy
     expressions of them. It is ``mass_dependent`` when some force is on the surface.
+
+    Parameters
+    ----------
+    forces : Sequence[Force]
+        The force models.
+    epoch : Epoch | None
+        The transfer's ``t = 0``.
+    horizon : float
+        Latest time the transfer may reach, in seconds.
+    units : CanonicalUnits
+        The transfer's canonical units.
+    rotation : ArrayLike | None, default None
+        Rotation from the GCRF to the transfer's frame (default: none).
+    name : str, default 'forces'
+        Name of the perturbation.
+
+    Returns
+    -------
+    ForcePerturbation
+        The perturbation, called as ``accel(t, elements, m=1)``.
+
+    Raises
+    ------
+    TypeError
+        If a force's event has no guard on the graph.
     """
     forces = [_Recorded(f) if per_mass(f) else f for f in forces]
     prop = Propagator(forces, epoch=epoch, name=name)
@@ -196,6 +247,7 @@ class ForcePerturbation:
     def __call__(
         self, time: sp.Symbol, elements: Sequence[sp.Symbol], m: int | sp.Symbol = 1,
     ) -> "list[sp.Expr | Outlined]":
+        """The acceleration's radial, transverse and normal components."""
         symbols = self._symbols(time, elements)
         out: list[sp.Expr | Outlined] = [self.graph.outlined(i, symbols) for i in self._rtn]
         if self._rtn_surface:
@@ -204,7 +256,20 @@ class ForcePerturbation:
 
     def kinks(self, time: sp.Symbol, elements: Sequence[sp.Symbol]) -> "list[sp.Expr | Outlined]":
         """The guards of the perturbation's kinks and jumps: the segments' ends inside
-        the horizon (in the transfer's time), then the forces' own events."""
+        the horizon (in the transfer's time), then the forces' own events.
+
+        Parameters
+        ----------
+        time : sp.Symbol
+            The transfer's time.
+        elements : Sequence[sp.Symbol]
+            The modified equinoctial elements.
+
+        Returns
+        -------
+        list[sp.Expr | Outlined]
+            The guards, each zero at its kink.
+        """
         symbols = self._symbols(time, elements)
         ends: list[sp.Expr | Outlined] = [time - sp.Float(b) for b in self._ends]
         return ends + [self.graph.outlined(i, symbols) for i in self._guards]

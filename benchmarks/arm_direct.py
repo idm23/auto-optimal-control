@@ -29,6 +29,13 @@ logger = logging.getLogger(__name__)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    """Run the direct method on the census's cases, for comparison.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+    """
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", nargs="+")

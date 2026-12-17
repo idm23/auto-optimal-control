@@ -4,16 +4,17 @@ from typing import NoReturn
 import numpy as np
 from numpy.typing import NDArray
 
-from auto_optimal_control.diagnostics import Diagnostics
 from auto_optimal_control.homotopy import Homotopy
-from auto_optimal_control.pipeline import STEP_FAILED_SIZE, Pipeline, RouteState, StepContext, default_pipelines, is_on
+from auto_optimal_control.route.contexts import STEP_FAILED_SIZE, RouteState, StepContext
+from auto_optimal_control.route.diagnostics import Diagnostics
+from auto_optimal_control.route.pipeline import Pipeline, default_pipelines, is_on
 from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution, SingleShooting
 
 
 def _h(**switches: bool) -> Homotopy:
     """The little of a Homotopy that the step's rules read: every rule's switch off but
     those named, with nothing compiled."""
-    from auto_optimal_control.rules import RULES
+    from auto_optimal_control.route.rules import RULES
     h = Homotopy.__new__(Homotopy)
     for r in RULES:
         name = r.switch.partition("=")[0]
@@ -56,6 +57,7 @@ def _ctx(h: Homotopy, located: float | None = None) -> StepContext:
 
 
 def test_the_predictor_composes_its_rules_best_first() -> None:
+    """The predictor's candidates come from its rules, best first."""
     off, on = _h(), _h(quadratic_predictor=True)
     p = default_pipelines().predict
     secant_and_last = [g for got in p.collect(_ctx(off)) for g in got]
@@ -67,6 +69,7 @@ def test_the_predictor_composes_its_rules_best_first() -> None:
 
 
 def test_a_failed_step_takes_the_first_rule_that_answers() -> None:
+    """A failed step takes the answer of the first rule that has one."""
     h = _h(locate_births=True)
     p = default_pipelines().step_failed_size
     assert p.first(_ctx(h)) == 0.05                       # halving
@@ -76,6 +79,7 @@ def test_a_failed_step_takes_the_first_rule_that_answers() -> None:
 
 
 def test_a_rule_of_ones_own_slots_into_a_hook() -> None:
+    """A rule written outside the package can be added to a hook."""
     class Third:
         name, hook, fires = None, STEP_FAILED_SIZE, False
 

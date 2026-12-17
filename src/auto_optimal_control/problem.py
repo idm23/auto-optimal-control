@@ -67,6 +67,7 @@ class Box:
 
     @property
     def controls(self) -> tuple[sp.Symbol]:
+        """The one control, as a tuple."""
         return (self.control,)
 
 
@@ -170,7 +171,7 @@ class OptimalControlProblem:
     name : str
     certified : Certified, optional
         Properties the constructor has proved about its own expressions, by
-        name, each ``(holds, lemma)``; read by :func:`~auto_optimal_control.certificates.certify`.
+        name, each ``(holds, lemma)``; read by :func:`~auto_optimal_control.symbolic.certificates.certify`.
     """
 
     def __init__(
@@ -204,7 +205,7 @@ class OptimalControlProblem:
         #: The graph the expressions' outlined steps live on, when they have one
         #: (:func:`~auto_optimal_control.averaged.averaged_transfer`).
         self.graph: Graph | None = None
-        # Properties proved by the constructor (see auto_optimal_control.certificates).
+        # Properties proved by the constructor (see auto_optimal_control.symbolic.certificates).
         self.certified = certified if certified is not None else Certified()
         if not self.states:
             raise ValueError("at least one state is required")
@@ -264,6 +265,7 @@ class OptimalControlProblem:
 
     @property
     def free_final_time(self) -> bool:
+        """Whether the final time is free."""
         return self.final_time is None
 
     def _as_state_dict(self, values: Mapping[sp.Symbol, Value], what: str) -> dict[sp.Symbol, sp.Expr]:

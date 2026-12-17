@@ -73,6 +73,33 @@ def low_thrust_transfer(
     ``Jbar_2 .. Jbar_degree``, last: the target then stays put, and smooth, while a
     continuation moves ``J_n`` and ``w`` (a perturbation's field may hold the zonal terms),
     and the forces' kinks (eclipses, the atmosphere's tables) stay out of it.
+
+    Parameters
+    ----------
+    objective : str, default 'time'
+        ``"time"`` or ``"fuel"``.
+    zonal_degree : int, default 2
+        Highest zonal harmonic (1: a point mass).
+    free_node : bool, default False
+        Leave the target's node free: only its inclination is fixed.
+    perturbation : Callable[..., list[sp.Expr | Outlined]] | None, default None
+        Other accelerations, weighted by the parameter ``w``.
+    target : str, default 'osculating'
+        ``"osculating"``, ``"mean"`` or ``"zonal_mean"``: what the final elements are compared with.
+    name : str | None, default None
+        Name of the problem (default: from the options).
+
+    Returns
+    -------
+    OptimalControlProblem
+        The problem.
+
+    Raises
+    ------
+    ValueError
+        For an unknown ``objective`` or ``target``.
+    TypeError
+        If a mean target is asked for with a perturbation that has no graph.
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")

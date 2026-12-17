@@ -8,19 +8,22 @@ import pytest
 import sympy as sp
 
 from auto_optimal_control import examples
-from auto_optimal_control.homotopy import BAR, Homotopy, HomotopySuccess, barrier, exact, regularize
+from auto_optimal_control.homotopy import Homotopy, HomotopySuccess, barrier, exact, regularize
 from auto_optimal_control.pontryagin import BARRIER_POWER, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
+from auto_optimal_control.route.constants import BAR
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def bryson_denham_cost(ell: float) -> float:
+    """The closed-form cost on the boundary arc, ``ell < 1/6``."""
     return 4 / (9 * ell)                   # ell < 1/6: an order-2 boundary arc
 
 
 def test_the_barrier_problem_takes_the_penalty_weights_places() -> None:
+    """The barrier problem's weights take the places of the penalty's."""
     problem = examples.jerk_limited_move()
     reg, _, rhos = regularize(problem)
     bar, _eps, deltas = barrier(problem)
@@ -55,6 +58,7 @@ def test_a_barrier_enters_h_and_the_costates_after_the_control_law() -> None:
 
 @pytest.mark.parametrize("ell, kind", [(0.1, "boundary"), (0.2, "touch")])
 def test_the_barrier_route_finds_bryson_denhams_structure(kernel_cache: "Path", ell: float, kind: str) -> None:
+    """The barrier route finds the boundary arc of Bryson and Denham's problem."""
     h = Homotopy(examples.bryson_denham(), cache_dir=kernel_cache)
     h.barrier_route = True
     r = h.solve([ell, 0.0], ([-10, -10], [10, 10]))

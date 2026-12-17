@@ -20,6 +20,18 @@ logger = logging.getLogger(__name__)
 
 
 def table(results: Sequence[Result]) -> str:
+    """The results as a Markdown table.
+
+    Parameters
+    ----------
+    results : Sequence[Result]
+        The results.
+
+    Returns
+    -------
+    str
+        The text.
+    """
     lines = ["| Benchmark | Quantity | Indirect (this package) | Reference | Rel. diff | Source | Time (s) |",
              "|---|---|---|---|---|---|---|"]
     for r in results:
@@ -29,6 +41,18 @@ def table(results: Sequence[Result]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the benchmarks and print their table.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+
+    Returns
+    -------
+    int
+        The process's exit code.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("names", nargs="*", help="benchmarks to run (default: all)")
     parser.add_argument("--cache-dir", default=None, help="kernel build cache")

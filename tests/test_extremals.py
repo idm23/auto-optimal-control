@@ -28,12 +28,14 @@ TOL = {"method": "DOP853", "rtol": 1e-12, "atol": 1e-12}
 
 
 def numeric(problem: "OptimalControlProblem") -> NumericSystem:
+    """The NumPy reference of a problem."""
     return NumericSystem(derive(problem))
 
 
 def hamiltonian_along(
     num: NumericSystem, sol: "OdeSolution", t: NDArray[np.float64], p: Sequence[float],
 ) -> NDArray[np.float64]:
+    """The Hamiltonian at times ``t`` of a solution."""
     return np.array([num.hamiltonian(ti, sol(ti), p) for ti in t])
 
 
@@ -95,6 +97,7 @@ def _min_energy_costates(a: float, b: float, duration: float) -> NDArray[np.floa
 
 
 def test_min_energy_double_integrator_and_its_cost() -> None:
+    """The minimum-energy move follows its closed form, and so does its cost."""
     num = numeric(examples.double_integrator_min_energy())
     a, b, duration = 1.0, 0.5, 2.0
     p = [duration, a, b]
@@ -113,6 +116,7 @@ def test_min_energy_double_integrator_and_its_cost() -> None:
 
 
 def test_saturated_control_clips_and_conserves_h() -> None:
+    """A clipped control stays within its bounds and conserves the Hamiltonian."""
     num = numeric(examples.double_integrator_min_energy(bounded=True))
     a, b, duration = 1.0, 0.5, 2.0
     c1, c2 = _min_energy_costates(a, b, duration)
@@ -130,6 +134,7 @@ def test_saturated_control_clips_and_conserves_h() -> None:
 
 
 def test_soft_terminal_cost_transversality() -> None:
+    """The extremal meets the terminal cost's transversality condition."""
     num = numeric(examples.soft_terminal_lq())
     duration, w, a = 2.0, 3.0, 1.5
     lam = w * a / (1 + w * duration)

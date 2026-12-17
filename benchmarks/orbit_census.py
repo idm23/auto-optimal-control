@@ -43,10 +43,10 @@ from pathlib import Path
 import numpy as np
 from analytical_astro_prop import EARTH, CanonicalUnits, keplerian_to_equinoctial
 
-from auto_optimal_control import rules
-from auto_optimal_control.diagnostics import COUNTERS, Diagnostics
 from auto_optimal_control.homotopy import Homotopy, HomotopyResult, HomotopySuccess
 from auto_optimal_control.orbits import low_thrust_transfer
+from auto_optimal_control.route import rules
+from auto_optimal_control.route.diagnostics import COUNTERS, Diagnostics
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
 from orbit_export import CensusRow, OrbitCase, export_case, write_manifest
@@ -88,20 +88,55 @@ class Census:
 
 def edelbaum(a0: float, i0: float, af: float, i_f: float) -> float:
     """Edelbaum's dv between circular orbits of radii ``a0``, ``af`` and inclinations
-    ``i0``, ``i_f`` (degrees)."""
+    ``i0``, ``i_f`` (degrees).
+
+    Parameters
+    ----------
+    a0 : float
+        Radius of the initial orbit.
+    i0 : float
+        Its inclination, in degrees.
+    af : float
+        Radius of the final orbit.
+    i_f : float
+        Its inclination, in degrees.
+
+    Returns
+    -------
+    float
+        The change of speed.
+    """
     v0, vf = a0 ** -0.5, af ** -0.5
     return float(np.sqrt(v0 ** 2 + vf ** 2
                          - 2 * v0 * vf * np.cos(np.pi / 2 * np.radians(abs(i_f - i0)))))
 
 
 def case_names() -> list[str]:
+    """The census's cases, in the order they run.
+
+    Returns
+    -------
+    list[str]
+        The names.
+    """
     sizes = {**{fam: len(ladder) for fam, (_, ladder) in FAMILIES.items()},
              "fuel": len(FUEL_RUNGS) * len(FUEL_FACTORS)}
     return [f"{j}{fam}{i}" for fam, n in sizes.items() for j in ("", "j") for i in range(n)]
 
 
 def case(name: str) -> OrbitCase:
-    """The census case ``name``: its family, J2, thrust, parameters and search boxes."""
+    """The census case ``name``: its family, J2, thrust, parameters and search boxes.
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    OrbitCase
+        The case.
+    """
     known = set(FAMILIES) | {"fuel"}
     j2 = name.startswith("j") and name[1:].rstrip("0123456789") in known
     base = name[1:] if j2 else name
@@ -129,11 +164,23 @@ def case(name: str) -> OrbitCase:
 
 
 def neighbours(name: str) -> list[str]:
-    """The cases ``name`` starts from, nearest first: for a J2 case its two-body twin,
-    then the case before it on its ladder (the thrust above; for minimum fuel the
-    shorter ``t_f`` at the same thrust, then the same ``t_f`` factor at the thrust
-    above). A census runs each family's ladder in order,
-    two-body first, so these come before ``name``."""
+    """The cases a case starts from, nearest first.
+
+    For a J2 case its two-body twin, then the case before it on its ladder (the thrust
+    above; for minimum fuel the shorter ``t_f`` at the same thrust, then the same ``t_f``
+    factor at the thrust above). A census runs each family's ladder in order, two-body
+    first, so these come before it.
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    list[str]
+        Their names.
+    """
     case(name)                                   # a KeyError for no such case
     j = "j" if name.startswith("j") and name[1:].rstrip("0123456789") in (*FAMILIES, "fuel") \
         else ""
@@ -197,7 +244,20 @@ def _homotopy(census: Census, objective: str) -> Homotopy:
 
 
 def run(census: Census, name: str) -> CensusRow:
-    """Solve case ``name``: its census row (a case that raises is a failed row)."""
+    """Solve case ``name``: its census row (a case that raises is a failed row).
+
+    Parameters
+    ----------
+    census : Census
+        The census's settings and solvers.
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    CensusRow
+        The row.
+    """
     c: OrbitCase | None = None
     r: HomotopyResult | None = None
     try:
@@ -252,9 +312,21 @@ def _export(census: Census, name: str, c: OrbitCase, row: CensusRow, r: Homotopy
 
 
 def all_neighbours(name: str) -> list[str]:
-    """Every solved case next to ``name``, either way: its twin (J2 or two-body) and the
-    cases beside it on its ladder (for minimum fuel: the next ``t_f`` at the same thrust,
-    and the same ``t_f`` factor at the next thrust)."""
+    """Every solved case next to a case, either way.
+
+    Its twin (J2 or two-body) and the cases beside it on its ladder (for minimum fuel:
+    the next ``t_f`` at the same thrust, and the same ``t_f`` factor at the next thrust).
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    list[str]
+        Their names.
+    """
     case(name)
     j = "j" if name.startswith("j") and name[1:].rstrip("0123456789") in (*FAMILIES, "fuel") \
         else ""
@@ -273,9 +345,24 @@ def all_neighbours(name: str) -> list[str]:
 
 
 def sweep(census: Census, name: str, row: CensusRow) -> CensusRow:
-    """Case ``name`` again from every solved neighbour (:func:`all_neighbours`), keeping
-    the extremal of least objective: the census row, changed if one is less than the
-    answer it has (its time stays the first solve's; ``sweep_sec`` is the sweep's)."""
+    """Solve a case again from every solved neighbour, and keep the least objective.
+
+    The row keeps the first solve's time; ``sweep_sec`` is the sweep's.
+
+    Parameters
+    ----------
+    census : Census
+        The census's settings and solvers.
+    name : str
+        The case's name.
+    row : CensusRow
+        The case's row.
+
+    Returns
+    -------
+    CensusRow
+        The row, changed if a neighbour led to a lower cost.
+    """
     c = case(name)
     h = _homotopy(census, c["objective"])
     starts = [census.solved[n] for n in all_neighbours(name) if n in census.solved]
@@ -301,6 +388,13 @@ def sweep(census: Census, name: str, row: CensusRow) -> CensusRow:
 
 
 def summary(rows: Sequence[CensusRow]) -> None:
+    """Log how many cases solved, and how fast.
+
+    Parameters
+    ----------
+    rows : Sequence[CensusRow]
+        The census's rows.
+    """
     ok = [r for r in rows if r["exact"]]
     secs = sorted(r["sec"] for r in ok)
     logger.info(f"solved {len(ok)} of {len(rows)}; under 60 s: {sum(s < 60 for s in secs)}; "
@@ -322,6 +416,13 @@ def summary(rows: Sequence[CensusRow]) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    """Run the census from the command line.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+    """
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")

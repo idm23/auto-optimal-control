@@ -17,6 +17,7 @@ from problems import ALL
 @pytest.mark.slow
 @pytest.mark.parametrize("name", list(ALL))
 def test_benchmark_matches_literature(name: str, kernel_cache: Path) -> None:
+    """Each benchmark is within its tolerance of the published value."""
     for r in ALL[name](cache_dir=kernel_cache):
         assert r.ok, f"{r.benchmark} {r.quantity}: {r.value!r} vs {r.reference!r} ({r.source})"
         if "residual" in r.details:

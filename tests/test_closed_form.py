@@ -10,9 +10,9 @@ from numpy.typing import NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.build import build_kernels
-from auto_optimal_control.closed_form import IntegratorChains
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.closed_form import IntegratorChains
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost, analyze
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.shooting import MultiArcShooting
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="module")
 def s_curve(kernel_cache: "Path") -> "Kernels":
+    """Kernels of the jerk-limited move with a secondary cost."""
     stated = examples.jerk_limited_move()
     problem = SecondaryCost(0.01).apply(stated, analyze(stated))
     return build_kernels(derive(problem), name="s_curve_clipped", cache_dir=kernel_cache)
@@ -34,6 +35,7 @@ def s_curve(kernel_cache: "Path") -> "Kernels":
 
 @pytest.fixture(scope="module")
 def two_link(kernel_cache: "Path") -> "Kernels":
+    """Kernels of the two-link arm in minimum time, up to two limits held at once."""
     stated = examples.two_link_arm_min_time()
     problem = SecondaryCost(0.01).apply(stated, analyze(stated))
     return build_kernels(derive(problem, outline_above=0, simultaneous=2),

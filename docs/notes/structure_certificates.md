@@ -83,7 +83,7 @@ where $E_B$ holds the unit rows of the held jerks and $\sigma_S$ the signs.
 | C6 | Time reversal maps the problem to itself (Lemma F) | exact for the dynamics and cost; for Newton-Euler torques, by construction |
 | C7 | Cyclic states: in no dynamics, cost or limit (Lemma G) | exact: free symbols |
 
-All seven are computed by `auto_optimal_control.certificates.certify`. On the
+All seven are computed by `auto_optimal_control.symbolic.certificates.certify`. On the
 six-joint arm this takes about a second.
 
 ## Lemmas proved here
@@ -2394,7 +2394,7 @@ like, not how Newton or the route gets there. So each rule now states:
 | Effectiveness | a lemma about the solver's own problem (regularity, convergence from the seed, a predictor's error), or "heuristic" |
 | Prediction | the failure class it should reduce (`Diagnostics`), written down before the run |
 
-The rules as they stand, in `auto_optimal_control.rules`:
+The rules as they stand, in `auto_optimal_control.route.rules`:
 
 | Rule | Hook | Lemmas | Effectiveness | Targets | Measured | Default |
 |---|---|---|---|---|---|---|

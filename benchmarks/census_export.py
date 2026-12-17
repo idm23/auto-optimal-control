@@ -21,7 +21,6 @@ from typing import NotRequired, TypeAlias, TypedDict
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.diagnostics import DiagnosticsRecord, Json
 from auto_optimal_control.homotopy import HomotopyResult, HomotopySuccess
 from auto_optimal_control.robot import (
     BOX_POWER,
@@ -31,6 +30,7 @@ from auto_optimal_control.robot import (
     link_frames,
     obstacle_values,
 )
+from auto_optimal_control.route.diagnostics import DiagnosticsRecord, Json
 
 N_SAMPLES = 160
 
@@ -79,19 +79,29 @@ def export_case(
     torques: Torques | None = None, rates: bool | None = None, positions: Sequence[int] | bool | None = None,
     obstacle: str | None = None,
 ) -> None:
-    """Write ``<out_dir>/<name>.json``.
+    """Write a case's data for the census page, ``<out_dir>/<name>.json``.
 
-    ``params`` is the case's parameter vector ([q0, qf, jerk limits, torque limits],
-    then rate limits for a rate case, then ``q_min``, ``q_max`` for a position case),
-    ``row`` the census row (``exact``, ``sec``, ``tf``, ``msg``, and for a rate or
-    position case ``orders``: which limits the answer holds), ``result`` the solve result
-    when exact, and ``torques(Q, W, A)`` the joint torques at sampled states. ``rates``
-    and ``positions`` say which limits the case has (by default: rates when there are
-    30 parameters, positions never); ``positions`` may be the list of joints whose
-    position limits bind. ``obstacle`` (``"sphere"`` or ``"box"``) says the case's last
-    params are an obstacle's (:func:`~auto_optimal_control.robot.obstacle_limits`): the
-    file then gives the obstacle, the body points that must clear it and, for a solved
-    case, each point's ``g`` along the motion (``clearance``)."""
+    Parameters
+    ----------
+    out_dir : str | Path
+        Where the file is written.
+    name : str
+        The case's name.
+    params : ArrayLike
+        The case's parameter vector: both ends, the jerk and torque limits, then its rate or position limits.
+    row : ArmRow
+        The census row.
+    result : HomotopyResult | None, default None
+        The solve's result, when exact.
+    torques : Torques | None, default None
+        The joint torques along sampled angles, rates and accelerations.
+    rates : bool | None, default None
+        Whether the case has rate limits (default: from its name).
+    positions : Sequence[int] | bool | None, default None
+        The joints with position limits, or whether all have them (default: from its name).
+    obstacle : str | None, default None
+        The obstacle's kind.
+    """
     p = np.asarray(params, dtype=float)
     q0, qf, jerk, tau = p[:6], p[6:12], p[12:18], p[18:24]
     if rates is None:
@@ -147,7 +157,18 @@ def export_case(
 
 
 def write_manifest(out_dir: str | Path) -> int:
-    """List every case file in ``out_dir`` in ``manifest.json``; returns how many."""
+    """List every case file in ``out_dir`` in ``manifest.json``; returns how many.
+
+    Parameters
+    ----------
+    out_dir : str | Path
+        The directory.
+
+    Returns
+    -------
+    int
+        The number of files.
+    """
     out = Path(out_dir)
     cases: list[dict[str, Json]] = []
     for f in sorted(out.glob("*.json")):

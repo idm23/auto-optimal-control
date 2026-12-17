@@ -16,7 +16,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost
 from auto_optimal_control.pontryagin import OUTLINE_ABOVE_OPS
 from auto_optimal_control.shooting import MultiArcShooting, SingleShooting
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize("d", [2.0, 8.0])
 def test_a_rate_limit_ridden_at_run_time_matches_its_symbolic_arc(kernel_cache: "Path", d: float) -> None:
+    """A rate limit held at run time agrees with its symbolic arc."""
     # The jerk-limited axis with the jerk cost: at D = 8 it rides v <= V (order 2).
     hs = [Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(),
                    outline_above=above) for above in (OUTLINE_ABOVE_OPS, 0)]
@@ -180,6 +181,7 @@ LOOSE_RATES, LOOSE_ANGLES = [100.0, 100.0], [-100.0, -100.0, 100.0, 100.0]
 
 @pytest.fixture(scope="module")
 def arm(kernel_cache: "Path") -> Homotopy:
+    """The two-link arm in minimum time with rate and angle limits."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")              # the default policy's notice
         return Homotopy(examples.two_link_arm_min_time(rate_limits=True, position_limits=True),
@@ -189,12 +191,14 @@ def arm(kernel_cache: "Path") -> Homotopy:
 def solve(
     h: Homotopy, base: Sequence[float], rates: Sequence[float], angles: Sequence[float],
 ) -> "tuple[HomotopySuccess, NDArray[np.float64]]":
+    """The solution at the given limits, and its sampled trajectory."""
     r = h.solve([*base, *rates, *angles], ([-3] * 6, [3] * 6), (1.0, 20.0), seed=0)
     assert isinstance(r, HomotopySuccess), r.message
     return r, r.shooting.trajectory(r.solution.v, 4000).z
 
 
 def test_loose_joint_limits_change_nothing(arm: Homotopy) -> None:
+    """Limits the motion never reaches leave it as it was."""
     r, _ = solve(arm, ARM, LOOSE_RATES, LOOSE_ANGLES)
     assert isinstance(r, HomotopySuccess)
     assert abs(r.solution.tf - 4.164857446) < 1e-8
@@ -202,6 +206,7 @@ def test_loose_joint_limits_change_nothing(arm: Homotopy) -> None:
 
 
 def test_an_arm_rides_its_rate_limit(arm: Homotopy) -> None:
+    """The arm holds a rate limit it would exceed."""
     # The elbow's free peak rate is 0.5131; at 70% of it the elbow rides its limit twice.
     w_max = 0.7 * 0.5131
     r, z = solve(arm, ARM, [100.0, w_max], LOOSE_ANGLES)
@@ -212,6 +217,7 @@ def test_an_arm_rides_its_rate_limit(arm: Homotopy) -> None:
 
 
 def test_an_overlap_needing_too_much_jerk_is_shortened(arm: Homotopy) -> None:
+    """A stretch on two limits that needs more jerk than allowed gives way."""
     # At 90% of the shoulder's peak rate the route reaches a stretch riding both torques
     # that needs jerk 1.51 against a bound of 1: the overlap must give way.
     w_max = 0.9 * 0.6979
@@ -222,6 +228,7 @@ def test_an_overlap_needing_too_much_jerk_is_shortened(arm: Homotopy) -> None:
 
 
 def test_an_arm_touches_its_angle_limit(arm: Homotopy) -> None:
+    """The arm touches an angle limit it would pass."""
     # Rest to rest with the elbow back at 0: it swings out to +-0.049 on the way.
     base = [*ARM[:5], 0.0, *ARM[6:]]
     r, z = solve(arm, base, LOOSE_RATES, LOOSE_ANGLES)

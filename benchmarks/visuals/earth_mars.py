@@ -17,10 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from literature.results import cached_kernels
+from literature.transfers import MARS, TU, earth_mars_problem
 from matplotlib.artist import Artist
 from matplotlib.lines import Line2D
 from numpy.typing import ArrayLike, NDArray
-from problems import MARS, TU, _kernels, earth_mars_problem
 
 from auto_optimal_control.build import Kernels, Trajectory
 from auto_optimal_control.shooting import ShootingError, ShootingSolution, SingleShooting, continuation
@@ -105,12 +106,30 @@ def _sample(k: Kernels, z0: NDArray[np.float64], params: ArrayLike, tf: float, n
 
 
 def record(cache_dir: Path | None = None, seed: int = 0, n_tries: int = 200, verbose: bool = True) -> Recorded:
+    """Run the solve stages and keep what the animation needs.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    seed : int, default 0
+        Seed of the random draws.
+    n_tries : int, default 200
+        The most random draws.
+    verbose : bool, default True
+        Log the stages.
+
+    Returns
+    -------
+    Recorded
+        The recording.
+    """
     def say(msg: str) -> None:
         if verbose:
             logger.info(msg)
 
-    kh = _kernels(earth_mars_problem(True), cache_dir)
-    kf = _kernels(earth_mars_problem(False), cache_dir)
+    kh = cached_kernels(earth_mars_problem(True), cache_dir)
+    kf = cached_kernels(earth_mars_problem(False), cache_dir)
     m = MARS
     x0 = m.start()
     base = m.params()
@@ -244,6 +263,26 @@ class _Scene:
 def animate(
     data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
 ) -> Path:
+    """Render the recording.
+
+    Parameters
+    ----------
+    data : Recorded
+        What :func:`record` kept.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int, default 30
+        Frames per second.
+    dpi : int, default 100
+        Dots per inch.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+
+    Returns
+    -------
+    Path
+        Where it was written.
+    """
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
     from matplotlib.colors import LinearSegmentedColormap

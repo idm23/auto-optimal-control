@@ -31,7 +31,18 @@ Evaluation: TypeAlias = tuple[NDArray[np.float64], float]
 
 def recording(shoot: SingleShooting | MultiArcShooting) -> list[Evaluation]:
     """Keep every point the root finder evaluates on ``shoot`` from now on: the list,
-    appended to as the solve goes (a shooting's ``observer``)."""
+    appended to as the solve goes (a shooting's ``observer``).
+
+    Parameters
+    ----------
+    shoot : SingleShooting | MultiArcShooting
+        The shooting problem.
+
+    Returns
+    -------
+    list[Evaluation]
+        The evaluations, as they come.
+    """
     evaluations: list[Evaluation] = []
 
     def note(v: NDArray[np.float64], res: NDArray[np.float64]) -> None:
@@ -59,7 +70,15 @@ class Problem:
 
 def save(data: Mapping[str, ArrayLike], path: str | Path) -> None:
     """``data`` to a compressed ``.npz`` archive, as :func:`numpy.savez_compressed`
-    writes one (``.npz`` is appended to a path without it)."""
+    writes one (``.npz`` is appended to a path without it).
+
+    Parameters
+    ----------
+    data : Mapping[str, ArrayLike]
+        The arrays by name.
+    path : str | Path
+        Where the archive is written.
+    """
     path = Path(path)
     if path.suffix != ".npz":
         path = path.with_name(path.name + ".npz")
@@ -70,6 +89,18 @@ def save(data: Mapping[str, ArrayLike], path: str | Path) -> None:
 
 
 def load(path: str | Path) -> Recorded:
+    """Read an archive :func:`save` wrote.
+
+    Parameters
+    ----------
+    path : str | Path
+        The archive.
+
+    Returns
+    -------
+    Recorded
+        The arrays by name.
+    """
     with np.load(path) as f:
         return {key: f[key] for key in f.files}
 
@@ -85,7 +116,18 @@ def style() -> None:
 
 
 def header(fig: Figure) -> tuple[Text, Text]:
-    """Title and caption text artists at the top of a 16:9 figure."""
+    """Title and caption text artists at the top of a 16:9 figure.
+
+    Parameters
+    ----------
+    fig : Figure
+        The figure.
+
+    Returns
+    -------
+    tuple[Text, Text]
+        The title and the caption.
+    """
     title = fig.text(0.05, 0.94, "", fontsize=17, weight="bold")
     caption = fig.text(0.05, 0.85, "", fontsize=10.5, color=INK2, va="bottom")
     return title, caption
@@ -156,6 +198,34 @@ def write(
     ``draw`` must reset its artists when the stage changes. A
     :class:`Problem` opens the animation with a title card for
     ``card_seconds`` (stage ``"problem"``) and stays as a footer.
+
+    Parameters
+    ----------
+    fig : Figure
+        The figure.
+    draw : Draw
+        Draws one frame.
+    plan : Sequence[Frame]
+        The frames, in order.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int
+        Frames per second.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+    prefix : str, default ''
+        Start of the stills' names.
+    still_frames : Mapping[str, int] | None, default None
+        The frame saved for each stage (default: its last).
+    problem : Problem | None, default None
+        The problem's text, for a title card and a footer.
+    card_seconds : float, default 6
+        How long the title card is shown.
+
+    Returns
+    -------
+    Path
+        Where the animation was written.
     """
     import matplotlib.pyplot as plt
     from matplotlib import animation

@@ -166,6 +166,7 @@ def test_a_perturbation_averages_as_the_problems_own_j2() -> None:
 
 
 def test_the_warm_start_draws_the_averaged_answer_first() -> None:
+    """The warm start's first draw is the averaged problem's answer."""
     from auto_optimal_control.homotopy import HomotopyFailure, Regularized
     from auto_optimal_control.shooting import ShootingSolution
     lam0 = np.arange(1.0, 8.0)

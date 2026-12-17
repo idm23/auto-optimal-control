@@ -129,10 +129,12 @@ class Analysis:
 
     @property
     def degenerate(self) -> bool:
+        """Whether some controlled component's motion has no price, so is not unique."""
         return bool(self.reasons)
 
     @property
     def controlled(self) -> tuple[Component, ...]:
+        """The components that have controls."""
         return tuple(c for c in self.components if c.controls)
 
     @property
@@ -177,6 +179,16 @@ def analyze(problem: OptimalControlProblem) -> Analysis:
     """Find, from the statement alone, whether ``problem`` has a unique optimal motion.
 
     Returns an :class:`Analysis`; see the module docs for the rules.
+
+    Parameters
+    ----------
+    problem : OptimalControlProblem
+        The problem.
+
+    Returns
+    -------
+    Analysis
+        The components, and what prices each one's motion.
     """
     x, u = problem.states, problem.controls
     variables = set(x) | set(u)
@@ -312,12 +324,38 @@ class SecondaryCost:
     controls: tuple[sp.Symbol, ...] | None = None
 
     def apply(self, problem: OptimalControlProblem, analysis: Analysis) -> OptimalControlProblem:
+        """The problem with the secondary cost added to its running cost.
+
+        Parameters
+        ----------
+        problem : OptimalControlProblem
+            The problem.
+        analysis : Analysis
+            What :func:`analyze` found of it.
+
+        Returns
+        -------
+        OptimalControlProblem
+            The new problem.
+        """
         controls = _penalized(analysis) if self.controls is None else tuple(self.controls)
         cost = problem.running_cost + sp.sympify(self.weight) * _effort(problem, controls)
         return _rebuilt(problem, name=(problem.name or "problem") + "_secondary",
                         running_cost=cost)
 
     def describe(self, analysis: Analysis) -> str:
+        """What the policy adds, in one line.
+
+        Parameters
+        ----------
+        analysis : Analysis
+            What :func:`analyze` found of it.
+
+        Returns
+        -------
+        str
+            The text.
+        """
         controls = _penalized(analysis) if self.controls is None else self.controls
         return f"secondary cost {self.weight} * int (u / s)^2 / 2 on {_names(controls)}"
 
@@ -337,6 +375,14 @@ class Lexicographic:
     delta: float = 1e-2
 
     def check(self, analysis: Analysis) -> None:
+        """Raise unless the policy applies to the analyzed problem.
+
+        Raises
+        ------
+        ValueError
+            If the cost is not the time alone, a path constraint links the components, a control is unbounded or
+            ``delta`` is negative.
+        """
         if not analysis.pure_minimum_time:
             raise ValueError("the lexicographic policy needs a pure minimum-time problem")
         if analysis.linked_by:
@@ -352,9 +398,28 @@ class Lexicographic:
     def stages(
         self, problem: OptimalControlProblem, analysis: Analysis,
     ) -> tuple[list[tuple[OptimalControlProblem, list[int]]], OptimalControlProblem]:
-        """``(components, final)``: one minimum-time problem per controlled component, with
-        its state indices, and the fixed-time effort problem (its last parameter is
-        ``t_f``)."""
+        """The problems of the two stages.
+
+        First one minimum-time problem per controlled component, with its state
+        indices; then the fixed-time effort problem, whose last parameter is ``t_f``.
+
+        Parameters
+        ----------
+        problem : OptimalControlProblem
+            The problem.
+        analysis : Analysis
+            What :func:`analyze` found of it.
+
+        Returns
+        -------
+        tuple[list[tuple[OptimalControlProblem, list[int]]], OptimalControlProblem]
+            ``(components, final)``.
+
+        Raises
+        ------
+        ValueError
+            If the policy does not apply (:meth:`check`).
+        """
         self.check(analysis)
         index = {s: i for i, s in enumerate(problem.states)}
         own: list[tuple[OptimalControlProblem, list[int]]] = []
@@ -383,6 +448,18 @@ class Lexicographic:
         return own, final
 
     def describe(self, analysis: Analysis) -> str:
+        """What the policy does, in one line.
+
+        Parameters
+        ----------
+        analysis : Analysis
+            What :func:`analyze` found of it.
+
+        Returns
+        -------
+        str
+            The text.
+        """
         return (f"lexicographic: minimum time T* per component, then minimum effort at "
                 f"t_f = (1 + {self.delta}) T*")
 
@@ -397,6 +474,25 @@ def resolve(policy: str | Lexicographic | SecondaryCost, analysis: Analysis) -> 
     ``None``. ``"as_stated"``: ``None``. ``"strict"``: ``None``, or raise
     :class:`IllPosedProblemError` when degenerate. A policy object is returned as
     it is (when the problem is not degenerate too: the user asked for it).
+
+    Parameters
+    ----------
+    policy : str | Lexicographic | SecondaryCost
+        The policy's name, or the policy.
+    analysis : Analysis
+        What :func:`analyze` found of it.
+
+    Returns
+    -------
+    Lexicographic | SecondaryCost | None
+        The policy, or ``None``.
+
+    Raises
+    ------
+    IllPosedProblemError
+        If the problem is degenerate and the policy ``"strict"``.
+    ValueError
+        For an unknown policy.
     """
     if isinstance(policy, (SecondaryCost, Lexicographic)):
         return policy

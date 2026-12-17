@@ -13,26 +13,17 @@ import sympy as sp
 
 from auto_optimal_control import examples
 from auto_optimal_control.examples import GODDARD_PARAMS
-from auto_optimal_control.homotopy import (
-    EPS,
-    FIRST_EPS_FRACTION,
-    OFF,
-    RHO,
-    Homotopy,
-    HomotopyFailure,
-    HomotopySuccess,
-    Regularized,
-    exact,
-    regularize,
-)
+from auto_optimal_control.homotopy import Homotopy, HomotopyFailure, HomotopySuccess, Regularized, exact, regularize
 from auto_optimal_control.pontryagin import bang_bang_controls
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
+from auto_optimal_control.route.constants import EPS, FIRST_EPS_FRACTION, OFF, RHO
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def bryson_denham_cost(ell: float) -> float:
+    """The closed-form cost: a boundary arc for ``ell < 1/6``, a touch point above."""
     if ell < 1 / 6:
         return 4 / (9 * ell)
     a, b = -4 + 12 * ell, 4 - 16 * ell
@@ -48,6 +39,7 @@ def _bare(problem: OptimalControlProblem) -> Homotopy:
 
 
 def test_the_smoothing_starts_where_a_controls_own_cost_holds_it_past_its_bound() -> None:
+    """The smoothing starts where a control's own cost still holds it past its bound."""
     # Minimum fuel: the throttle's cost is T_max delta / c, so a = T_max / c and
     # half = 1/2; minimum time and Goddard's rocket have no such term and start at 1.
     fuel = examples.planar_low_thrust_fuel()
@@ -62,6 +54,7 @@ def test_the_smoothing_starts_where_a_controls_own_cost_holds_it_past_its_bound(
 
 
 def test_regularize_adds_smoothing_and_penalties() -> None:
+    """Regularizing adds a smoothing term and a penalty for each limit."""
     problem = examples.goddard(dynamic_pressure=True)
     reg, eps, rhos = regularize(problem)
     names = [str(p) for p in reg.params]
@@ -80,6 +73,7 @@ def test_regularize_adds_smoothing_and_penalties() -> None:
 
 
 def test_regularize_without_bang_bang_controls() -> None:
+    """Without bang-bang controls only the penalties are added."""
     reg, eps, rhos = regularize(examples.bryson_denham())
     assert eps is None
     assert [str(r) for r in rhos] == [RHO + "x_max"]
@@ -87,12 +81,14 @@ def test_regularize_without_bang_bang_controls() -> None:
 
 
 def test_exact_drops_penalties() -> None:
+    """The exact problem has no penalties left."""
     problem = exact(examples.bryson_denham())
     assert all(c.penalty is None for c in problem.path_constraints)
 
 
 @pytest.mark.slow
 def test_free_final_time_needs_a_distribution(kernel_cache: "Path") -> None:
+    """A free final time without a range to draw from is refused."""
     h = Homotopy(examples.speed_limited_min_time(), cache_dir=kernel_cache)
     with pytest.raises(ValueError, match="final_time"):
         h.solve([1.0, 3.0, 1.0], ([-3, -3], [0, 3]))
@@ -100,6 +96,7 @@ def test_free_final_time_needs_a_distribution(kernel_cache: "Path") -> None:
 
 @pytest.mark.parametrize("ell, kind", [(0.2, "touch"), (0.1, "boundary")])
 def test_bryson_denham_finds_its_structure(kernel_cache: "Path", ell: float, kind: str) -> None:
+    """Bryson and Denham's structure is found for each limit."""
     h = Homotopy(examples.bryson_denham(), cache_dir=kernel_cache)
     r = h.solve([ell, 0.0], ([-10, -10], [10, 10]))
     assert isinstance(r, HomotopySuccess), r.message
@@ -109,6 +106,7 @@ def test_bryson_denham_finds_its_structure(kernel_cache: "Path", ell: float, kin
 
 @pytest.mark.slow
 def test_velocity_limit_with_force_bound(kernel_cache: "Path") -> None:
+    """The velocity-limited move with a bounded force is solved exactly."""
     v, umax = 1.2, 8.0
     h = Homotopy(examples.velocity_limited_move(bounded=True), cache_dir=kernel_cache)
     r = h.solve([v, 0.0, umax], ([-20, -20], [20, 20]))
@@ -120,6 +118,7 @@ def test_velocity_limit_with_force_bound(kernel_cache: "Path") -> None:
 @pytest.mark.slow
 @pytest.mark.parametrize("vmax, dist, umax", [(1.0, 3.0, 1.0), (2.0, 10.0, 0.5)])
 def test_speed_limit_bang_bang_with_boundary_arc(kernel_cache: "Path", vmax: float, dist: float, umax: float) -> None:
+    """The speed-limited run is found: a bound, the limit, the other bound."""
     h = Homotopy(examples.speed_limited_min_time(), cache_dir=kernel_cache)
     r = h.solve([vmax, dist, umax], ([-3, -3], [0, 3]), (1.0, 20.0))
     assert isinstance(r, HomotopySuccess) and r.arcs == (("boundary", "v_max"),), r.message
@@ -151,6 +150,7 @@ def test_a_solve_starts_from_a_neighbours_answer(kernel_cache: "Path") -> None:
 
 @pytest.mark.slow
 def test_singular_regulator(kernel_cache: "Path") -> None:
+    """The regulator's singular arc is found, with its closed-form cost."""
     a = 1.0
     h = Homotopy(examples.singular_regulator(), cache_dir=kernel_cache)
     r = h.solve([4.0, a], ([-3], [3]))
@@ -163,6 +163,7 @@ GODDARD_BOX = (([-6, -0.5, -0.1], [-1, 0, 0.1]), (0.15, 0.3))
 
 @pytest.mark.slow
 def test_goddard_finds_its_singular_arc(kernel_cache: "Path") -> None:
+    """Goddard's rocket is found to climb on a singular arc."""
     h = Homotopy(examples.goddard(), cache_dir=kernel_cache)
     r = h.solve(examples.GODDARD_PARAMS, *GODDARD_BOX)
     assert isinstance(r, HomotopySuccess) and r.arcs == (("singular", "u", "upper", "lower"),)
@@ -173,6 +174,7 @@ def test_goddard_finds_its_singular_arc(kernel_cache: "Path") -> None:
 
 @pytest.mark.slow
 def test_goddard_with_dynamic_pressure_limit(kernel_cache: "Path") -> None:
+    """Goddard's rocket is solved with a limit on the dynamic pressure."""
     h = Homotopy(examples.goddard(True), cache_dir=kernel_cache)
     r = h.solve(examples.GODDARD_Q_PARAMS, *GODDARD_BOX)
     assert isinstance(r, HomotopySuccess), r.message
