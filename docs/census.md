@@ -32,7 +32,7 @@ torque limit on every joint. There are four families of cases:
     control law it is only touched, never ridden (Jacobson, Lele & Speyer 1971).
   - **Where they live:** the cases are frozen in `benchmarks/position_cases.json`, made
     by `benchmarks/position_cases.py`.
-The data shown is from the census of 2026-12-13 (the path solves try
+The data shown is from the census of 2026-12-17 (the path solves try
 Newton with a line search before MINPACK, R90, since 2026-11-26). The rules of `rules.CENSUS_RULES` are on (the orbit census uses the same): R1, R2, R15, R16, R20, R25, R26,
 R28, R29, R32, R41, R43, R48, R50, R54, R55, R60, R61, R63, R64, R65, R66, R72, R74, R75,
 R78, R90, R91 (which never acts on the arm: see its section of
@@ -47,23 +47,30 @@ ends (R72). The census runs its
 cases in its main process, so the routes are the only other processes. Each case has 60 s in all (`--cap 60`, the reversed problem
 included); a case that takes longer counts as unsolved.
 
-115 of the 117 cases solve, all under 60 s, and 90 of them under 5 s. The mean solve time
-of the solved cases is 5.081 s. Every one of the 27 position-limit cases solves, 18 of
+115 of the 117 cases solve, all under 60 s, and 87 of them under 5 s. The mean solve time
+of the solved cases is 5.147 s. Every one of the 27 position-limit cases solves, 17 of
 them under 5 s; on the page of 2026-11-25, 26 solved, and every one touches the position
-limits it was given (Observation O8). Of the 90 older cases 88 solve, 72 under 5 s. Vgoal
+limits it was given (Observation O8). Of the 90 older cases 88 solve, 70 under 5 s. Vgoal
 0 and vgoal 3 at 70% are the two left (Observation O13). Times are
 wall-clock seconds per case, to the millisecond.
 
-The page follows rule R105 (Lemma SE: a state transition matrix that cannot be
+The page follows the solver's modules being split into composed parts, which changes no
+mathematics: the same 115 cases solve, with the same final times (to $10^{-13}$), in
+591.9 s against the page before's 584.3 s. The old and new code run alternately on 18 of
+the cases, four times each, took 68.2 s and 69.7 s on average, so the new structure costs
+about 2 %. Its kernels were built before the run. A census that also built them, in the
+same process, took 631.9 s: time a census only once its kernels are cached.
+
+The page before followed rule R105 (Lemma SE: a state transition matrix that cannot be
 integrated to its tolerance is taken again at a looser one), which acts only on
 problems with kinks of their own, the orbit transfers under the full forces, and so
-never on the arm. Against the page before it (below) it solves the same 115 cases with
-the same final times (to $10^{-13}$), and they take 584.3 s against 592.7 s, under the
+never on the arm. Against the page before it (below) it solved the same 115 cases with
+the same final times (to $10^{-13}$), and they took 584.3 s against 592.7 s, under the
 same desktop client's load; goal 2, pgoal 2 and vgoal 2 at 70% crossed under 5 s by
 less than half a second each, and no case moved by more than 4.4 s. R105 never acts on
 these cases, so the difference is the runs', not the rule's.
 
-The page before followed the kernels' C being rewritten by equality saturation (Observation
+The page before that followed the kernels' C being rewritten by equality saturation (Observation
 O24): the same 115 cases solve, with the same final times to $10^{-6}$. Its times are
 slower than the last page's (592.7 s against 545.8 s), across most cases rather than a
 few. A desktop client was using about two thirds of a core on the census machine
