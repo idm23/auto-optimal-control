@@ -35,6 +35,12 @@ each carries its own docstring: use `help(kernels.propagate)`.
 .. automodule:: auto_optimal_control.homotopy
 ```
 
+Its switches and tolerances are a `Homotopy`'s `settings`:
+
+```{eval-rst}
+.. automodule:: auto_optimal_control.route.settings
+```
+
 ## Generating extremals
 
 ```{eval-rst}

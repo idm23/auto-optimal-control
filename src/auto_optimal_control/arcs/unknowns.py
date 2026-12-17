@@ -270,7 +270,7 @@ def with_params(shoot: S, params: ArrayLike) -> S:
     k = shoot.kernels
     out.params = np.asarray(params, dtype=float).reshape(-1)
     out.t0, out.fixed_tf = fixed_times(k, out.params)
-    if not shoot._x0_given:
+    if not shoot.x0_given:
         x = k.initial_state(out.params)
         x[shoot.free_states] = 0.0
         out.x0 = x

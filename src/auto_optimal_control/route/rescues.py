@@ -6,6 +6,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.route import (
+    arc_values,
+    exact_solves,
+    folds,
+    handovers,
+    path_problem,
+    structures,
+    touches,
+    widths,
+)
 from auto_optimal_control.route.contexts import (
     EXACT_REJECTED,
     STEP_FAILED_RESCUE,
@@ -52,35 +62,35 @@ class SplitStep:
         split_at = ctx.state.split_at
         if split_at is None:
             return None
-        ctx.homotopy.diagnostics.fired("R25")
-        ctx.homotopy._detail(f"    split located at {split_at:.2f} of the step")
+        ctx.solver.diagnostics.fired("R25")
+        ctx.solver.log.detail(f"    split located at {split_at:.2f} of the step")
         return Retry((ctx.f - ctx.frac) * split_at)
 
 
 class ArcsToTheEnds:
     """At the leg's end with the offsets at zero: arcs that reach the ends are run out
-    to them (``_end_structure``), once per structure."""
+    to them (``structures.end_structure``), once per structure."""
 
     name, hook, fires = None, STEP_FAILED_RESCUE, False
 
     def act(self, ctx: StepContext) -> "Rescue | None":
         """The structure with arcs next to the motion's ends run out to them."""
-        h = ctx.homotopy
+        solver = ctx.solver
         key_ = tuple(map(tuple, ctx.arcs))
         if ctx.f < 1.0 or np.any(ctx.leg[3]) or key_ in ctx.ended:
             return None
         ctx.ended.add(key_)
-        converted = h._end_structure(ctx.sh0, ctx.v0)
+        converted = structures.end_structure(ctx.sh0, ctx.v0)
         if converted is None:
             return None
         le, off = step_point(ctx, ctx.f)
         from auto_optimal_control.route.constants import FAILURES
         try:
             sh, r = ctx.solve_structure(*converted, ctx.v0[:ctx.sh0.n_base], le, off)
-            h._detail(f"  arcs run out to the ends: residual {r.residual_norm:.1e}")
+            solver.log.detail(f"  arcs run out to the ends: residual {r.residual_norm:.1e}")
             done = ctx.settle(sh, r, le, off) if r.success else None
         except FAILURES as exc:
-            h._detail(f"  arcs run out to the ends: {exc}")
+            solver.log.detail(f"  arcs run out to the ends: {exc}")
             done = None
         return None if done is None else Rescued(done, ctx.f, le, off)
 
@@ -93,14 +103,15 @@ class DeathSteps:
 
     def act(self, ctx: StepContext) -> "Rescue | None":
         """A step past the death of an arc, without the arc."""
-        h, prev = ctx.homotopy, ctx.prev
+        solver = ctx.solver
+        prev = ctx.prev
         if prev is None or prev[2] != ctx.arcs or ctx.theta_far is not None:
             return None
         from auto_optimal_control.route.constants import FAILURES
-        for drop, s_star in h._death_points(ctx.sh0, prev[1], ctx.v0, prev[0], ctx.frac, ctx.f):
+        for drop, s_star in widths.death_points(solver.family.kr, ctx.sh0, prev[1], ctx.v0, prev[0], ctx.frac, ctx.f):
             fd = min(s_star + 0.25 * (s_star - ctx.frac), ctx.f)
             le_d, off_d = step_point(ctx, fd)
-            arcs_d, vals_d = h._arcs_of(ctx.sh0, ctx.v0)
+            arcs_d, vals_d = arc_values.arcs_of(ctx.sh0, ctx.v0)
             arcs_d = arcs_d[:drop] + arcs_d[drop + 1:]
             vals_d = vals_d[:drop] + vals_d[drop + 1:]
             try:
@@ -108,8 +119,8 @@ class DeathSteps:
                 done = ctx.settle(sh, r, le_d, off_d) if r.success else None
             except FAILURES:
                 done = None
-            h._detail(f"    arc {drop} dies at {s_star:.6f}: "
-                      + ("stepped past it" if done is not None else "no"))
+            solver.log.detail(f"    arc {drop} dies at {s_star:.6f}: "
+                              + ("stepped past it" if done is not None else "no"))
             if done is not None:
                 return Rescued(done, fd, le_d, off_d)
         return None
@@ -123,16 +134,16 @@ class WidthSteps:
 
     def act(self, ctx: StepContext) -> "Rescue | None":
         """A step in a young arc's width, once the step has become very small."""
-        h = ctx.homotopy
+        solver = ctx.solver
         if not ctx.ds < 1e-3:
             return None
         from auto_optimal_control.route.constants import FAILURES
         def point(sv: float) -> tuple[float, NDArray[np.float64]]:
             return step_point(ctx, sv)
-        for vw, fw, drop in h._width_moves(ctx.sh0, ctx.v0, ctx.frac, point, ctx.path_tol):
+        for vw, fw, drop in widths.width_moves(solver, ctx.sh0, ctx.v0, ctx.frac, point, ctx.path_tol):
             le_w, off_w = point(fw)
             try:
-                arcs_w, vals_w = h._arcs_of(ctx.sh0, vw)
+                arcs_w, vals_w = arc_values.arcs_of(ctx.sh0, vw)
                 if drop is not None:
                     arcs_w = arcs_w[:drop] + arcs_w[drop + 1:]
                     vals_w = vals_w[:drop] + vals_w[drop + 1:]
@@ -152,7 +163,7 @@ class TieRetry:
 
     def act(self, ctx: StepContext) -> "Rescue | None":
         """A retry with two nearly coincident junctions tied."""
-        return Retry(ctx.ds) if ctx.homotopy._tie_locked(ctx.sh0, ctx.v0) else None
+        return Retry(ctx.ds) if handovers.tie_locked(ctx.solver, ctx.sh0, ctx.v0) else None
 
 
 class FoldTurn:
@@ -163,15 +174,16 @@ class FoldTurn:
 
     def act(self, ctx: StepContext) -> "Rescue | None":
         """A turn onto the other order's branch of a fold."""
-        h, state = ctx.homotopy, ctx.state
+        solver = ctx.solver
+        state = ctx.state
         fold, state.fold = state.fold, None
-        if fold is None or state.fold_count >= h.fold_turn_limit:
+        if fold is None or state.fold_count >= solver.settings.fold_turn_limit:
             return None
         state.fold_count += 1
         state.folds_seen.add(fold.key)
         le0, off0, le1, off1 = ctx.leg
-        turned = h._turn_back(fold, ctx.frac, ctx.f, le0, off0, le1, off1,
-                              ctx.solve_structure, ctx.settle, state)
+        turned = folds.turn_back(solver, fold, ctx.frac, ctx.f, le0, off0, le1, off1,
+                                 ctx.solve_structure, ctx.settle, state)
         return Turn() if turned else None
 
 
@@ -184,15 +196,16 @@ class CollapsedTouches:
 
     def act(self, ctx: ExactContext) -> "tuple[ExactHit, Sequence[tuple[str, int]] | None] | None":
         """An exact solve with each order-1 touch made a short arc."""
-        h, sh, v = ctx.homotopy, ctx.sh, ctx.v
-        if not h.collapsed_touches:
+        solver = ctx.solver
+        sh, v = ctx.sh, ctx.v
+        if not solver.settings.collapsed_touches:
             return None
-        for arcs_x, values_x in h._touch_arcs(sh, v):
-            entries_x, vals_x = h._mas_entries(arcs_x, values_x)
-            v_x = h._smoothed(entries_x, None, ctx.state.off).pack_arcs(v[:sh.n_base], vals_x)
-            hit = h._exact_jump(entries_x, v_x, ctx.tol)
+        for arcs_x, values_x in touches.touch_arcs(solver.family.kr, sh, v):
+            entries_x, vals_x = structures.mas_entries(solver, arcs_x, values_x)
+            v_x = path_problem.smoothed(solver, entries_x, None, ctx.state.off).pack_arcs(v[:sh.n_base], vals_x)
+            hit = exact_solves.exact_jump(solver, entries_x, v_x, ctx.tol)
             if hit is not None:
-                h.diagnostics.fired("R20 exact")
+                solver.diagnostics.fired("R20 exact")
                 return hit, arcs_x
         return None
 
@@ -206,8 +219,9 @@ class ExactSplitsAndBirths:
 
     def act(self, ctx: ExactContext) -> "tuple[ExactHit, Sequence[tuple[str, int]] | None] | None":
         """An exact solve after splitting a rising arc or bringing in a violated limit."""
-        h = ctx.homotopy
-        if ctx.depth >= 2 or not ((h.exact_splits and h.split_rising) or h.exact_births):
+        solver = ctx.solver
+        on = solver.settings
+        if ctx.depth >= 2 or not ((on.exact_splits and on.split_rising) or on.exact_births):
             return None
         hit = ctx.split_exact(ctx.depth)
         return None if hit is None else (hit, None)

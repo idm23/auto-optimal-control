@@ -31,7 +31,7 @@ FinalTime: TypeAlias = tuple[float, float] | Sampler
 
 
 class SolveOptions(TypedDict, total=False):
-    """The keyword options of :meth:`Homotopy.solve` (see :meth:`Homotopy._solve`)."""
+    """The keyword options of :meth:`Homotopy.solve` (it documents them)."""
 
     n_tries: int
     seed: "int | Generator"
@@ -44,7 +44,7 @@ class SolveOptions(TypedDict, total=False):
 
 @dataclass(frozen=True, eq=False)
 class Reading:
-    """A regularized solution as :meth:`Homotopy._read` labels it: the samples ``t``,
+    """A regularized solution as :func:`reading.read` labels it: the samples ``t``,
     ``z``, ``u``, the duration ``T`` from ``t0`` to ``tf``, the start ``z0``, per limit
     its violated intervals, and per bang-bang control its bound labels (1, 0, -1)."""
 

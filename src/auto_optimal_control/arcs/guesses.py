@@ -173,7 +173,7 @@ def from_smoothed(
     u = np.asarray(u, dtype=float).reshape(len(t), -1)
     x = np.zeros(k.N_Z)
     found = {}
-    for c in shoot.frozen:
+    for c in shoot.structure.frozen:
         sw = k.system.switching_functions[c]
         j = list(k.system.controls).index(sw.control)
         lo, hi = k.control_bounds(t[0], x, shoot.params)

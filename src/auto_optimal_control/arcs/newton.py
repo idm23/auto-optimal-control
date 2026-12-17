@@ -71,11 +71,11 @@ def solve_chord(
         try:
             res = shoot.residual(v)
         except (ShootingError, RuntimeError, ValueError) as exc:
-            shoot._failed(exc)
+            shoot.count_failure(exc)
             return shoot.failed_start(v, nfev)
         jac, fresh = jacobian, False
     else:
-        start = shoot._try(v)
+        start = shoot.try_evaluation(v)
         if start is None:
             return shoot.failed_start(v, nfev)
         res, jac = start
@@ -123,7 +123,7 @@ def solve_chord(
                 # Lemma AC (3): the chord contracts linearly, by about the ratio, so
                 # above 1/4 it would not reach the tolerance in its iterations: a
                 # fresh Jacobian at the accepted point, for Newton's quadratic rate.
-                fresh_rj = shoot._try(v + dv)
+                fresh_rj = shoot.try_evaluation(v + dv)
                 nfev += 1
                 if fresh_rj is None:
                     break
@@ -157,14 +157,14 @@ def solve_chord(
                 step *= 0.5
             if not moved:
                 break
-            fresh_rj = shoot._try(v)
+            fresh_rj = shoot.try_evaluation(v)
             nfev += 1
             if fresh_rj is None:
                 break
             res, jac = fresh_rj
             lu = lu_factor(jac)
             continue
-        fresh_rj = shoot._try(v)
+        fresh_rj = shoot.try_evaluation(v)
         nfev += 1
         if fresh_rj is None:
             break
@@ -238,7 +238,7 @@ def solve_newton(
     """
     v = np.asarray(guess, dtype=float).copy()
     nfev = 1
-    start = shoot._try(v)
+    start = shoot.try_evaluation(v)
     if start is None:
         return shoot.failed_start(v, nfev)
     res, jac = start
@@ -257,7 +257,7 @@ def solve_newton(
             break
         if not np.all(np.isfinite(dv)):
             break
-        trial_rj = shoot._try(v + dv)
+        trial_rj = shoot.try_evaluation(v + dv)
         nfev += 1
         if trial_rj is None:
             break
@@ -303,7 +303,7 @@ def solve_line_newton(
     """
     v = np.asarray(guess, dtype=float).copy()
     nfev = 1
-    start = shoot._try(v)
+    start = shoot.try_evaluation(v)
     if start is None:
         return shoot.failed_start(v, nfev)
     res, jac = start
@@ -330,7 +330,7 @@ def solve_line_newton(
             lam *= 0.5
         if not moved:
             break
-        step = shoot._try(v + lam * dv)
+        step = shoot.try_evaluation(v + lam * dv)
         nfev += 1
         if step is None:
             break

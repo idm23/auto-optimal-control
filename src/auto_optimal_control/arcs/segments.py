@@ -1,18 +1,21 @@
 """Propagating one segment of a structure: free, on a limit, or singular."""
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.arcs.records import EdgeReachedError, ShootingError
+from auto_optimal_control.arcs.records import Columns, Integrator, KernelsAt, RidingFailedError, ShootingError
 from auto_optimal_control.kernels.kernel_types import ArcFailure, ArcPropagation, PropagationSuccess
 
 if TYPE_CHECKING:
     from fast_numerical_integration.integrators import MethodName, OdeSystem, RhsFunction
 
-    from auto_optimal_control.arcs.multi_arc import MultiArcShooting
+    from auto_optimal_control.kernels.closed_form import IntegratorChains
+    from auto_optimal_control.kernels.library import Kernels
 
 
 def sample_segment(
@@ -74,13 +77,15 @@ def sample_segment(
 
 
 def free_arc(
-    self: "MultiArcShooting", t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    shoot: "KernelsAt", t: float, z: NDArray[np.float64], flags: Mapping[int, int],
 ) -> NDArray[np.intc] | None:
     """The mode flags at the start of a free arc: from the signs of the
     mode functions, with the controls that have singular arcs at ``flags``.
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     t : float
         Start time.
     z : NDArray[np.float64]
@@ -93,21 +98,75 @@ def free_arc(
     NDArray[np.intc] | None
         The flags, or ``None``.
     """
-    k = self.kernels
+    k = shoot.kernels
     if not k.N_MODES:
         return None
-    arc = np.array(k.initial_arc(t, z, self.params), dtype=np.intc)
+    arc = np.array(k.initial_arc(t, z, shoot.params), dtype=np.intc)
     for c, flag in flags.items():
         arc[c] = flag
     return arc
 
 
-def pins_of(self: "MultiArcShooting", c: int) -> tuple[int, ...] | None:
+class SegmentRules(KernelsAt, Protocol):
+    """How a shooting has its segments propagated."""
+
+    options: Integrator
+    #: Rule R23: free arcs of integrator chains in closed form (None: integrated).
+    chains: "IntegratorChains | None"
+    #: Rule R60: so are the boundary arcs whose limits each bound one chain state.
+    pinned_riding: bool
+    max_nfev: int
+    boundary_max_nfev: int | None
+    boundary_stm_max_nfev: int | None
+    jacobian_rtol: float | None
+    tangent_rtol: float | None
+    held_events: bool
+    held_interior: int
+    backward_segments: bool
+    backward_fallback: bool
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Front:
+    """Where a propagation is: the time and the state, and their derivatives in the columns carried."""
+
+    t: float
+    dt: NDArray[np.float64]
+    #: States and costates.
+    z: NDArray[np.float64]
+    d: NDArray[np.float64]
+
+
+def active_arc(kernels: "Kernels", active: AbstractSet[int]) -> int | None:
+    """The kernels' arc id for a set of limits ridden at once (None: free).
+
+    Parameters
+    ----------
+    kernels : Kernels
+        The compiled kernels.
+    active : AbstractSet[int]
+        The limits ridden.
+
+    Returns
+    -------
+    int | None
+        The id, or ``None``.
+    """
+    if not active:
+        return None
+    if len(active) == 1:
+        return next(iter(active))
+    return kernels.boundary_set(sorted(active))
+
+
+def pins_of(shoot: SegmentRules, c: int) -> tuple[int, ...] | None:
     """The chains pinned by riding arc ``c`` (Lemma T''), or None if the arc is not
     of that kind or R60 is off.
 
     Parameters
     ----------
+    shoot : SegmentRules
+        How the segments are propagated.
     c : int
         The arc's id.
 
@@ -116,71 +175,63 @@ def pins_of(self: "MultiArcShooting", c: int) -> tuple[int, ...] | None:
     tuple[int, ...] | None
         The chains, or ``None``.
     """
-    if not self.pinned_riding or self._chains is None or not self._chains.pinned_of:
+    if not shoot.pinned_riding or shoot.chains is None or not shoot.chains.pinned_of:
         return None
-    cache = self.__dict__.setdefault("_pins_cache", {})
-    if c not in cache:
-        of = self._chains.pinned_of
-        pins = [of[cc] for cc in self.kernels.arc_constraints(c)]
-        known = [j for j in pins if j is not None]
-        cache[c] = None if len(known) != len(pins) else tuple(sorted(set(known)))
-    return cache[c]
+    pins = [shoot.chains.pinned_of[cc] for cc in shoot.kernels.arc_constraints(c)]
+    known = {j for j in pins if j is not None}
+    return None if None in pins else tuple(sorted(known))
 
 
 def propagate_segment(
-    self: "MultiArcShooting",
+    shoot: SegmentRules,
     kind: str | None,
     c: int | None,
-    ta: float,
-    dta: NDArray[np.float64],
-    z: NDArray[np.float64],
-    d: NDArray[np.float64],
+    start: Front,
     tb: float,
     dtb: NDArray[np.float64],
-    jac: bool,
+    columns: Columns | None = None,
+    *,
     cost: bool = False,
-    flags: Mapping[int, int] | None = None,
-) -> "tuple[ArcPropagation, NDArray[np.float64]]":
+    held: Mapping[int, int] | None = None,
+) -> tuple[ArcPropagation, Front]:
     """Propagate a free (``kind is None``), boundary or singular arc; chain ``D = dz/dv``.
 
     Parameters
     ----------
+    shoot : SegmentRules
+        How the segments are propagated.
     kind : str | None
         The arc's kind, ``None`` for a free arc.
     c : int | None
         Its id.
-    ta : float
-        Start time.
-    dta : NDArray[np.float64]
-        Its derivatives in the unknowns.
-    z : NDArray[np.float64]
-        States and costates at the start.
-    d : NDArray[np.float64]
-        Their derivatives in the unknowns.
+    start : Front
+        Where it starts.
     tb : float
         End time.
     dtb : NDArray[np.float64]
-        Its derivatives in the unknowns.
-    jac : bool
-        Carry the derivatives along.
+        Its derivatives.
+    columns : Columns | None, default None
+        The derivatives carried along, ``None`` for none.
     cost : bool, default False
         Integrate the running cost too.
-    flags : Mapping[int, int] | None, default None
-        The bound each held control is at, by control.
+    held : Mapping[int, int] | None, default None
+        On a free arc, the bound each held control is at, by control.
 
     Returns
     -------
-    tuple[ArcPropagation, NDArray[np.float64]]
-        The propagation, and the end's derivatives in the unknowns.
+    tuple[ArcPropagation, Front]
+        The propagation, and where it ends.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
+    ta, dta, z, d = start.t, start.dt, start.z, start.d
+    held, jac = held or {}, columns is not None
     if tb == ta:
         # Two events at one instant (touches seeded at one sample, as by symmetry):
         # the flow over no time is the identity, and its derivatives in the end
         # times are +-F there, the limit of the positive widths.
         if kind is None:
-            f = (self._chains.rhs(z, p) if self._chains is not None and not flags
-                 else k.rhs_arc(ta, z, p, self._free_arc(ta, z, flags or {})
+            f = (shoot.chains.rhs(z, p) if shoot.chains is not None and not held
+                 else k.rhs_arc(ta, z, p, free_arc(shoot, ta, z, held)
                                 if k.N_MODES else None))
         else:
             assert c is not None, "a boundary or singular arc names its limit or switch"
@@ -189,74 +240,72 @@ def propagate_segment(
                                cost=0.0 if cost else None, dz_dp=None, dz_dt1=f, nfev=0)
         if jac:
             d = d + np.outer(f, dtb - dta)
-        return r, d
-    if not tb > ta and not (self.backward_segments and tb < ta):
+        return r, Front(tb, dtb, r.z, d)
+    if not tb > ta and not (shoot.backward_segments and tb < ta):
         raise ShootingError(f"arc times out of order: {ta} then {tb}", "negative_width")
-    with_p = bool(jac and self.param_columns)
+    with_p = columns is not None and columns.n_params > 0
     if with_p and kind not in (None, "boundary"):
         raise ShootingError("no parameter sensitivities on a singular arc", "other")
-    stm_rtol = self.jacobian_rtol if jac else None
-    pins = self._pins_of(c) if kind == "boundary" and c is not None and not with_p else None
+    stm_rtol = shoot.jacobian_rtol if jac else None
+    pins = pins_of(shoot, c) if kind == "boundary" and c is not None and not with_p else None
     try:
-        if kind is None and self._chains is not None and not flags and not with_p:
-            r = self._chains.propagate(ta, z, tb, p, stm=jac, cost=cost)
-            fa = self._chains.rhs(z, p)
+        if kind is None and shoot.chains is not None and not held and not with_p:
+            r = shoot.chains.propagate(ta, z, tb, p, stm=jac, cost=cost)
+            fa = shoot.chains.rhs(z, p)
         elif kind is None:
-            arc = self._free_arc(ta, z, flags or {})
-            o = self.options
-            r = k.propagate(ta, z, tb, p, stm=jac, cost=cost, arc=arc, frozen=sorted(flags or {}),
-                            max_nfev=self.max_nfev, stm_rtol=stm_rtol, param_sensitivity=with_p,
+            arc = free_arc(shoot, ta, z, held)
+            o = shoot.options
+            r = k.propagate(ta, z, tb, p, stm=jac, cost=cost, arc=arc, frozen=sorted(held),
+                            max_nfev=shoot.max_nfev, stm_rtol=stm_rtol, param_sensitivity=with_p,
                             method=o.method, rtol=o.rtol, atol=o.atol,
                             constraint_events=False)         # the arcs are given
             fa = k.rhs_arc(ta, z, p, r.arc0 if k.N_MODES else None)
-        elif pins is not None and self._chains is not None:
+        elif pins is not None and shoot.chains is not None:
             # Rule R60 (Lemma T''): every limit ridden bounds one chain state, so the
             # arc is the closed-form free flow with those chains' controls at 0.
-            r = self._chains.propagate(ta, z, tb, p, stm=jac, cost=cost, pinned=pins)
-            fa = self._chains.rhs(z, p, pins)
+            r = shoot.chains.propagate(ta, z, tb, p, stm=jac, cost=cost, pinned=pins)
+            fa = shoot.chains.rhs(z, p, pins)
         elif kind == "boundary":
             assert c is not None, "a boundary arc names its limit set"
-            cap = ((self.boundary_stm_max_nfev if jac else None) or self.boundary_max_nfev
-                   or self.max_nfev)
-            o = self.options
+            cap = ((shoot.boundary_stm_max_nfev if jac else None) or shoot.boundary_max_nfev
+                   or shoot.max_nfev)
+            o = shoot.options
             r = k.propagate_boundary(
-                c, ta, z, tb, p, stm=jac, cost=cost, max_nfev=cap, held_events=self.held_events,
+                c, ta, z, tb, p, stm=jac, cost=cost, max_nfev=cap, held_events=shoot.held_events,
                 stm_rtol=stm_rtol, param_sensitivity=with_p,
-                tangent_rtol=self.tangent_rtol if jac and not with_p else None,
-                held_interior=int(self.held_interior) if self.held_events and self.held_interior else 0,
+                tangent_rtol=shoot.tangent_rtol if jac and not with_p else None,
+                held_interior=int(shoot.held_interior) if shoot.held_events and shoot.held_interior else 0,
                 method=o.method, rtol=o.rtol, atol=o.atol)
             fa = k.boundary_rhs(c, ta, z, p)
         else:
             assert c is not None, "a singular arc names its switch"
-            o = self.options
-            r = k.propagate_singular(c, ta, z, tb, p, stm=jac, cost=cost, max_nfev=self.max_nfev,
+            o = shoot.options
+            r = k.propagate_singular(c, ta, z, tb, p, stm=jac, cost=cost, max_nfev=shoot.max_nfev,
                                      method=o.method, rtol=o.rtol, atol=o.atol)
             fa = k.singular_rhs(c, ta, z, p)
     except RuntimeError as exc:
-        if kind == "boundary" and c is not None and self._find_edges:
-            edge = self._riding_edge(c, ta, z, tb)
-            if edge is not None:
-                raise EdgeReachedError(f"riding failed past {edge} on [{ta}, {tb}]: {exc}",
-                                       edge, ta, tb) from exc
-        if kind == "boundary" and tb < ta and self.backward_fallback:
+        if kind == "boundary" and tb < ta and shoot.backward_fallback:
             # Rule R10b: a negative-width arc is no answer, so its residual only has
             # to be continuous for Newton to step back. Riding backward is the
             # smooth extension (Lemma E) where riding exists; where it does not,
             # the free law from the same state agrees with it at zero width.
-            return self._segment(None, None, ta, dta, z, d, tb, dtb, jac, cost, flags or {})
+            return propagate_segment(shoot, None, None, start, tb, dtb, columns, cost=cost, held=held)
         failure = {None: "free_failed", "boundary": "riding_failed"}.get(kind, "singular_failed")
         if tb < ta:
             failure += " backward"
-        raise ShootingError(f"propagation failed on [{ta}, {tb}]: {exc}", failure) from exc
+        message = f"propagation failed on [{ta}, {tb}]: {exc}"
+        if kind == "boundary" and c is not None:
+            raise RidingFailedError(message, failure, c, ta, z, tb) from exc
+        raise ShootingError(message, failure) from exc
     if isinstance(r, ArcFailure):
         raise ShootingError(f"propagation failed with status {int(r.reason)}",
                             {None: "free_failed", "boundary": "riding_failed"}.get(
                                 kind, "singular_failed"))
-    if jac:
+    if columns is not None:
         phi = r.stm
         assert phi is not None, "an STM is asked for with jac"
         d = phi @ d + np.outer(r.dz_dt1, dtb) - np.outer(phi @ fa, dta)
         if with_p:
             # Lemma RP (and Psi on a free arc): the parameters' own part of the flow.
-            d[:, self._param_offset:] += np.asarray(r.dz_dp, dtype=float)
-    return r, d
+            d[:, columns.first_param:] += np.asarray(r.dz_dp, dtype=float)
+    return r, Front(tb, dtb, r.z, d)

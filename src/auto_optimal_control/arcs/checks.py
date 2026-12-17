@@ -5,23 +5,25 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from auto_optimal_control.arcs.records import ArcDiagnostics, ArcTrajectory, arc_values
-from auto_optimal_control.arcs.segments import sample_segment
+from auto_optimal_control.arcs.records import ArcDiagnostics, ArcTrajectory, KernelsAt, arc_values
+from auto_optimal_control.arcs.segments import free_arc, pins_of, sample_segment
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 
 
 def trajectory(
-    self: "MultiArcShooting", v: NDArray[np.float64], n_points: int | None = None, *,
+    shoot: "MultiArcShooting", v: NDArray[np.float64], n_points: int | None = None, *,
     rtol: float | None = None, atol: float | None = None,
 ) -> ArcTrajectory:
-    """Every arc of the extremal at ``v``, sampled (401 points by default; see
-    :meth:`_sampled`) at the shooting's own tolerances: ``rtol`` and ``atol`` are
+    """Every arc of the extremal at ``v``, sampled (401 points by default) at the shooting's own tolerances.
+    Recent results are reused for the same ``v``, parameters and settings. ``rtol`` and ``atol`` are
     :meth:`SingleShooting.trajectory`'s, and must be None here.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
     n_points : int | None, default None
@@ -43,33 +45,14 @@ def trajectory(
     """
     if rtol is not None or atol is not None:
         raise ValueError("a multi-arc trajectory is sampled at the shooting's own tolerances")
-    return self._sampled(v, 401 if n_points is None else n_points)
+    points = 401 if n_points is None else n_points
+    return shoot.memoized("trajectory", shoot.memo_key(v, points), lambda: sample_trajectory(shoot, v, points))
 
 
-def sampled(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
-    """The extremal at ``v``, sampled on every arc (see :meth:`_trajectory`), as
-    :meth:`trajectory` gives it. Recent results are reused for the same ``v``,
-    parameters and settings.
-
-    Parameters
-    ----------
-    v : NDArray[np.float64]
-        The unknowns.
-    n_points : int, default 401
-        Number of samples.
-
-    Returns
-    -------
-    ArcTrajectory
-        The samples.
-    """
-    return self.memoized("trajectory", self.memo_key(v, n_points), lambda: self._trajectory(v, n_points))
-
-
-def sample_trajectory(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
+def sample_trajectory(shoot: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 401) -> ArcTrajectory:
     """The extremal at ``v``, sampled on every arc.
 
-    Returns a dict with ``t``, ``z``, ``u``, ``g`` (every path constraint),
+    It has ``t``, ``z``, ``u``, ``g`` (every path constraint),
     ``arc`` (on boundary arcs the kernels' arc id: the constraint, or
     ``N_CONSTRAINTS + k`` for set ``k`` of limits ridden at once; else -1),
     ``active`` (len, NC): which limits are ridden at each sample,
@@ -80,6 +63,8 @@ def sample_trajectory(self: "MultiArcShooting", v: NDArray[np.float64], n_points
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
     n_points : int, default 401
@@ -91,30 +76,26 @@ def sample_trajectory(self: "MultiArcShooting", v: NDArray[np.float64], n_points
         The samples.
     """
 
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     v = np.asarray(v, dtype=float)
-    last = self.__dict__.get("_last_segments")
-    if last is not None and not self._legacy and last[0] == self.memo_key(v):
-        segs = last[1]
-    else:
-        _, _, segs = self._evaluate(v, jac=False)
-    span = segs[-1][3] - self.t0
+    segs = shoot.recent_segments(v)
+    span = segs[-1][3] - shoot.t0
     ts_, zs_, us_, a, sg, h_d = [], [], [], [], [], []
     for kind, c, ta, tb, za, flags, _ in segs:
         npts = max(int(n_points * (tb - ta) / span), 2)
         te = np.linspace(ta, tb, npts)
         held = np.full(k.N_SWITCHING, -1)
-        pins = self._pins_of(c) if kind == "boundary" and c is not None else None
+        pins = pins_of(shoot, c) if kind == "boundary" and c is not None else None
         flags = flags or {}
-        chains = self._chains
+        chains = shoot.chains
         if chains is not None and ((kind is None and not flags) or pins is not None):
             # R23 / R60 (Lemmas T, T''): the closed form at the samples.
             ts = te
             zs, us = chains.sample(ta, za, te, p, pinned=pins or ())
         elif kind is None:
             # Bang-bang switches are located as in propagate.
-            o = self.options
-            sol = k.trajectory(ta, za, tb, p, t_eval=te, arc=self._free_arc(ta, za, flags),
+            o = shoot.options
+            sol = k.trajectory(ta, za, tb, p, t_eval=te, arc=free_arc(shoot, ta, za, flags),
                                frozen=sorted(flags), method=o.method, rtol=o.rtol, atol=o.atol,
                                constraint_events=False)         # the arcs are given
             ts, zs, us = sol.t, sol.z, sol.u
@@ -132,7 +113,7 @@ def sample_trajectory(self: "MultiArcShooting", v: NDArray[np.float64], n_points
             dyn = k.BoundaryDynamics if kind == "boundary" else k.SingularDynamics
             ctl = k.boundary_control if kind == "boundary" else k.singular_control
             assert c is not None, "a boundary or singular arc names its limit or switch"
-            o = self.options
+            o = shoot.options
             # A boundary arc's samples in one compiled call (the same steps).
             sampler = ((lambda te, c=c, o=o, ta=ta, tb=tb, za=za:
                         k.sample_boundary(c, ta, tb, za, te, p, method=o.method, rtol=o.rtol, atol=o.atol))
@@ -161,12 +142,16 @@ def sample_trajectory(self: "MultiArcShooting", v: NDArray[np.float64], n_points
                          junctions=np.array([s[2] for s in segs[1:]]))
 
 
-def constraint_violation(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 2001) -> NDArray[np.float64]:
+def constraint_violation(
+    shoot: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 2001,
+) -> NDArray[np.float64]:
     """Per path constraint, the largest ``max(0, g)`` off its boundary
     arcs, or the largest bound violation of its boundary control on them.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
     n_points : int, default 2001
@@ -177,15 +162,17 @@ def constraint_violation(self: "MultiArcShooting", v: NDArray[np.float64], n_poi
     NDArray[np.float64]
         One value per path constraint.
     """
-    tr = self.trajectory(v, n_points)
-    return self._violations(tr)[0]
+    tr = shoot.trajectory(v, n_points)
+    return violations(shoot, tr)[0]
 
 
-def max_violation(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 2001) -> float:
+def max_violation(shoot: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 2001) -> float:
     """The largest violation of a path constraint or of an arc's control bounds.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
     n_points : int, default 2001
@@ -196,20 +183,22 @@ def max_violation(self: "MultiArcShooting", v: NDArray[np.float64], n_points: in
     float
         Its value.
     """
-    tr = self.trajectory(v, n_points)
-    per_constraint, _ = self._violations(tr)
+    tr = shoot.trajectory(v, n_points)
+    per_constraint, _ = violations(shoot, tr)
     worst = [float(np.max(per_constraint, initial=0.0))]
-    worst += self._singular_bound_violation(tr)
+    worst += singular_bound_violation(shoot, tr)
     return max(worst)
 
 
 def bound_violation(
-    self: "MultiArcShooting", tr: ArcTrajectory, on: NDArray[np.bool_],
+    shoot: KernelsAt, tr: ArcTrajectory, on: NDArray[np.bool_],
 ) -> float:
     """How far the controls leave their bounds on some of the samples.
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     tr : ArcTrajectory
         The sampled extremal.
     on : NDArray[np.bool_]
@@ -220,7 +209,7 @@ def bound_violation(
     float
         The largest violation, zero when they stay inside.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     idx = np.flatnonzero(on)
     if not len(idx):
         return 0.0
@@ -229,11 +218,13 @@ def bound_violation(
     return max(float(np.max(np.maximum(lo - u, u - hi), initial=0.0)), 0.0)
 
 
-def singular_bound_violation(self: "MultiArcShooting", tr: ArcTrajectory) -> list[float]:
+def singular_bound_violation(shoot: "MultiArcShooting", tr: ArcTrajectory) -> list[float]:
     """How far the control of each singular arc leaves its bounds.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     tr : ArcTrajectory
         The sampled extremal.
 
@@ -242,12 +233,12 @@ def singular_bound_violation(self: "MultiArcShooting", tr: ArcTrajectory) -> lis
     list[float]
         One value per singular arc.
     """
-    return [self._bound_violation(tr, tr.singular == c)
-            for kind, c, _ in self.arcs if kind.startswith("singular")]
+    return [bound_violation(shoot, tr, tr.singular == c)
+            for kind, c, _ in shoot.arcs if kind.startswith("singular")]
 
 
 def violations(
-    self: "MultiArcShooting", tr: ArcTrajectory,
+    shoot: "MultiArcShooting", tr: ArcTrajectory,
 ) -> tuple[NDArray[np.float64], list[float]]:
     """Per constraint, the largest ``max(0, g)`` where it is not ridden (free
     arcs and other limits' arcs), raised to the bound violation of the
@@ -255,6 +246,8 @@ def violations(
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     tr : ArcTrajectory
         The sampled extremal.
 
@@ -263,23 +256,23 @@ def violations(
     tuple[NDArray[np.float64], list[float]]
         The violations per constraint and per boundary arc.
     """
-    k = self.kernels
+    k = shoot.kernels
     out = np.zeros(k.N_CONSTRAINTS)
     for c in range(k.N_CONSTRAINTS):
         off = ~tr.active[:, c]
         if off.any():
             out[c] = max(float(tr.g[off, c].max()), 0.0)
     bound = []
-    for kind, c, _ in self.arcs:
+    for kind, c, _ in shoot.arcs:
         if kind != "boundary":
             continue
-        worst = self._bound_violation(tr, tr.active[:, c])
+        worst = bound_violation(shoot, tr, tr.active[:, c])
         bound.append(worst)
         out[c] = max(out[c], worst)
     return out, bound
 
 
-def diagnostics(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 401) -> ArcDiagnostics:
+def diagnostics(shoot: "MultiArcShooting", v: NDArray[np.float64], n_points: int = 401) -> ArcDiagnostics:
     """Checks of a solution beyond the residual.
 
     Returns an :class:`ArcDiagnostics`: ``free_arc_violation`` (per constraint, wherever it
@@ -300,6 +293,8 @@ def diagnostics(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int 
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
     n_points : int, default 401
@@ -310,31 +305,31 @@ def diagnostics(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int 
     ArcDiagnostics
         The checks.
     """
-    k, p = self.kernels, self.params
-    tr = self.trajectory(v, n_points)
-    arcs = self.unpack_arcs(v)
+    k, p = shoot.kernels, shoot.params
+    tr = shoot.trajectory(v, n_points)
+    arcs = shoot.unpack_arcs(v)
     free = np.zeros(k.N_CONSTRAINTS)
     for c in range(k.N_CONSTRAINTS):
         off = ~tr.active[:, c]
         if off.any():
             free[c] = max(float(tr.g[off, c].max()), 0.0)
-    _, bound = self._violations(tr)
+    _, bound = violations(shoot, tr)
     out = ArcDiagnostics(
         free_arc_violation=free,
         boundary_bound_violation=bound,
-        touch_nu=[float(arc_values(a)[1]) for (kind, *_), a in zip(self.arcs, arcs, strict=True)
+        touch_nu=[float(arc_values(a)[1]) for (kind, *_), a in zip(shoot.arcs, arcs, strict=True)
                   if kind == "touch"],
         boundary_pi=[np.asarray(arc_values(a)[2], dtype=float)
-                     for (kind, *_), a in zip(self.arcs, arcs, strict=True) if kind == "boundary"],
+                     for (kind, *_), a in zip(shoot.arcs, arcs, strict=True) if kind == "boundary"],
         boundary_mu=[],
         boundary_mu_rise=[],
         boundary_u=[],
         singular_u=[],
         singular_legendre=[],
-        singular_bound_violation=self._singular_bound_violation(tr),
+        singular_bound_violation=singular_bound_violation(shoot, tr),
         held_sign_violation={},
     )
-    for kind, c, _ in self.arcs:
+    for kind, c, _ in shoot.arcs:
         if kind == "boundary":
             on = tr.active[:, c]
             mu = []
@@ -360,7 +355,7 @@ def diagnostics(self: "MultiArcShooting", v: NDArray[np.float64], n_points: int 
                   for ti, zi in zip(tr.t[on], tr.z[on], strict=True)]
             out.singular_legendre.append((min(lc), max(lc)))
             out.singular_u.append((tr.u[on].min(axis=0), tr.u[on].max(axis=0)))
-    for c in self.frozen:
+    for c in shoot.structure.frozen:
         on = np.flatnonzero(tr.held[:, c] >= 0)
         worst = -np.inf
         for i in on:

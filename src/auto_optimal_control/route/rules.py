@@ -9,20 +9,20 @@ is regular in some parameter, that Newton converges from the seed) or the word
 :class:`~auto_optimal_control.route.diagnostics.Diagnostics` the rule should reduce; it
 is judged on that class first and on the number of cases solved second.
 
-``switch`` is where the rule is turned on: an attribute of the
-:class:`~auto_optimal_control.homotopy.Homotopy` (``"offset_start=staggered"`` for
+``switch`` is where the rule is turned on: a field of the solver's
+:class:`~auto_optimal_control.route.settings.Settings` (``"offset_start=staggered"`` for
 a value) or a class default of :class:`~auto_optimal_control.shooting.MultiArcShooting` or
 :class:`~auto_optimal_control.shooting.SingleShooting` (``"Class.attribute"``).
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.multi_arc import MultiArcShooting
     from auto_optimal_control.arcs.single import SingleShooting
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.settings import Settings
 
 
 @dataclass(frozen=True)
@@ -455,22 +455,26 @@ CENSUS_RULES = ("R1", "R2", "R15", "R16", "R20", "R25", "R26", "R29", "R32", "R4
 
 @dataclass(frozen=True)
 class Route:
-    """One route of rule R15's portfolio: the :class:`~auto_optimal_control.homotopy.Homotopy`
-    settings it changes (None: as the homotopy has it)."""
+    """One route of rule R15's portfolio: the settings it changes (None: as the solver has it)."""
 
     offset_seed: int | None = None
     weight_start: float | None = None
     weight_path: str | None = None
 
-    def settings(self) -> list[tuple[str, int | float | str]]:
-        """The ``(attribute, value)`` pairs this route sets.
+    def applied_to(self, settings: "Settings") -> "Settings":
+        """The settings this route runs with.
+
+        Parameters
+        ----------
+        settings : Settings
+            The solver's settings.
 
         Returns
         -------
-        list[tuple[str, int | float | str]]
-            The pairs.
+        Settings
+            A copy with this route's changes.
         """
-        return [(f.name, v) for f in fields(self) if (v := getattr(self, f.name)) is not None]
+        return replace(settings, **{f.name: v for f in fields(self) if (v := getattr(self, f.name)) is not None})
 
 
 #: The portfolio rule R15 turns on: another draw of the offsets and sequential births,
@@ -483,8 +487,8 @@ DEFAULT_PORTFOLIO = (Route(offset_seed=1), Route(weight_start=10),
 
 
 def _shooting_class(switch: str) -> "type[MultiArcShooting] | type[SingleShooting] | None":
-    """The shooting class whose default a switch ``Class.attr`` sets, or None (the
-    homotopy's own attribute)."""
+    """The shooting class whose default a switch ``Class.attr`` sets, or None (a
+    field of the settings)."""
     from auto_optimal_control.arcs.multi_arc import MultiArcShooting
     from auto_optimal_control.arcs.single import SingleShooting
 
@@ -492,13 +496,13 @@ def _shooting_class(switch: str) -> "type[MultiArcShooting] | type[SingleShootin
         if "." in switch else None
 
 
-def enabled(h: "Homotopy") -> dict[str, bool]:
-    """Which rules are on for Homotopy ``h``: ``{name: bool}``.
+def enabled(settings: "Settings") -> dict[str, bool]:
+    """Which rules are on in ``settings``: ``{name: bool}``.
 
     Parameters
     ----------
-    h : Homotopy
-        The solver.
+    settings : Settings
+        The solver's settings.
 
     Returns
     -------
@@ -512,18 +516,18 @@ def enabled(h: "Homotopy") -> dict[str, bool]:
             continue
         name, _, value = r.switch.partition("=")
         cls = _shooting_class(name)
-        cur = getattr(cls, name.split(".", 1)[1]) if cls is not None else getattr(h, name)
+        cur = getattr(cls, name.split(".", 1)[1]) if cls is not None else getattr(settings, name)
         out[r.name] = (str(cur) == value) if value else bool(cur)
     return out
 
 
-def set_rule(h: "Homotopy", name: str, on: bool) -> None:
-    """Turn rule ``name`` on or off for Homotopy ``h`` (class defaults for the shooting's).
+def set_rule(settings: "Settings", name: str, on: bool) -> None:
+    """Turn rule ``name`` on or off in ``settings`` (class defaults for the shooting's).
 
     Parameters
     ----------
-    h : Homotopy
-        The solver.
+    settings : Settings
+        The solver's settings.
     name : str
         The rule's name.
     on : bool
@@ -542,19 +546,19 @@ def set_rule(h: "Homotopy", name: str, on: bool) -> None:
     if cls is not None:
         setattr(cls, attr.split(".", 1)[1], new)
     else:
-        setattr(h, attr, new)
+        setattr(settings, attr, new)
 
 
-def apply(h: "Homotopy", names: Sequence[str] = CENSUS_RULES) -> None:
-    """Turn on each rule in ``names`` for Homotopy ``h`` (the censuses' configuration by
+def apply(settings: "Settings", names: Sequence[str] = CENSUS_RULES) -> None:
+    """Turn on each rule in ``names`` in ``settings`` (the censuses' configuration by
     default).
 
     Parameters
     ----------
-    h : Homotopy
-        The solver.
+    settings : Settings
+        The solver's settings.
     names : Sequence[str], default CENSUS_RULES
         The rules' names.
     """
     for name in names:
-        set_rule(h, name, True)
+        set_rule(settings, name, True)

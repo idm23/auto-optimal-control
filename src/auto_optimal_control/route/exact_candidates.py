@@ -9,7 +9,7 @@ from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import ArcEntry, ArcValues
-from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import exact_solves, path_problem, reading
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.numerics import root_budget, scaled_tolerance
 from auto_optimal_control.route.results import Event, Guess, Reading, Solved, control_of
@@ -17,11 +17,11 @@ from auto_optimal_control.route.results import Event, Guess, Reading, Solved, co
 if TYPE_CHECKING:
     from numpy.random import Generator
 
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.arcs.records import Tolerances
+    from auto_optimal_control.route.solver import Solver
 
 
 def assemble(
-    self: "Homotopy",
     timeline: Sequence[tuple[float, Event]],
     sides_choice: Sequence[tuple[str, str]],
     read: Reading,
@@ -100,12 +100,14 @@ def assemble(
 
 
 def fit_jumps(
-    self: "Homotopy", shoot: MultiArcShooting, values: Sequence[Guess], read: Reading,
+    tolerances: "Tolerances", shoot: MultiArcShooting, values: Sequence[Guess], read: Reading,
 ) -> list[ArcValues | float]:
     """Fill in boundary ``pi`` and touch ``nu`` from the regularized costates.
 
     Parameters
     ----------
+    tolerances : Tolerances
+        Tolerances of the integration.
     shoot : MultiArcShooting
         The shooting problem.
     values : Sequence[Guess]
@@ -134,7 +136,7 @@ def fit_jumps(
             pi = np.zeros(q)
             try:
                 za = z_at(a)
-                back = kx.propagate_boundary(c, b, z_at(b), a, p, rtol=self.options.rtol, atol=self.options.atol).z
+                back = kx.propagate_boundary(c, b, z_at(b), a, p, rtol=tolerances.rtol, atol=tolerances.atol).z
                 _, n_x, _, _ = kx.tangency_gradient(c, a, za, p)
                 pi = np.linalg.lstsq(n_x.T, za[n:] - back[n:], rcond=None)[0]
             except FAILURES:
@@ -160,12 +162,14 @@ def fit_jumps(
 
 
 def attempt(
-    self: "Homotopy", read: Reading, base: NDArray[np.float64], n_jitter: int, rng: "Generator", tol: float,
+    solver: "Solver", read: Reading, base: NDArray[np.float64], n_jitter: int, rng: "Generator", tol: float,
 ) -> tuple[list[Solved], int, bool]:
     """Exact solves of every candidate from one reading: ``[(J, shoot, sol)]``.
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     read : Reading
         The regularized solution's reading.
     base : NDArray[np.float64]
@@ -182,12 +186,12 @@ def attempt(
     tuple[list[Solved], int, bool]
         The solutions, the number of candidates, and whether any could be built.
     """
-    kx, px = self.exact_kernels, self.exact_params()
-    candidates, possible = self._candidates(read)
+    kx = solver.family.exact_kernels
+    candidates, possible = reading.candidates(solver, read)
     tried, accepted = 0, []
-    seen = set()
+    free_tried = False
     for items in candidates:
-        built = self._structure(items, read)
+        built = reading.structure(items, read)
         if built is None:
             continue
         timeline, sides = built
@@ -202,34 +206,28 @@ def attempt(
             side_options.append([(b, a) for b in b_opts for a in a_opts])
         for sides_choice in itertools.product(*side_options) if side_options else [()]:
             for j in range(n_jitter + 1):
-                made = self._assemble(timeline, sides_choice, read, base,
-                                      None if j == 0 else rng)
+                made = assemble(timeline, sides_choice, read, base,
+                                None if j == 0 else rng)
                 if made is None:
                     continue
                 arcs, values = made
+                if not arcs and free_tried:
+                    continue
+                free_tried = free_tried or not arcs
                 try:
-                    if arcs:
-                        shoot = self._multi_arc(kx, px, arcs, max_nfev=self.attempt_nfev,
-                                                 rtol=self.options.rtol, atol=self.options.atol)
-                        vals = self._fit_jumps(shoot, values, read)
-                        guess = shoot.pack_arcs(base, vals)
-                        method = "lm" if kx.N_SWITCHING else "hybr"
-                    else:
-                        key = ("free",)
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        shoot = SingleShooting(kx, px, rtol=self.options.rtol, atol=self.options.atol)
-                        guess = np.asarray(base, dtype=float)
-                        method = "hybr"
+                    shoot = path_problem.exact_shooting(solver, arcs, open_end=False)
+                    guess = np.asarray(base, dtype=float)
+                    if isinstance(shoot, MultiArcShooting):
+                        guess = shoot.pack_arcs(base, fit_jumps(solver.options, shoot, values, read))
+                    method = "lm" if arcs and kx.N_SWITCHING else "hybr"
                     sol = shoot.solve(guess, method=method, tol=scaled_tolerance(tol, guess),
-                                      budget=root_budget(method, self.attempt_evaluations))
+                                      budget=root_budget(method, solver.settings.attempt_evaluations))
                 except FAILURES:
                     continue
                 tried += 1
-                if self._accept(shoot, sol, scaled_tolerance(tol, guess)):
+                if exact_solves.accept(solver, shoot, sol, scaled_tolerance(tol, guess)):
                     try:
-                        cost = self.objective(shoot, sol.v)
+                        cost = path_problem.objective(solver, shoot, sol.v)
                     except FAILURES:
                         continue
                     accepted.append((cost, shoot, sol))

@@ -22,10 +22,10 @@ Keep ``workers * 3`` within the machine's *physical* cores: on hyperthreads two
 processes share a core, every case runs at about half speed, and cases near their
 wall-clock budget fail (homebox-node-1 has 8 cores: use ``--workers 2``).
 
-``--cap`` is the wall-clock budget of a whole case (``Homotopy.solve_seconds``: the
+``--cap`` is the wall-clock budget of a whole case (``Settings.solve_seconds``: the
 reversed problem and the parallel routes included), and a case over it counts as a
 failure; the census page uses ``--cap 60``. ``--solves`` caps the route's path solves
-(``Homotopy.max_path_solves``), a budget
+(``Settings.max_path_solves``), a budget
 that does not depend on the machine or its load. ``--set`` sets a Homotopy attribute
 (``--set offset_start=staggered --set width_steps=True``); ``--set
 MultiArcShooting.rate_junctions_default=False`` sets a class default; ``--rule
@@ -154,13 +154,13 @@ def arm() -> Homotopy:
 
 def _configure(h: Homotopy, args: argparse.Namespace) -> None:
     """Apply the run's budget, ``--set`` and ``--rule`` to a Homotopy."""
-    h.active_set_seconds = args.seconds
-    h.solve_seconds = getattr(args, "cap", None)
+    h.settings.active_set_seconds = args.seconds
+    h.settings.solve_seconds = getattr(args, "cap", None)
     if args.solves:
-        h.max_path_solves = args.solves
-        h.active_set_seconds = float("inf")
-    h.snapshot_dir = args.snapshots
-    h.parallel_routes = args.parallel_routes
+        h.settings.max_path_solves = args.solves
+        h.settings.active_set_seconds = float("inf")
+    h.settings.snapshot_dir = args.snapshots
+    h.settings.parallel_routes = args.parallel_routes
     for item in args.set or []:
         name, value = item.split("=", 1)
         with contextlib.suppress(ValueError, SyntaxError):
@@ -168,12 +168,12 @@ def _configure(h: Homotopy, args: argparse.Namespace) -> None:
         if name.startswith("MultiArcShooting."):
             setattr(shooting.MultiArcShooting, name.split(".", 1)[1], value)
         else:
-            setattr(h, name, value)
+            setattr(h.settings, name, value)
     if getattr(args, "census_rules", False):
-        rules.apply(h)                 # rules.CENSUS_RULES, the page's configuration
+        rules.apply(h.settings)                 # rules.CENSUS_RULES, the page's configuration
     for item in args.rule or []:
         name, state = item.split("=", 1)
-        rules.set_rule(h, name, state.lower() in ("on", "1", "true"))
+        rules.set_rule(h.settings, name, state.lower() in ("on", "1", "true"))
 
 
 def rates_homotopy() -> Homotopy:
@@ -284,7 +284,7 @@ def setup(args: argparse.Namespace) -> None:
     CENSUS.torques_of = _torques()
     h = CENSUS.arm = Homotopy(examples.six_joint_arm_min_time(), cache_dir=_cache(args))
     _configure(h, args)
-    logger.info('%s %s', "rules on:", ", ".join(n for n, on in rules.enabled(h).items() if on))
+    logger.info('%s %s', "rules on:", ", ".join(n for n, on in rules.enabled(h.settings).items() if on))
 
 
 # The free-torque solves' peaks, per goal: params() reads them from here once computed.
@@ -348,7 +348,7 @@ def run(name: str) -> ArmRow:
     try:
         p = params(name)
         h = homotopy_for(name)
-        h.snapshot_tag = name
+        h.settings.snapshot_tag = name
         t0 = time.time()
         r = h.solve(p, BOX, TS)
         solution = r.solution if isinstance(r, HomotopySuccess) else None

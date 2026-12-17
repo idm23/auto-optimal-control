@@ -6,20 +6,22 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.arcs.junctions import control_matrix
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import ShootingError
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, junctions, tangents
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.contexts import Fold, RouteState, Settle, SolveStructure
 from auto_optimal_control.route.results import arc_id
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import AtParameters, Solver
 
 
 def turn_back(
-    self: "Homotopy", fold: Fold, frac: float, f: float, le0: float, off_start: NDArray[np.float64], target_le: float,
+    solver: "Solver", fold: Fold, frac: float, f: float, le0: float, off_start: NDArray[np.float64], target_le: float,
     target_off: NDArray[np.float64], solve_structure: SolveStructure, settle: Settle, state: RouteState,
 ) -> bool:
     """Rule R44: put the route on the other order's branch of a fold, at a point the
@@ -29,6 +31,8 @@ def turn_back(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     fold : Fold
         The fold.
     frac : float
@@ -60,13 +64,13 @@ def turn_back(
         le_b = le0 + f_back * (target_le - le0)
         off_b = off_start + f_back * (np.asarray(target_off, dtype=float) - off_start)
         seed = v_b + (f_back - f) * tangent
-        arcs_b, vals_b = self._arcs_of(sh_b, seed)
+        arcs_b, vals_b = arc_values.arcs_of(sh_b, seed)
         try:
             sh, r = solve_structure(arcs_b, vals_b, seed[:sh_b.n_base], le_b, off_b)
         except FAILURES:
             continue
         if not (r.success and isinstance(sh, MultiArcShooting)
-                and sh.in_order(r.v, self._coincide())):
+                and sh.in_order(r.v, junctions.coincide(solver))):
             continue
         state.backward = True       # no second fold test inside this settle
         try:
@@ -75,16 +79,16 @@ def turn_back(
             state.backward = False
         if done is None:
             continue
-        self._detail(f"    R44: the other order's branch at {f_back:.6f} of the leg "
-                     f"(the fold at {f:.6f}); following it back")
+        solver.log.detail(f"    R44: the other order's branch at {f_back:.6f} of the leg "
+                          f"(the fold at {f:.6f}); following it back")
         state.shoot, state.v, state.le, state.off = done[0], done[1].v, le_b, off_b
         return True
-    self._detail("    R44: the other order's branch could not be taken")
+    solver.log.detail("    R44: the other order's branch could not be taken")
     return False
 
 
 def fold_rates(
-    self: "Homotopy", shoot: MultiArcShooting, v: NDArray[np.float64], le: float, off: NDArray[np.float64],
+    solver: "AtParameters", shoot: MultiArcShooting, v: NDArray[np.float64], le: float, off: NDArray[np.float64],
     direction: tuple[float, NDArray[np.float64]], first: int, second: int,
 ) -> tuple[float, float, NDArray[np.float64], float]:
     """Lemma X's quantities for one order: the gap ``t(second) - t(first)`` between two
@@ -95,6 +99,8 @@ def fold_rates(
 
     Parameters
     ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
     shoot : MultiArcShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -117,11 +123,11 @@ def fold_rates(
     """
     v = np.asarray(v, dtype=float)
     dle, doff = direction
-    res, jac, segs = shoot._evaluate(v, jac=True)
+    at = shoot.linearize(v)
+    jac = at.jacobian
     try:
         # dR/ds exact (Lemmas WS and OF, or PM), from this evaluation.
-        r_s = self._route_rows(shoot, v, dle, np.asarray(doff, dtype=float), res, jac,
-                               np.asarray(segs[-1][-1].z, dtype=float))
+        r_s = tangents.route_rows(solver, shoot, v, dle, np.asarray(doff, dtype=float), at)
     except ValueError as exc:
         # No exact dR/ds (Lemma PM does not cover the structure): no rates either.
         raise ShootingError(f"no exact route derivative: {exc}", "other") from exc
@@ -132,12 +138,12 @@ def fold_rates(
     tangent = -np.linalg.solve(jac, r_s)
     times = shoot.event_times(v)
     gap = float(times[second] - times[first])
-    rate = float(tangent[self._event_column(shoot, second)] - tangent[self._event_column(shoot, first)])
+    rate = float(tangent[shoot.layout.event_column(second)] - tangent[shoot.layout.event_column(first)])
     return gap, rate, tangent, float(sv[0] / max(sv[-1], 1e-300))
 
 
 def fold_hypotheses(
-    self: "Homotopy", shoot: MultiArcShooting, v: NDArray[np.float64], t_star: float, window: float,
+    shoot: MultiArcShooting, v: NDArray[np.float64], t_star: float, window: float,
 ) -> tuple[bool, str]:
     """Whether Lemma X's hypotheses hold at ``t_star``: every arc within ``window`` of it
     rides with its control interior to the box, and the control gradients of the
@@ -160,10 +166,10 @@ def fold_hypotheses(
         Whether they hold, and why not.
     """
     k, p = shoot.kernels, shoot.params
-    g = shoot._control_matrix()
+    g = control_matrix(shoot)
     if g is None:
         return False, "no constant control matrix"
-    _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
+    segs = shoot.evaluate(v, record=True).segments
     active = set()
     for kind, aid, ta, tb, za, _flags, rr in segs:
         if not (min(ta, tb) <= t_star + window and max(ta, tb) >= t_star - window):
@@ -177,11 +183,7 @@ def fold_hypotheses(
         if kind == "boundary":
             c_id = arc_id(aid)
             active |= set(k.arc_constraints(c_id)) if c_id >= k.N_CONSTRAINTS else {c_id}
-    z_star = None
-    for _kind, _aid, ta, tb, za, _flags, _rr in segs:
-        if min(ta, tb) <= t_star <= max(ta, tb):
-            z_star = za
-            break
+    z_star = next((s.z_start for s in segs if min(s.t_start, s.t_end) <= t_star <= max(s.t_start, s.t_end)), None)
     if z_star is None or not active:
         return True, ""
     grads = []
@@ -197,7 +199,7 @@ def fold_hypotheses(
 
 
 def fold_check(
-    self: "Homotopy", history: "Sequence[tuple[MultiArcShooting | SingleShooting, ShootingSolution]]",
+    solver: "Solver", history: "Sequence[tuple[MultiArcShooting | SingleShooting, ShootingSolution]]",
     shoot: MultiArcShooting | SingleShooting, sol: "ShootingSolution", le: float, off: NDArray[np.float64],
     direction: tuple[float, NDArray[np.float64]] | None,
 ) -> Fold | None:
@@ -208,6 +210,8 @@ def fold_check(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     history : Sequence[tuple[MultiArcShooting | SingleShooting, ShootingSolution]]
         The settle's solutions so far.
     shoot : MultiArcShooting | SingleShooting
@@ -228,13 +232,13 @@ def fold_check(
     """
     if direction is None or not isinstance(shoot, MultiArcShooting):
         return None
-    mine = self._event_labels(shoot)
+    mine = junctions.event_labels(shoot)
     times = shoot.event_times(sol.v)
     by_time = [mine[j] for j in sorted(range(len(mine)), key=lambda j_: times[j_])]
     for sh_o, sol_o in reversed(history):
         if not isinstance(sh_o, MultiArcShooting):
             continue                   # no events
-        theirs = self._event_labels(sh_o)
+        theirs = junctions.event_labels(sh_o)
         if theirs != by_time:
             continue                   # not the order this solution's times ask for
         diff = [j for j in range(len(mine)) if mine[j] != theirs[j]]
@@ -242,29 +246,29 @@ def fold_check(
                 and mine[diff[0]] == theirs[diff[1]] and mine[diff[0]][1] != mine[diff[1]][1]):
             return None
         j = diff[0]
-        if sh_o.in_order(sol_o.v, self._coincide()):
+        if sh_o.in_order(sol_o.v, junctions.coincide(solver)):
             return None                # the earlier order was not crossed: E5's reorder
         try:
-            g_a, a_a, _t_a, c_a = self._fold_rates(sh_o, sol_o.v, le, off, direction, j, j + 1)
-            g_b, a_b, t_b, c_b = self._fold_rates(shoot, sol.v, le, off, direction, j + 1, j)
+            g_a, a_a, _t_a, c_a = fold_rates(solver, sh_o, sol_o.v, le, off, direction, j, j + 1)
+            g_b, a_b, t_b, c_b = fold_rates(solver, shoot, sol.v, le, off, direction, j + 1, j)
         except FAILURES:
             return None
         # Common coordinate: the gap t(theirs[j+1]) - t(theirs[j]); valid >= 0 for the
         # earlier order (A), <= 0 for this one (B).
-        if max(c_a, c_b) > self.fold_condition:
-            self._detail(f"    fold test: Jacobian condition {max(c_a, c_b):.1e} (not regular)")
+        if max(c_a, c_b) > solver.settings.fold_condition:
+            solver.log.detail(f"    fold test: Jacobian condition {max(c_a, c_b):.1e} (not regular)")
             return None
         t_star = 0.5 * (shoot.event_times(sol.v)[j] + sh_o.event_times(sol_o.v)[j])
         duration = shoot.unpack(sol.v)[3] - shoot.t0
-        ok, why = self._fold_hypotheses(shoot, sol.v, t_star, abs(g_a) + abs(g_b) + 1e-6 * duration)
+        ok, why = fold_hypotheses(shoot, sol.v, t_star, abs(g_a) + abs(g_b) + 1e-6 * duration)
         if ok:
-            ok, why = self._fold_hypotheses(sh_o, sol_o.v, t_star, abs(g_a) + abs(g_b) + 1e-6 * duration)
-        names = [self.kr.CONSTRAINT_NAMES[c] for _, c in theirs[j:j + 2]]
+            ok, why = fold_hypotheses(sh_o, sol_o.v, t_star, abs(g_a) + abs(g_b) + 1e-6 * duration)
+        names = [solver.family.kr.CONSTRAINT_NAMES[c] for _, c in theirs[j:j + 2]]
         if not ok:
-            self._detail(f"    fold test at {names}: {why}")
+            solver.log.detail(f"    fold test at {names}: {why}")
             return None
-        self._detail(f"    fold test at {[e for e, _ in theirs[j:j + 2]]} {names}: gap rates "
-                     f"{a_a:+.2e} and {a_b:+.2e}" + (": a fold (Lemma X)" if a_a * a_b < 0 else ""))
+        solver.log.detail(f"    fold test at {[e for e, _ in theirs[j:j + 2]]} {names}: gap rates "
+                          f"{a_a:+.2e} and {a_b:+.2e}" + (": a fold (Lemma X)" if a_a * a_b < 0 else ""))
         if a_a * a_b >= 0:
             return None
         return Fold(shoot=shoot, v=np.asarray(sol.v, dtype=float), tangent=t_b,

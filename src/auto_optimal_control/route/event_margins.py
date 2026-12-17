@@ -6,17 +6,21 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.arcs.junctions import rate_of
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
+from auto_optimal_control.arcs.records import Columns, KernelsAt
+from auto_optimal_control.arcs.segments import Front, free_arc, propagate_segment
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import sampling, tangents
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.numerics import parabola_vertex
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Configured, Solver, Solving
 
 
 def birth_fraction(
-    self: "Homotopy",
+    solver: "Configured",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     overshoot: Mapping[int, float] | None,
@@ -34,12 +38,14 @@ def birth_fraction(
     the secant puts the step within O(ds^2) of the birth. Only the step length
     changes; the step is solved and judged as any other.
 
-    With ``exact`` (:meth:`_margin_rates` at ``v``, R95) and the step's ``span`` in the
+    With ``exact`` (:func:`event_margins.margin_rates` at ``v``, R95) and the step's ``span`` in the
     route parameter, the margin's exact rate at the start joins the two values: the
     quadratic through the start's value and slope and the end's value, within O(ds^3).
 
     Parameters
     ----------
+    solver : Configured
+        The problem, its settings and its tolerances.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -63,7 +69,7 @@ def birth_fraction(
     if not overshoot:
         return None
     try:
-        samples = self._free_samples(shoot, v)
+        samples = sampling.free_samples(solver, shoot, v)
     except FAILURES:
         return None
     best = None
@@ -90,7 +96,7 @@ def birth_fraction(
 
 
 def split_fraction(
-    self: "Homotopy", shoot0: MultiArcShooting | SingleShooting, v0: NDArray[np.float64],
+    solver: "Solver", shoot0: MultiArcShooting | SingleShooting, v0: NDArray[np.float64],
     shoot1: MultiArcShooting | SingleShooting, v1: NDArray[np.float64], too_far: float = 1e-3, target: float = 0.1,
 ) -> float | None:
     """Rule R25: the fraction of a step at which an order-1 arc's density first
@@ -98,7 +104,7 @@ def split_fraction(
 
     The step ends at ``(shoot1, v1)``, where the density ``eta`` of some arc is
     negative enough that ``mu`` rises by more than ``too_far`` (relative to
-    ``max(1, |mu|)``, the scale of ``_verdict``'s check) along the arc; it started
+    ``max(1, |mu|)``, the scale of ``exact_solves.verdict``'s check) along the arc; it started
     at ``(shoot0, v0)``, where an arc of the same limit covered that time with
     ``eta > 0`` there. So the event (V4's E3, a split) is inside the step.
 
@@ -110,6 +116,8 @@ def split_fraction(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot0 : MultiArcShooting | SingleShooting
         The shooting problem where the step started.
     v0 : NDArray[np.float64]
@@ -129,7 +137,7 @@ def split_fraction(
         The fraction, or ``None``.
     """
     try:
-        new = self._densities(shoot1, v1)
+        new = sampling.densities(solver.family.kr, shoot1, v1)
     except FAILURES:
         return None
     worst = None
@@ -145,7 +153,7 @@ def split_fraction(
     if not eta1 < 0.0:
         return None
     try:
-        old = self._densities(shoot0, v0)
+        old = sampling.densities(solver.family.kr, shoot0, v0)
     except FAILURES:
         return None
     for c0, t, eta, _, _ in old:
@@ -154,29 +162,29 @@ def split_fraction(
         eta0 = float(np.interp(t_star, t, eta))
         if not eta0 > 0.0:
             return None                # the step starts past the event: R5 splits
-        memo = getattr(self, "_split_memo", None)
-        self._split_memo = (c, t_star, eta1)
-        if (getattr(self, "density_jumps", False) and memo is not None and memo[0] == c
+        memo = solver.memory.split_memo
+        solver.memory.split_memo = (c, t_star, eta1)
+        if (solver.settings.density_jumps and memo is not None and memo[0] == c
                 and abs(memo[1] - t_star) < 1e-3 * (shoot1.unpack(v1)[3] - shoot1.t0)
                 and eta1 < 0.5 * memo[2]):
             # Rule R54: the last location put the step where eta(t*) is a tenth of its
             # end value, if eta(t*) is continuous in s. It is not smaller by half: eta
             # jumps at t* where a held-set change sweeps through it (Lemma P), at the
             # base. No shorter step reaches the zero; R5 splits from here.
-            self.diagnostics.fired("R54")
-            self._split_memo = None
-            self._detail(f"    {self.kr.CONSTRAINT_NAMES[c]}: density at t = {t_star:.5f} "
-                         f"jumps at the base ({memo[2]:.2e}, then {eta1:.2e}): no location")
+            solver.diagnostics.fired("R54")
+            solver.memory.split_memo = None
+            solver.log.detail(f"    {solver.family.kr.CONSTRAINT_NAMES[c]}: density at t = {t_star:.5f} "
+                              f"jumps at the base ({memo[2]:.2e}, then {eta1:.2e}): no location")
             return None
         theta = (eta0 - target * eta1) / (eta0 - eta1)
-        self._detail(f"    {self.kr.CONSTRAINT_NAMES[c]}: density at t = {t_star:.5f} "
-                     f"falls from {eta0:.2e} to {eta1:.2e} over the step")
+        solver.log.detail(f"    {solver.family.kr.CONSTRAINT_NAMES[c]}: density at t = {t_star:.5f} "
+                          f"falls from {eta0:.2e} to {eta1:.2e} over the step")
         return float(np.clip(theta, 0.05, 0.9))
     return None
 
 
 def margins(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
+    solver: "Configured", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
     arcs: Sequence[tuple[str, int]] = (),
 ) -> NDArray[np.float64]:
     """Per limit, its largest ``g`` off its arcs (``-inf`` where it has no such
@@ -184,6 +192,8 @@ def margins(
 
     Parameters
     ----------
+    solver : Configured
+        The problem, its settings and its tolerances.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -196,10 +206,10 @@ def margins(
     NDArray[np.float64]
         One margin per limit.
     """
-    out = np.full(self.nc, -np.inf)
+    out = np.full(solver.family.nc, -np.inf)
     own = {c for _, c in arcs}
-    for _t, g, active in self._free_samples(shoot, v):
-        for c in range(self.nc):
+    for _t, g, active in sampling.free_samples(solver, shoot, v):
+        for c in range(solver.family.nc):
             if c in active or c in own or not len(g):
                 continue
             out[c] = max(out[c], float(g[:, c].max()))
@@ -207,7 +217,7 @@ def margins(
 
 
 def margin_rates(
-    self: "Homotopy",
+    solver: "Solving",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     arcs: Sequence[tuple[str, int]],
@@ -216,7 +226,7 @@ def margin_rates(
     doff: NDArray[np.float64],
     n_points: int = 801,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
-    """Per limit, its margin (its largest ``g`` off its arcs, as :meth:`_margins`) and
+    """Per limit, its margin (its largest ``g`` off its arcs, as :func:`event_margins.margins`) and
     the margin's exact rate along the route, ``(m, rate)``; ``rate`` is NaN where it
     cannot be had, and None is returned where nothing can.
 
@@ -231,6 +241,8 @@ def margin_rates(
 
     Parameters
     ----------
+    solver : Solving
+        The solve in progress.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -253,7 +265,7 @@ def margin_rates(
     """
     if not isinstance(shoot, MultiArcShooting) or tangent is None:
         return None
-    if dle and not getattr(self, "weight_scales", False):
+    if dle and not solver.family.weight_scales:
         return None
     k, p = shoot.kernels, shoot.params
     n = k.N_STATES
@@ -261,24 +273,22 @@ def margin_rates(
     doff = np.asarray(doff, dtype=float)
     direction = np.asarray(tangent, dtype=float)
     if dle:
-        direction = direction - np.log(10.0) * dle * (self._costate_mask(shoot) * v)
+        direction = direction - np.log(10.0) * dle * (tangents.costate_mask(shoot) * v)
     # The evaluation with the Jacobian: R95's own at this solution when it is the last.
     key = shoot.memo_key(v)
-    last = getattr(self, "_jac_eval", None)
-    if last is not None and last[0] == key:
-        segs, starts = last[1], last[2]
-    else:
-        _, _, segs = shoot._evaluate(v, jac=True)
-        starts = list(shoot.segment_starts)
+    last = solver.memory.linearization
+    at = last[1] if last is not None and last[0] == key else shoot.linearize(v)
+    segs, starts = at.evaluation.segments, at.starts
     if len(starts) != len(segs):
         return None
+    columns = Columns(len(v))
     own = {c for _, c in arcs}
-    duration = segs[-1][3] - shoot.t0
+    duration = segs[-1].t_end - shoot.t0
     tiny = 1e-12 * max(duration, 1.0)
     # The peak of each limit off its arcs, on the samples the checks take (memoized).
     peaks = {}
-    for ts, g, active in self._free_samples(shoot, v, n_points):
-        for c in range(self.nc):
+    for ts, g, active in sampling.free_samples(solver, shoot, v, n_points):
+        for c in range(solver.family.nc):
             if c in active or c in own or not len(g):
                 continue
             i = int(np.argmax(g[:, c]))
@@ -313,8 +323,8 @@ def margin_rates(
             del peaks[c]
         else:
             peaks[c] = (gmax, found, t_hat, where)
-    m = np.full(self.nc, -np.inf)
-    rate = np.full(self.nc, np.nan)
+    m = np.full(solver.family.nc, -np.inf)
+    rate = np.full(solver.family.nc, np.nan)
     by_segment = {}
     for c, (gmax, j, t_star, where) in peaks.items():
         m[c] = gmax
@@ -323,24 +333,20 @@ def margin_rates(
     for j, items in by_segment.items():
         kind, aid, ta, tb, za, flags, _ = segs[j]
         d, dt, dt_end = starts[j]
-        if d is None:
-            continue
         # A peak inside the segment is a stationary point of g (the envelope theorem):
         # its time is held. A peak at the segment's start or end is at an event and
         # moves with it: the sensitivity there is the moving end's (dt/dv of the end).
-        t_cur, z_cur, d_cur, dt_cur = ta, np.asarray(za, dtype=float), d, dt
+        cur = Front(ta, dt, np.asarray(za, dtype=float), d)
         order = {0: 0, 2: 2}                 # the start first, the end last, by time
         for where, t_star, c in sorted(items, key=lambda it: (order.get(it[0], 1), it[1])):
-            if (where in (1, 3) and t_star > t_cur) or (where == 2 and dt_cur is not dt_end):
+            if (where in (1, 3) and t_star > cur.t) or (where == 2 and cur.dt is not dt_end):
                 t_to, d_to = (tb, dt_end) if where == 2 else (t_star, np.zeros(n_vec))
                 try:
-                    r, d_cur = shoot._segment(kind, aid, t_cur, dt_cur, z_cur, d_cur, t_to,
-                                              d_to, True, False, flags or {})
+                    _, cur = propagate_segment(shoot, kind, aid, cur, t_to, d_to, columns, held=flags)
                 except FAILURES:
                     break
-                t_cur, z_cur, dt_cur = t_to, np.asarray(r.z, dtype=float), d_to
-            gx = np.asarray(k.tangency_first(c, t_cur, z_cur, p)[1], dtype=float)[0]
-            rate[c] = float(gx @ (np.asarray(d_cur)[:n] @ direction)) - doff[c]
+            gx = np.asarray(k.tangency_first(c, cur.t, cur.z, p)[1], dtype=float)[0]
+            rate[c] = float(gx @ (cur.d[:n] @ direction)) - doff[c]
             if where == 1:
                 # From the vertex to the peak by one exact Newton step on dg/dt = 0
                 # (the generated rates): the value to second order, and the rate
@@ -348,16 +354,15 @@ def margin_rates(
                 # The weight's part holds too: dg/dt is unchanged when the costates
                 # and w scale together (Lemma WS), which cancels its own w-dependence.
                 try:
-                    m[c], delta, gdz = self._peak_value(shoot, kind, aid, c, t_cur, z_cur,
-                                                        flags)
-                    rate[c] += delta * float(gdz @ (np.asarray(d_cur) @ direction))
+                    m[c], delta, gdz = peak_value(shoot, kind, aid, c, cur.t, cur.z, flags)
+                    rate[c] += delta * float(gdz @ (cur.d @ direction))
                 except FAILURES:
                     pass
     return m, rate
 
 
 def peak_value(
-    self: "Homotopy", shoot: MultiArcShooting, kind: str | None, aid: int | None, c: int, t: float,
+    shoot: KernelsAt, kind: str | None, aid: int | None, c: int, t: float,
     z: NDArray[np.float64], flags: Mapping[int, int] | None,
 ) -> tuple[float, float, NDArray[np.float64]]:
     """``(g_c at its peak near (t, z), delta, d(dg/dt)/dz)``: one Newton step on
@@ -367,8 +372,8 @@ def peak_value(
 
     Parameters
     ----------
-    shoot : MultiArcShooting
-        The shooting problem.
+    shoot : KernelsAt
+        The kernels and the parameters.
     kind : str | None
         Kind of the segment's arc, ``None`` if free.
     aid : int | None
@@ -389,9 +394,9 @@ def peak_value(
     """
     k, p = shoot.kernels, shoot.params
     arc = aid if kind == "boundary" else None
-    gd, gt, gz = shoot._rate_of(c, arc, t, z, flags or {}, grad=True)
+    gd, gt, gz = rate_of(shoot, c, arc, t, z, flags or {}, grad=True)
     if arc is None:
-        f = (k.rhs_arc(t, z, p, shoot._free_arc(t, z, flags or {})) if k.N_MODES
+        f = (k.rhs_arc(t, z, p, free_arc(shoot, t, z, flags or {})) if k.N_MODES
              else k.rhs(t, z, p))
     else:
         f = k.boundary_rhs(arc, t, z, p)

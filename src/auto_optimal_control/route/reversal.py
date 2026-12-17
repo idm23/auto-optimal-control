@@ -8,21 +8,24 @@ import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
-from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, exact_solves, extremals, path_problem, structures
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.numerics import scaled_tolerance
 from auto_optimal_control.route.results import Costates, FinalTime, HomotopyResult, HomotopySuccess, SolveOptions
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.family import ProblemFamily
+    from auto_optimal_control.route.solver import Solver
 
 
-def reversed_params(self: "Homotopy", params: ArrayLike) -> NDArray[np.float64] | None:
+def reversed_params(family: "ProblemFamily", params: ArrayLike) -> NDArray[np.float64] | None:
     """The parameters of the reversed problem (rule R4), or None if the ends do not
     map to parameters: each end value must be a number or a parameter symbol.
 
     Parameters
     ----------
+    family : ProblemFamily
+        The problem and its certificates.
     params : ArrayLike
         Parameter values.
 
@@ -31,10 +34,10 @@ def reversed_params(self: "Homotopy", params: ArrayLike) -> NDArray[np.float64] 
     NDArray[np.float64] | None
         Those of the reversed problem, or ``None``.
     """
-    c = self.certificates.time_reversible
+    c = family.certificates.time_reversible
     if not c:
         return None
-    p = self.problem
+    p = family.problem
     state_signs = c.detail.state_signs
     if state_signs is None:
         return None
@@ -117,8 +120,7 @@ def reflected(
 
 
 def through_reversal(
-    self: "Homotopy",
-    params: ArrayLike,
+    solver: "Solver",
     costates: Costates,
     final_time: FinalTime | None,
     **options: Unpack[SolveOptions],
@@ -131,8 +133,8 @@ def through_reversal(
 
     Parameters
     ----------
-    params : ArrayLike
-        Parameter values.
+    solver : Solver
+        The solver.
     costates : Costates
         Distribution of the initial costates.
     final_time : FinalTime | None
@@ -145,51 +147,46 @@ def through_reversal(
     HomotopyResult | None
         The result, or ``None`` if the problem cannot be reversed.
     """
-    if self.bang_bang:
+    if solver.family.bang_bang:
         return None
-    rev = self._reversed_params(params)
+    rev = reversed_params(solver.family, solver.params)
     if rev is None:
         return None
-    self._say("reversal: solving the reversed problem (rule R4)")
-    rr = self._solve(rev, costates, final_time, **options)
+    solver.log.say("reversal: solving the reversed problem (rule R4)")
+    rr = extremals.find_extremal(solver.at(rev), costates, final_time, **options)
     if not isinstance(rr, HomotopySuccess):
-        self._say("reversal: the reversed problem was not solved either")
+        solver.log.say("reversal: the reversed problem was not solved either")
         return None
-    c = self.certificates.time_reversible
+    c = solver.family.certificates.time_reversible
     signs = np.array(c.detail.state_signs, dtype=float)
     limit_map = c.detail.limit_map
     if limit_map is None:
-        self._say("reversal: the certificate maps no limits")
+        solver.log.say("reversal: the certificate maps no limits")
         return None
     sh, v = rr.shooting, rr.solution.v
     n = sh.kernels.N_STATES
-    segs = sh._evaluate(np.asarray(v, dtype=float), jac=False)[2] if isinstance(sh, MultiArcShooting) \
+    segs = sh.evaluate(v).segments if isinstance(sh, MultiArcShooting) \
         else None
     if segs is not None:
-        z_t = segs[-1][-1].z
+        z_t = segs[-1].flow.z
     else:
         x0, lam0, _, tf_ = sh.unpack(v)
         z_t = sh.kernels.propagate(sh.t0, np.concatenate([x0, lam0]), tf_, sh.params,
-                                   rtol=self.options.rtol, atol=self.options.atol).z
+                                   rtol=solver.options.rtol, atol=solver.options.atol).z
     duration = rr.solution.tf
     lam0 = -signs * z_t[n:]
-    arcs, values = self._arcs_of(sh, v)
+    arcs, values = arc_values.arcs_of(sh, v)
     try:
-        f_arcs, f_vals = self._reflected(arcs, values, duration, limit_map)
+        f_arcs, f_vals = reflected(arcs, values, duration, limit_map)
     except ValueError as exc:
-        self._say(f"reversal: {exc}")
+        solver.log.say(f"reversal: {exc}")
         return None
-    self.params = np.asarray(params, dtype=float)
-    kx, px = self.exact_kernels, self.exact_params()
-    entries, f_vals = self._mas_entries(f_arcs, f_vals)
-    if entries:
-        shoot = self._multi_arc(kx, px, entries, max_nfev=self.attempt_nfev, open_end=True,
-                                 rtol=self.options.rtol, atol=self.options.atol)
-        base = shoot.pack(lam0, None, duration if kx.FREE_FINAL_TIME else None)
-        guess = shoot.pack_arcs(base, f_vals)
-    else:
-        shoot = SingleShooting(kx, px, rtol=self.options.rtol, atol=self.options.atol)
-        guess = shoot.pack(lam0, None, duration if kx.FREE_FINAL_TIME else None)
+    kx = solver.family.exact_kernels
+    entries, f_vals = structures.mas_entries(solver, f_arcs, f_vals)
+    shoot = path_problem.exact_shooting(solver, entries)
+    guess = shoot.pack(lam0, None, duration if kx.FREE_FINAL_TIME else None)
+    if isinstance(shoot, MultiArcShooting):
+        guess = shoot.pack_arcs(guess, f_vals)
     if kx.N_MULTIPLIERS:
         # The terminal multipliers enter linearly: fit them. A mapped extremal that does
         # not propagate forward has nothing to fit; the exact solve judges it as it is.
@@ -198,16 +195,16 @@ def through_reversal(
             cols = slice(shoot.n_free + n, shoot.n_free + n + kx.N_MULTIPLIERS)
             guess[cols] += np.linalg.lstsq(jv[:, cols], -rv, rcond=None)[0]
         except FAILURES as exc:
-            self._say(f"reversal: the mapped extremal does not propagate ({exc})")
-    hit = self._exact_jump(entries, guess, scaled_tolerance(options.get("tol", 1e-10), guess))
+            solver.log.say(f"reversal: the mapped extremal does not propagate ({exc})")
+    hit = exact_solves.exact_jump(solver, entries, guess, scaled_tolerance(options.get("tol", 1e-10), guess))
     if hit is None:
-        self._say("reversal: the mapped extremal was not accepted")
+        solver.log.say("reversal: the mapped extremal was not accepted")
         return None
     cost, xs, xsol = hit
     return HomotopySuccess(
         solution=xsol,
         shooting=xs,
-        arcs=self._entries(xs),
+        arcs=exact_solves.entries(xs),
         objective=cost, params=xs.params,
         steps=rr.steps,
         tries=rr.tries,

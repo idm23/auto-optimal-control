@@ -67,17 +67,17 @@ def solve_root(
                else {"xtol": b.xtol, "ftol": b.ftol, "maxiter": b.maxiter})
     if shoot.fast_residuals:
         sol = root(shoot.safe_residual, np.asarray(guess, dtype=float),
-                   jac=lambda v: shoot._safe(v)[1], method=method, options=options)
+                   jac=lambda v: shoot.safe_evaluation(v)[1], method=method, options=options)
         err = float(np.linalg.norm(shoot.safe_residual(sol.x)))
     else:
-        sol = root(shoot._safe, np.asarray(guess, dtype=float), jac=True, method=method,
+        sol = root(shoot.safe_evaluation, np.asarray(guess, dtype=float), jac=True, method=method,
                    options=options)
-        err = float(np.linalg.norm(shoot._safe(sol.x)[0]))
+        err = float(np.linalg.norm(shoot.safe_evaluation(sol.x)[0]))
     x0, lam0, nu, tf = shoot.unpack(sol.x)
     violation = 0.0
     if err < tol:
         try:
-            violation = shoot._max_violation(sol.x)
+            violation = shoot.max_violation(sol.x)
         except (ShootingError, RuntimeError, ValueError):
             err = violation = float("inf")      # the solution does not propagate again
     return ShootingSolution(v=sol.x, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=shoot.t0, tf=tf,

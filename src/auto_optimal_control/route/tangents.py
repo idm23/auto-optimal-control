@@ -6,16 +6,17 @@ import numpy as np
 from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
+from auto_optimal_control.arcs.records import Evaluation, Linearization, Segment
 from auto_optimal_control.arcs.single import SingleShooting
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.contexts import Leg
 from auto_optimal_control.route.results import ShootingT
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import AtParameters, Solving
 
 
-def costate_mask(self: "Homotopy", shoot: MultiArcShooting | SingleShooting) -> NDArray[np.float64]:
+def costate_mask(shoot: MultiArcShooting | SingleShooting) -> NDArray[np.float64]:
     """Lemma WS: 1 on the unknowns of ``shoot`` that scale with the secondary weight
     (the costates, the boundary multipliers ``nu``, the entries' jumps ``pi``, the
     touches' multipliers, the nodes' costates), 0 on the states and the times.
@@ -35,23 +36,25 @@ def costate_mask(self: "Homotopy", shoot: MultiArcShooting | SingleShooting) -> 
     mask = np.zeros(shoot.n_unknowns)
     mask[m:m + n + k.N_MULTIPLIERS] = 1.0
     if isinstance(shoot, MultiArcShooting):
-        for i, ((kind, _, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices, strict=True)):
-            if kind == "boundary" and i not in shoot._started:
+        for i, ((kind, _, q), sl) in enumerate(zip(shoot.arcs, shoot.layout.slices, strict=True)):
+            if kind == "boundary" and i not in shoot.structure.started:
                 mask[sl.stop - q:sl.stop] = 1.0
             elif kind == "touch":
                 mask[sl.start + 1] = 1.0
-        for j in range(shoot.n_nodes):
-            a = shoot.n_arcs_end + 2 * n * j
-            mask[a + n:a + 2 * n] = 1.0
+        for j in range(shoot.layout.n_nodes):
+            node = shoot.layout.node(j)
+            mask[node.start + n:node.stop] = 1.0
     return mask
 
 
-def moved(self: "Homotopy", shoot: ShootingT, dle: float, doff: NDArray[np.float64]) -> ShootingT:
+def moved(solver: "AtParameters", shoot: ShootingT, dle: float, doff: NDArray[np.float64]) -> ShootingT:
     """A copy of ``shoot`` with its weight moved by ``dle`` decades and its offsets by
     ``doff`` (its parameters only: the evaluation at a ``v`` is otherwise the same).
 
     Parameters
     ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
     shoot : ShootingT
         The shooting problem.
     dle : float
@@ -67,23 +70,18 @@ def moved(self: "Homotopy", shoot: ShootingT, dle: float, doff: NDArray[np.float
     import copy
     p = np.array(shoot.params, dtype=float)
     if dle:
-        p[len(self.params)] *= 10.0 ** dle
-    p[len(p) - self.nc:] += doff
+        p[len(solver.params)] *= 10.0 ** dle
+    p[len(p) - solver.family.nc:] += doff
     out = copy.copy(shoot)
     out.params = p
     return out
 
 
 def offset_rows(
-    self: "Homotopy",
-    shoot: MultiArcShooting,
-    v: NDArray[np.float64],
-    zf: NDArray[np.float64],
-    doff: NDArray[np.float64],
-    n_rows: int,
+    shoot: MultiArcShooting, v: NDArray[np.float64], at: Evaluation, doff: NDArray[np.float64],
 ) -> NDArray[np.float64]:
-    """``dR/d off . doff`` of the multi-arc residual at ``v`` (Lemma OF), from the
-    evaluation that set ``shoot.limit_rows`` and ended at ``zf``; no integration.
+    """``dR/d off . doff`` of the multi-arc residual at ``v`` (Lemma OF), from its
+    evaluation ``at`` there; no integration.
 
     The regularized limit is ``g_c - off_c``, its penalty weight is zero in the exact
     problem, and a riding arc follows ``g_c^(q) = 0``, so neither the flow nor the
@@ -97,12 +95,10 @@ def offset_rows(
         The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
-    zf : NDArray[np.float64]
-        The final states and costates of the evaluation.
+    at : Evaluation
+        The evaluation there.
     doff : NDArray[np.float64]
         The offsets' rates.
-    n_rows : int
-        Number of rows of the residual.
 
     Returns
     -------
@@ -111,17 +107,17 @@ def offset_rows(
     """
     x0, lam0, nu, tf = shoot.unpack(np.asarray(v, dtype=float))
     p = np.asarray(shoot.params, dtype=float)
-    r_p = shoot.kernels.residual_jacobian(np.concatenate([x0, lam0]), zf, nu, tf,
-                                          p).p[shoot._rows]
-    out = np.zeros(n_rows)
-    out[:len(r_p)] = r_p[:, len(p) - self.nc:] @ doff
-    for r, c in shoot.limit_rows:
+    r_p = shoot.kernels.residual_jacobian(np.concatenate([x0, lam0]), at.z_end, nu, tf,
+                                          p).p[shoot.residual_rows]
+    out = np.zeros(len(at.residual))
+    out[:len(r_p)] = r_p[:, len(p) - len(doff):] @ doff
+    for r, c in at.limit_rows:
         out[r] -= doff[c]
     return out
 
 
 def route_dq(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, dle: float, doff: NDArray[np.float64],
+    solver: "AtParameters", shoot: MultiArcShooting | SingleShooting, dle: float, doff: NDArray[np.float64],
 ) -> NDArray[np.float64]:
     """``dq/ds``: the rate of ``shoot``'s parameter vector (:meth:`regularized_params`)
     along a route moving ``log10`` of the moving weight by ``dle`` (the smoothing
@@ -130,6 +126,8 @@ def route_dq(
 
     Parameters
     ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     dle : float
@@ -145,21 +143,23 @@ def route_dq(
     q = np.asarray(shoot.params, dtype=float)
     dq = np.zeros(len(q))
     if dle:
-        i = len(self.params) + (1 if self.bang_bang and self.weight_symbol is not None
-                                else 0)
+        i = len(solver.params) + (1 if solver.family.bang_bang and solver.family.weight_symbol is not None
+                                  else 0)
         dq[i] = np.log(10.0) * q[i] * dle
-    dq[len(q) - self.nc:] = doff
+    dq[len(q) - solver.family.nc:] = doff
     return dq
 
 
 def route_rows_p(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], dle: float,
+    solver: "AtParameters", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], dle: float,
     doff: NDArray[np.float64],
 ) -> NDArray[np.float64]:
     """``dR/ds = dR/dp dq/ds``, exact (``parameter_jacobian``), or ``ValueError``.
 
     Parameters
     ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -183,22 +183,44 @@ def route_rows_p(
         _, _, r_p = shoot.parameter_jacobian(v)
     except FAILURES as exc:
         raise ValueError(f"no parameter Jacobian: {exc}") from exc
-    return r_p @ self._route_dq(shoot, dle, doff)
+    return r_p @ route_dq(solver, shoot, dle, doff)
+
+
+def linearized(shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Linearization:
+    """The residual of either shooting with its Jacobian; a single shooting's is one free arc.
+
+    Parameters
+    ----------
+    shoot : MultiArcShooting | SingleShooting
+        The shooting problem.
+    v : NDArray[np.float64]
+        The unknowns.
+
+    Returns
+    -------
+    Linearization
+        The evaluation and the Jacobian.
+    """
+    if isinstance(shoot, MultiArcShooting):
+        return shoot.linearize(v)
+    res, jac = shoot.residual_jacobian(v)
+    x0, lam0, _, tf = shoot.unpack(v)
+    z0 = np.concatenate([x0, lam0])
+    whole = Segment(None, None, shoot.t0, tf, z0, {}, shoot.propagate(z0, tf, stm=False))
+    return Linearization(Evaluation(res, [whole], []), jac, [])
 
 
 def route_rows(
-    self: "Homotopy",
+    solver: "AtParameters",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     dle: float,
     doff: NDArray[np.float64],
-    res: NDArray[np.float64],
-    jac: NDArray[np.float64],
-    zf: NDArray[np.float64],
+    at: Linearization,
 ) -> NDArray[np.float64]:
     """``dR/ds`` of ``shoot``'s residual at ``v`` along a route that moves ``log10 w``
-    by ``dle`` and the offsets by ``doff`` per unit ``s``, exact, from the evaluation
-    that gave ``R``, ``J`` and the final state ``zf``: no integration.
+    by ``dle`` and the offsets by ``doff`` per unit ``s``, exact, from the residual and
+    its Jacobian ``at`` there: no integration.
 
     The weight's part is Lemma WS (3), ``w dR/dw = -(J P v + c)``. It is exact at a
     solution; off one (Newton's iterates) its error is ``W' R``, of the order of the
@@ -209,6 +231,8 @@ def route_rows(
 
     Parameters
     ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -217,12 +241,8 @@ def route_rows(
         The weight's rate, in decades.
     doff : NDArray[np.float64]
         The offsets' rates.
-    res : NDArray[np.float64]
-        The residual there.
-    jac : NDArray[np.float64]
-        Its Jacobian.
-    zf : NDArray[np.float64]
-        The final states and costates of the evaluation.
+    at : Linearization
+        The evaluation there, with its Jacobian (:func:`linearized`).
 
     Returns
     -------
@@ -233,37 +253,37 @@ def route_rows(
     v = np.asarray(v, dtype=float)
     doff = np.asarray(doff, dtype=float)
     n = k.N_STATES
-    if dle and not getattr(self, "weight_scales", False):
-        return self._route_rows_p(shoot, v, dle, doff)
-    out = np.zeros(len(res))
+    if dle and not solver.family.weight_scales:
+        return route_rows_p(solver, shoot, v, dle, doff)
+    out = np.zeros(len(at.residual))
     if dle:
         x0, lam0, nu, tf = shoot.unpack(v)
         p = np.array(shoot.params, dtype=float)
-        iw = len(self.params)
+        iw = len(solver.params)
 
         def bound(a: float) -> NDArray[np.float64]:
             pa = p.copy()
             pa[iw] *= a
-            za = np.array(zf, dtype=float)
+            za = np.array(at.evaluation.z_end)
             za[n:] *= a
             return np.asarray(k.residual(np.concatenate([x0, a * lam0]), za,
                                          a * np.asarray(nu), tf, pa),
-                              dtype=float)[shoot._rows]
-        c = np.zeros(len(res))
+                              dtype=float)[shoot.residual_rows]
+        c = np.zeros(len(at.residual))
         cb = 2.0 * bound(1.0) - bound(2.0)
         c[:len(cb)] = cb
-        mask = self._costate_mask(shoot)
+        mask = costate_mask(shoot)
         # dR/ds of the weight, per decade: -ln 10 (J P v + c).
-        out -= np.log(10.0) * dle * (jac @ (mask * v) + c)
+        out -= np.log(10.0) * dle * (at.jacobian @ (mask * v) + c)
     if np.any(doff != 0.0) and isinstance(shoot, MultiArcShooting):
         # Lemma OF: the offsets enter only the rows holding a limit's value,
         # g_c - off_c, and the boundary kernel's own rows.
-        out += self._offset_rows(shoot, v, zf, doff, len(res))
+        out += offset_rows(shoot, v, at.evaluation, doff)
     return out
 
 
 def exact_tangent(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], dle: float,
+    solver: "Solving", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], dle: float,
     doff: NDArray[np.float64],
 ) -> NDArray[np.float64] | None:
     """Rule R95: ``dv/ds`` at the solution ``v`` of ``shoot`` along a leg that moves
@@ -276,7 +296,7 @@ def exact_tangent(
     and ``dv/d log10 w = ln 10 (P v + J^{-1} c)``; ``c = 2 R_b(1) - R_b(2)`` of the
     boundary kernel at the costates scaled by 1 and 2 (the flow of the states is the
     same: no integration). The offsets' part is exact by Lemma OF
-    (:meth:`_offset_rows`): they move only the rows holding a limit's value, with
+    (:func:`offset_rows`): they move only the rows holding a limit's value, with
     coefficient -1, and the boundary kernel's rows; no integration either.
 
     Where Lemma WS does not apply (a bang-bang problem's smoothing weight, a secondary
@@ -285,6 +305,8 @@ def exact_tangent(
 
     Parameters
     ----------
+    solver : Solving
+        The solve in progress.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -301,10 +323,10 @@ def exact_tangent(
     """
     v = np.asarray(v, dtype=float)
     doff = np.asarray(doff, dtype=float)
-    if dle and not getattr(self, "weight_scales", False):
+    if dle and not solver.family.weight_scales:
         try:
             _, jac, r_p = shoot.parameter_jacobian(v)
-            rhs = -(r_p @ self._route_dq(shoot, dle, doff))
+            rhs = -(r_p @ route_dq(solver, shoot, dle, doff))
             try:
                 t = np.linalg.solve(jac, rhs)
             except np.linalg.LinAlgError:
@@ -313,30 +335,27 @@ def exact_tangent(
             return None
         return t if np.all(np.isfinite(t)) else None
     try:
+        at = linearized(shoot, v)
         if isinstance(shoot, MultiArcShooting):
-            res, jac, segs = shoot._evaluate(v, jac=True)
-            zf = np.asarray(segs[-1][-1].z, dtype=float)
             # Kept for the margins' rates at this solution (R64, Lemma MR).
-            self._jac_eval = (shoot.memo_key(v), segs, list(shoot.segment_starts))
-        else:
-            res, jac = shoot.residual_jacobian(v)
-            x0, lam0, _, tf = shoot.unpack(v)
-            zf = np.asarray(shoot._propagate(np.concatenate([x0, lam0]), tf, stm=False).z)
-        rhs = -self._route_rows(shoot, v, dle, doff, res, jac, zf)
+            solver.memory.linearization = (shoot.memo_key(v), at)
+        rhs = -route_rows(solver, shoot, v, dle, doff, at)
         try:
-            t = np.linalg.solve(jac, rhs)
+            t = np.linalg.solve(at.jacobian, rhs)
         except np.linalg.LinAlgError:
-            t = np.linalg.lstsq(jac, rhs, rcond=None)[0]
+            t = np.linalg.lstsq(at.jacobian, rhs, rcond=None)[0]
     except FAILURES:
         return None
     return t if np.all(np.isfinite(t)) else None
 
 
-def params_at(self: "Homotopy", leg: Leg, s: float) -> NDArray[np.float64]:
+def params_at(solver: "AtParameters", leg: Leg, s: float) -> NDArray[np.float64]:
     """The route's parameter vector at ``s`` on ``leg = (le0, off0, le1, off1)``.
 
     Parameters
     ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
     leg : Leg
         The leg's two ends.
     s : float
@@ -349,5 +368,5 @@ def params_at(self: "Homotopy", leg: Leg, s: float) -> NDArray[np.float64]:
     """
     le0, off0, le1, off1 = leg
     off = np.asarray(off0, dtype=float) + s * (np.asarray(off1, dtype=float) - off0)
-    return np.asarray(self.regularized_params(self._eps_at(le0 + s * (le1 - le0)),
-                                              np.zeros(self.nc), off), dtype=float)
+    return np.asarray(solver.family.regularized_params(solver.params, solver.family.eps_at(le0 + s * (le1 - le0)),
+                                                      np.zeros(solver.family.nc), off), dtype=float)

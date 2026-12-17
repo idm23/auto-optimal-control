@@ -104,13 +104,13 @@ class Polisher:
         self, x0: NDArray[np.float64], xf: NDArray[np.float64], arcs: Sequence[tuple[str, int]],
     ) -> MultiArcShooting:
         h = self.h
-        h.params = np.asarray(self.params_of(x0, xf), dtype=float)
-        kx, px = h.exact_kernels, h.exact_params()
+        kx = h.family.exact_kernels
+        px = h.family.exact_params(np.asarray(self.params_of(x0, xf), dtype=float))
         shoot = MultiArcShooting(kx, px, arcs, x0=x0, open_end=True, nodes=self.nodes,
                                  rtol=h.options.rtol, atol=h.options.atol)
         if not kx.N_SWITCHING:
             shoot.tangent_junctions = True
-        shoot.max_nfev = h.attempt_nfev
+        shoot.max_nfev = h.settings.attempt_nfev
         return shoot
 
     def guess(self, shoot: MultiArcShooting, e: Extremal) -> NDArray[np.float64]:
@@ -172,12 +172,12 @@ class Polisher:
             return self.guess(shoot, e)
         own = self._shooting(e.x0, e.xf, e.arcs)
         v = own.with_nodes(self._base_guess(own, e))
-        segs = own._evaluate(v, False)[2]
-        times = [sg[3] for j, sg in enumerate(segs) if (j + 1) % self.nodes]
-        z = own.nodes_of(v).copy()
+        segs = own.evaluate(v).segments
+        times = [sg.t_end for j, sg in enumerate(segs) if (j + 1) % self.nodes]
+        z = own.layout.nodes_of(v).copy()
         n = own.kernels.N_STATES
         for i, t in enumerate(times):
-            frac = (t - segs[0][2]) / (segs[-1][3] - segs[0][2])
+            frac = (t - segs[0].t_start) / (segs[-1].t_end - segs[0].t_start)
             z[i, :n] += (1 - frac) * (x0 - e.x0) + frac * (xf - e.xf)
         return shoot.with_nodes(v, z)
 
@@ -202,7 +202,7 @@ class Polisher:
         """
         shoot, lam0 = polished.shooting, polished.lam0
         v = polished.solution.v
-        zf = shoot._evaluate(v, False)[2][-1][-1].z
+        zf = shoot.evaluate(v).z_end
         n = shoot.kernels.N_STATES
         return ExtremalSet(shoot.t0, np.atleast_2d(x0), lam0[None], np.array([polished.tf]),
                            np.atleast_2d(xf), zf[n:][None], np.array([polished.tf - shoot.t0]),

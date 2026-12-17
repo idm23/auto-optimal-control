@@ -13,10 +13,10 @@ failure taxonomy that solver rules are judged on
 - ``rejected``: answers that converged but failed an acceptance check, by check;
 - ``rules``: how often each rule fired;
 - ``oracles``: lemma conclusions found false on a path solution (when
-  ``Homotopy.check_lemmas`` is on).
+  ``Settings.check_lemmas`` is on).
 
 A *snapshot* is the state of the route at a failed step, written when
-``Homotopy.snapshot_dir`` is set: enough to rebuild the step's shooting problem
+``Settings.snapshot_dir`` is set: enough to rebuild the step's shooting problem
 and seed and try a rule on it in seconds (:func:`replay`).
 """
 
@@ -30,10 +30,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
-    from auto_optimal_control.arcs.multi_arc import MultiArcShooting
-    from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.arcs.single import SingleShooting
-    from auto_optimal_control.homotopy import Homotopy
+    pass
 
 #: A value JSON can hold (read-only containers, so a ``dict[str, int]`` is one).
 Json: TypeAlias = "str | int | float | bool | Sequence[Json] | Mapping[str, Json] | None"
@@ -286,86 +283,3 @@ def as_json(summary: DiagnosticsSummary) -> dict[str, Json]:
     r = summary.record()
     return {"evaluations": r["evaluations"], "steps": r["steps"], "rejected": r["rejected"],
             "rules": r["rules"], "oracles": r["oracles"], "snapshots": r["snapshots"], "routes": r["routes"]}
-
-
-def load_snapshot(path: str | Path) -> Snapshot:
-    """A snapshot written by :meth:`Diagnostics.snapshot`.
-
-    Parameters
-    ----------
-    path : str | Path
-        The file.
-
-    Returns
-    -------
-    Snapshot
-        The snapshot.
-    """
-    with Path(path).open("rb") as fi:
-        return pickle.load(fi)
-
-
-def rebuild(
-    h: "Homotopy", snap: Snapshot, at: Literal["attempt", "before"] = "attempt",
-) -> "tuple[MultiArcShooting | SingleShooting, NDArray[np.float64], float, NDArray[np.float64]]":
-    """The shooting problem and seed of a snapshot: ``(shoot, guess, le, off)``.
-
-    ``at="attempt"`` rebuilds the failed step (its structure and seed at the step's
-    target), ``at="before"`` the consistent solution the step started from.
-    ``h`` is a :class:`~auto_optimal_control.homotopy.Homotopy` for the same problem.
-
-    Parameters
-    ----------
-    h : Homotopy
-        The solver.
-    snap : Snapshot
-        The snapshot.
-    at : Literal[attempt, before], default 'attempt'
-        ``"attempt"`` or ``"before"``.
-
-    Returns
-    -------
-    tuple[MultiArcShooting | SingleShooting, NDArray[np.float64], float, NDArray[np.float64]]
-        The shooting problem, the seed, the weight and the offsets.
-    """
-    h.params = np.asarray(snap["params"], dtype=float)
-    side = snap[at]
-    arcs, values, base = side["arcs"], side["values"], side["base"]
-    le, off = side["le"], np.asarray(side["off"], dtype=float)
-    entries, values = h._mas_entries(arcs, values)
-    sh = h._smoothed(entries, h._eps_at(le), off)
-    guess = sh.pack_arcs(base, values) if arcs else np.asarray(base, dtype=float)
-    return sh, guess, le, off
-
-
-def replay(
-    h: "Homotopy", snap: Snapshot, at: Literal["attempt", "before"] = "attempt",
-) -> "tuple[MultiArcShooting | SingleShooting, ShootingSolution, dict[str, int]]":
-    """Solve a snapshot's step again with ``h``'s current rules: ``(shoot, sol, failures)``,
-    with ``failures`` the evaluations that failed, by class.
-
-    Parameters
-    ----------
-    h : Homotopy
-        The solver.
-    snap : Snapshot
-        The snapshot.
-    at : Literal[attempt, before], default 'attempt'
-        ``"attempt"`` or ``"before"``.
-
-    Returns
-    -------
-    tuple[MultiArcShooting | SingleShooting, ShootingSolution, dict[str, int]]
-        The shooting problem, the result and the failures by class.
-    """
-    from auto_optimal_control.arcs.records import SolveScope
-
-    h.params = np.asarray(snap["params"], dtype=float)
-    side = snap[at]
-    sink, SolveScope.sink = SolveScope.sink, {}
-    try:
-        sh, r = h._solve_structure(side["arcs"], side["values"], side["base"], side["le"],
-                                   np.asarray(side["off"], dtype=float), snap["path_tol"])
-        return sh, r, dict(SolveScope.sink)
-    finally:
-        SolveScope.sink = sink

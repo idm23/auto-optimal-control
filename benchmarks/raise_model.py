@@ -171,10 +171,10 @@ def homotopy(
                                       perturbation=perturbation, target=target)
     h = Homotopy(problem, cache_dir=None if cache is None else Path(cache))
     for r in rules.CENSUS_RULES:
-        rules.set_rule(h, r, True)
-    h.solve_seconds = h.active_set_seconds = 3600
-    if h.bang_bang:
-        _ = h.exact_kernels                # build the exact kernels now
+        rules.set_rule(h.settings, r, True)
+    h.settings.solve_seconds = h.settings.active_set_seconds = 3600
+    if h.family.bang_bang:
+        _ = h.family.exact_kernels                # build the exact kernels now
     return h
 
 

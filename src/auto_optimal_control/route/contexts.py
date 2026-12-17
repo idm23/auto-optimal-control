@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from auto_optimal_control.arcs.multi_arc import MultiArcShooting
     from auto_optimal_control.arcs.records import ArcEntry, ShootingSolution
     from auto_optimal_control.arcs.single import SingleShooting
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Solver
 
 # -- the hooks ----------------------------------------------------------------
 
@@ -149,7 +149,7 @@ class StepContext:
     rules that remember (R46), kept from step to step.
     """
 
-    homotopy: "Homotopy"
+    solver: "Solver"
     frac: float
     f: float
     ds: float
@@ -207,7 +207,7 @@ class SettleContext:
     """What a settle monitor sees: the step's solution ``(sh, r)`` at ``(le, off)``,
     the route's ``state``, and the settle's own memory across its rounds."""
 
-    homotopy: "Homotopy"
+    solver: "Solver"
     state: RouteState
     sh: "MultiArcShooting | SingleShooting"
     r: "ShootingSolution"
@@ -261,7 +261,7 @@ class ExactContext:
     """The route's last solution ``(sh, v)``, whose exact solve was rejected; ``depth``
     of R21's recursion; ``split_exact`` the route's R21/R32 step (a closure)."""
 
-    homotopy: "Homotopy"
+    solver: "Solver"
     state: RouteState
     sh: "MultiArcShooting | SingleShooting"
     v: NDArray[np.float64]

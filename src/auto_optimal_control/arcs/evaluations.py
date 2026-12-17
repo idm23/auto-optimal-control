@@ -7,7 +7,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.records import (
-    EdgeReachedError,
     ShootingError,
     ShootingSolution,
     SolveScope,
@@ -39,7 +38,7 @@ def count_failure(shoot: "Shooting", exc: Exception) -> None:
     exc : Exception
         The evaluation's exception.
     """
-    failure = exc.failure if isinstance(exc, ShootingError | EdgeReachedError) else "other"
+    failure = exc.failure if isinstance(exc, ShootingError) else "other"
     shoot.failures[failure] = shoot.failures.get(failure, 0) + 1
     if SolveScope.sink is not None:
         SolveScope.sink[failure] = SolveScope.sink.get(failure, 0) + 1
@@ -65,7 +64,7 @@ def safe_evaluation(shoot: "Shooting", v: NDArray[np.float64]) -> tuple[NDArray[
     try:
         return shoot.residual_jacobian(v)
     except (ShootingError, RuntimeError, ValueError) as exc:
-        shoot._failed(exc)
+        shoot.count_failure(exc)
         # A large residual makes MINPACK step back without stopping it.
         m = len(v)
         return np.full(m, 1e6), np.eye(m)
@@ -76,7 +75,7 @@ def try_evaluation(
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
     """``(R, J)`` at ``v``, or ``None`` where the propagation fails.
 
-    For Newton-type iterations of our own. :meth:`_safe`'s stand-in (a large
+    For Newton-type iterations of our own. :meth:`safe_evaluation`'s stand-in (a large
     residual with the identity for its Jacobian) steers MINPACK back, but read as
     a Jacobian it gives the step ``-R``: every unknown, the junction times among
     them, moved by ``1e6``.
@@ -96,7 +95,7 @@ def try_evaluation(
     try:
         return shoot.residual_jacobian(v)
     except (ShootingError, RuntimeError, ValueError) as exc:
-        shoot._failed(exc)
+        shoot.count_failure(exc)
         return None
 
 
@@ -118,7 +117,7 @@ def safe_residual(shoot: "Shooting", v: NDArray[np.float64]) -> NDArray[np.float
     try:
         return shoot.residual(v)
     except (ShootingError, RuntimeError, ValueError) as exc:
-        shoot._failed(exc)
+        shoot.count_failure(exc)
         return np.full(len(v), 1e6)
 
 
@@ -153,7 +152,7 @@ def chord_result(
 
 def failed_start(shoot: "Shooting", v: NDArray[np.float64], nfev: int) -> ShootingSolution:
     """The result of an iteration whose starting point cannot be propagated. Its
-    residual is :meth:`_safe`'s stand-in, as before.
+    residual is :meth:`safe_evaluation`'s stand-in, as before.
 
     Parameters
     ----------

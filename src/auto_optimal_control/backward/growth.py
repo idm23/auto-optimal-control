@@ -477,9 +477,9 @@ def finish(
     n = self.kernels.N_STATES
     shoot, order = self._shooting(x0, arcs)
     v = self._pack(shoot, order, lam0, arcs, tf)
-    _, _, segs = shoot._evaluate(v, jac=False, record=True)
-    zf = segs[-1][-1].z
-    cost = running_cost(r for *_, r in segs)
+    at = shoot.evaluate(v, record=True)
+    zf = at.z_end
+    cost = running_cost(s.flow for s in at.segments)
     entries = tuple((kind, int(c)) for kind, c in shoot.entries)
     values = tuple((arcs[i][1], arcs[i][2], arcs[i][3]) for i in order)
     ext = Extremal(x0=x0.copy(), lam0=np.asarray(lam0, float).copy(), t0=self.t0, tf=tf,

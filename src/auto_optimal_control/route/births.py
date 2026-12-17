@@ -8,14 +8,15 @@ from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, sampling, structures, touches
 from auto_optimal_control.route.results import Born, Structure
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Solver
 
 
 def activate(
-    self: "Homotopy",
+    solver: "Solver",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     violations: Sequence[tuple[int, float, float, float]],
@@ -35,6 +36,8 @@ def activate(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -47,14 +50,14 @@ def activate(
     list[Structure]
         The structures with their values.
     """
-    kr = self.kr
-    arcs, values = self._arcs_of(shoot, v)
+    kr = solver.family.kr
+    arcs, values = arc_values.arcs_of(shoot, v)
     duration = shoot.unpack(v)[3] - shoot.t0
     near = 0.05 * duration
     t_start = shoot.t0
 
     def on_limit(c: int, which: int) -> bool:
-        return self._on_limit(shoot, v, c, which)
+        return structures.on_limit(shoot, v, c, which)
 
     def span(i: int) -> tuple[float, float]:
         kind, val = arcs[i][0], values[i]
@@ -62,8 +65,8 @@ def activate(
 
     groups, born = [], []              # groups: [set of arc indices, [(a, b), ...]]
     touch_born = {}                    # R20: index in born -> the birth as a touch
-    split_off = getattr(self, "separate_births", False)
-    samples = self._free_samples(shoot, v) if split_off else []
+    split_off = solver.settings.separate_births
+    samples = sampling.free_samples(solver, shoot, v) if split_off else []
 
     def separated(c: int, lo: float, hi: float) -> bool:
         """Rule R26: the limit is strictly below its level somewhere in the free
@@ -86,7 +89,7 @@ def activate(
             kept = {i for i in hits
                     if not (separated(c, span(i)[1], a) or separated(c, b, span(i)[0]))}
             if kept != hits:
-                self.diagnostics.fired("R26")
+                solver.diagnostics.fired("R26")
             hits = kept
         q = kr.CONSTRAINT_ORDERS[c]
         if q == 1 and not hits:
@@ -109,18 +112,18 @@ def activate(
                 w = max(b - a, 1e-3 * duration) / 2
                 mid = 0.5 * (a + b)
                 lo, hi = mid - w, mid + w
-                t_edge = (self._corner_peak(shoot, v, c, lo, hi, rel=self.corner_rel)
-                          if self.corner_touches else None)
+                t_edge = (corner_peak(shoot, v, c, lo, hi, rel=solver.settings.corner_rel)
+                          if solver.settings.corner_touches else None)
                 if t_edge is not None:
                     # Lemma L: a peak on the edge is born as a touch point, not an arc.
-                    self.diagnostics.fired("R12")
+                    solver.diagnostics.fired("R12")
                     born.append((("touch", c), (t_edge, 0.0)))
                     continue
-                if self.holdable_births:
-                    lo, hi = self._holdable(shoot, v, c, lo, hi)
+                if solver.settings.holdable_births:
+                    lo, hi = holdable(solver, shoot, v, c, lo, hi)
                 born.append((("boundary", c), (lo, hi, np.zeros(q))))
-                if self.collapsed_touches:
-                    touch_born[len(born) - 1] = (("touch", c), (self._peak_time(shoot, v, c, a, b), 0.0))
+                if solver.settings.collapsed_touches:
+                    touch_born[len(born) - 1] = (("touch", c), (structures.peak_time(solver, shoot, v, c, a, b), 0.0))
             continue
         for g in groups:
             if g[0] & hits:
@@ -206,12 +209,12 @@ def activate(
         if alternative[0] != options[0][0]:
             options.append(alternative)
         narrow = build(False, narrow=True)
-        convex = (self._touch_curvatures(shoot, v)
-                  if getattr(self, "touch_curvature", False) else {})
+        convex = (touches.touch_curvatures(solver.family.kr, shoot, v)
+                  if solver.settings.touch_curvature else {})
         if any(len(g[0]) == 1 and next(iter(g[0])) in convex for g in groups):
             # Rule R35: the violated touch is convex, so it has become an arc: the
             # short arc about it first, before the split into two touches.
-            self.diagnostics.fired("R35")
+            solver.diagnostics.fired("R35")
             options.insert(0, narrow)
         else:
             options.append(narrow)
@@ -222,7 +225,6 @@ def activate(
 
 
 def corner_peak(
-    self: "Homotopy",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     c: int,
@@ -273,7 +275,7 @@ def corner_peak(
 
 
 def holdable(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], c: int, a: float, b: float,
+    solver: "Solver", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], c: int, a: float, b: float,
 ) -> tuple[float, float]:
     """The stretch of ``[a, b]`` about the peak of limit ``c`` on which it can be held.
 
@@ -288,6 +290,8 @@ def holdable(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -331,7 +335,7 @@ def holdable(
         if not near:
             return a, b
         j0 = near[0]
-        self.diagnostics.fired("R6 one-sided")
+        solver.diagnostics.fired("R6 one-sided")
     lo = j0
     while lo > 0 and ok(lo - 1):
         lo -= 1
@@ -345,7 +349,7 @@ def holdable(
     if hi_t - lo_t < 1e-4 * duration:
         mid = float(ts[inside[j0]])
         lo_t, hi_t = mid - 5e-5 * duration, mid + 5e-5 * duration
-    self.diagnostics.fired("R6")
-    self._detail(f"    {self.kr.CONSTRAINT_NAMES[c]}: held only on [{lo_t:.5f}, {hi_t:.5f}] "
-                 f"of [{a:.5f}, {b:.5f}]: the newborn arc is placed there")
+    solver.diagnostics.fired("R6")
+    solver.log.detail(f"    {solver.family.kr.CONSTRAINT_NAMES[c]}: held only on [{lo_t:.5f}, {hi_t:.5f}] "
+                      f"of [{a:.5f}, {b:.5f}]: the newborn arc is placed there")
     return lo_t, hi_t

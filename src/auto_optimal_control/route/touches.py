@@ -8,14 +8,19 @@ from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values
 from auto_optimal_control.route.results import Structure
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    pass
+    from auto_optimal_control.route.diagnostics import Diagnostics
+    from auto_optimal_control.route.solver import Limits
 
 
 def absorb_touches(
-    self: "Homotopy", arcs: Sequence[tuple[str, int]], values: Sequence[Sequence[float | NDArray[np.float64]]],
+    diagnostics: "Diagnostics",
+    arcs: Sequence[tuple[str, int]],
+    values: Sequence[Sequence[float | NDArray[np.float64]]],
 ) -> tuple[list[tuple[str, int]], list[Sequence[float | NDArray[np.float64]]]]:
     """Rule R66 (Lemma IT): a touch point of a limit that lies on an arc of that limit
     (its closure) is no event of its own: its two conditions hold identically there
@@ -25,6 +30,8 @@ def absorb_touches(
 
     Parameters
     ----------
+    diagnostics : Diagnostics
+        Where the rules that act are counted.
     arcs : Sequence[tuple[str, int]]
         The structure's arcs.
     values : Sequence[Sequence[float | NDArray[np.float64]]]
@@ -48,7 +55,7 @@ def absorb_touches(
                 break
     if not drop:
         return list(arcs), list(values)
-    self.diagnostics.fired("R66")
+    diagnostics.fired("R66")
     values = list(values)
     for i, j in drop.items():
         a, b, pi = values[j]
@@ -63,7 +70,7 @@ def absorb_touches(
 
 
 def touch_arcs(
-    self: "Homotopy",
+    limits: "Limits",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     widths: Sequence[float] = (1e-4, 1e-3, 1e-2),
@@ -73,6 +80,8 @@ def touch_arcs(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -87,12 +96,12 @@ def touch_arcs(
     """
     if not isinstance(shoot, MultiArcShooting):
         return []
-    arcs, values = self._arcs_of(shoot, v)
-    return self._touches_as_arcs(arcs, values, shoot.unpack(v)[3] - shoot.t0, widths)
+    arcs, values = arc_values.arcs_of(shoot, v)
+    return touches_as_arcs(limits, arcs, values, shoot.unpack(v)[3] - shoot.t0, widths)
 
 
 def touches_as_arcs(
-    self: "Homotopy",
+    limits: "Limits",
     arcs: Sequence[tuple[str, int]],
     values: Sequence[Sequence[float | NDArray[np.float64]]],
     duration: float,
@@ -102,6 +111,8 @@ def touches_as_arcs(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     arcs : Sequence[tuple[str, int]]
         The structure's arcs.
     values : Sequence[Sequence[float | NDArray[np.float64]]]
@@ -116,25 +127,25 @@ def touches_as_arcs(
     list[Structure]
         One structure per width.
     """
-    if not any(k_ == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 1 for k_, c in arcs):
+    if not any(k_ == "touch" and limits.CONSTRAINT_ORDERS[c] == 1 for k_, c in arcs):
         return []
     out = []
     for rel in widths:
         new_v = []
         for (kind, c), val in zip(arcs, values, strict=True):
-            if kind == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 1:
+            if kind == "touch" and limits.CONSTRAINT_ORDERS[c] == 1:
                 w = 0.5 * rel * duration
                 new_v.append((float(val[0]) - w, float(val[0]) + w, np.array([float(val[1])])))
             else:
                 new_v.append(tuple(val))
-        new_a = [("boundary", c) if kind == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 1
+        new_a = [("boundary", c) if kind == "touch" and limits.CONSTRAINT_ORDERS[c] == 1
                  else (kind, c) for kind, c in arcs]
         out.append((new_a, new_v))
     return out
 
 
 def touch_curvatures(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], rel: float = 1e-3,
+    limits: "Limits", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], rel: float = 1e-3,
 ) -> dict[int, float]:
     """Rule R35: the order-2 touch points of ``v`` whose limit is convex there,
     ``{arc index: g''}``. At order 2 the control does not enter ``g'``, so
@@ -146,6 +157,8 @@ def touch_curvatures(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -160,9 +173,9 @@ def touch_curvatures(
     """
     if not isinstance(shoot, MultiArcShooting):
         return {}
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     touches = [i for i, (kind, c) in enumerate(arcs)
-               if kind == "touch" and self.kr.CONSTRAINT_ORDERS[c] == 2]
+               if kind == "touch" and limits.CONSTRAINT_ORDERS[c] == 2]
     if not touches:
         return {}
     from auto_optimal_control.symbolic.lemmas import LimitObjects

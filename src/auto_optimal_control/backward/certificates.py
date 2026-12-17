@@ -8,6 +8,7 @@ from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import Segment, ShootingError
+from auto_optimal_control.arcs.segments import free_arc
 from auto_optimal_control.backward.records import Arc, Checks, Extremal, RejectedError, null_space
 from auto_optimal_control.kernels.kernel_types import ArcFailure
 
@@ -38,7 +39,7 @@ def state_at(self: "ExtremalGenerator", shoot: MultiArcShooting, seg: Segment, t
         return za
     if kind is None:
         held = flags or {}
-        arc = shoot._free_arc(ta, za, held)
+        arc = free_arc(shoot, ta, za, held)
         r = k.propagate(ta, za, t, p, constraint_events=False, arc=arc,
                         frozen=sorted(held), rtol=self.options.rtol, atol=self.options.atol, max_nfev=self.max_nfev)
     else:
@@ -333,11 +334,11 @@ def conjugate_points(
         dx = np.zeros((n, n + 3 * len(arcs)))
         dx[:, :n] = jac[:n, cols]
         for pos, i in enumerate(order):
-            dx[:, self._arc_columns(n, i, arcs[i])] = jac[:n, shoot._arc_slices[pos]]
+            dx[:, self._arc_columns(n, i, arcs[i])] = jac[:n, shoot.layout.slices[pos]]
         null = null_space(jrows) if jrows.shape[0] else np.eye(jrows.shape[1])
         m = dx @ null
         if self.free_time:
-            zt = shoot._evaluate(v, jac=False)[2][-1][-1]
+            zt = shoot.evaluate(v).segments[-1].flow
             m = np.hstack([m, zt.dz_dt1[:n, None]])
         sign, _ = np.linalg.slogdet(m) if m.shape[0] == m.shape[1] else (np.nan, 0)
         signs.append(sign)

@@ -4,21 +4,22 @@ import time
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import exact_solves, path_problem
 from auto_optimal_control.route.constants import FAILURES, NEIGHBOUR_PATH_TOL
 from auto_optimal_control.route.numerics import hermite, root_budget, scaled_tolerance
 from auto_optimal_control.route.results import HomotopyResult, HomotopySuccess, Step
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Solver, Solving
 
 
 def neighbour_state(
-    self: "Homotopy", start: HomotopyResult | None, le: float, scale: NDArray[np.float64],
+    solver: "Solving", start: HomotopyResult | None, le: float, scale: NDArray[np.float64],
 ) -> tuple[MultiArcShooting | SingleShooting, NDArray[np.float64], NDArray[np.float64]] | None:
     """Rule R102: ``(shoot, v, off0)``, the route's start at a neighbour's answer, or None.
 
@@ -30,6 +31,8 @@ def neighbour_state(
 
     Parameters
     ----------
+    solver : Solving
+        The solve in progress.
     start : HomotopyResult | None
         The neighbour's answer.
     le : float
@@ -44,19 +47,16 @@ def neighbour_state(
     """
     if not isinstance(start, HomotopySuccess):
         return None
-    k = self.kr
-    n_own = len(self.params)
-    here = np.asarray(self.params, dtype=float).copy()
+    k = solver.family.kr
+    n_own = len(solver.params)
+    here = np.asarray(solver.params, dtype=float).copy()
     there = np.asarray(start.params, dtype=float)[:n_own]
     if there.shape != here.shape:
         return None
-    zero = np.zeros(self.nc)
-    p_here = np.asarray(self.regularized_params(self._eps_at(le), zero, zero), dtype=float)
-    try:
-        self.params = there
-        p_there = np.asarray(self.regularized_params(self._eps_at(le), zero, zero), dtype=float)
-    finally:
-        self.params = here
+    zero = np.zeros(solver.family.nc)
+    eps = solver.family.eps_at(le)
+    p_here = np.asarray(solver.family.regularized_params(here, eps, zero, zero), dtype=float)
+    p_there = np.asarray(solver.family.regularized_params(there, eps, zero, zero), dtype=float)
     try:
         tr = start.shooting.trajectory(start.solution.v, 7)
     except FAILURES:
@@ -71,8 +71,8 @@ def neighbour_state(
         return None                    # the neighbour's limits are not all looser
     off0 = np.maximum(off0, 0.0)
     try:
-        entries = self._entries(start.shooting)
-        shoot = self._smoothed(list(entries), self._eps_at(le), off0)
+        entries = exact_solves.entries(start.shooting)
+        shoot = path_problem.smoothed(solver, list(entries), eps, off0)
         r = shoot.solve_newton(np.asarray(start.solution.v, dtype=float),
                                tol=scaled_tolerance(1e-10, start.solution.v), max_iterations=12)
     except FAILURES:
@@ -83,25 +83,25 @@ def neighbour_state(
 
 
 def from_neighbour(
-    self: "Homotopy", start: HomotopyResult | None, params: ArrayLike, tol: float, min_step: float | None = None,
+    solver: "Solver", start: HomotopyResult | None, tol: float, min_step: float | None = None,
 ) -> HomotopySuccess | None:
-    """The exact extremal at ``params`` continued from ``start``, an exact
+    """The exact extremal at the solver's parameters continued from ``start``, an exact
     :class:`HomotopyResult` of this problem at other parameters, or None.
 
     The parameters move on the segment from ``start.params``' own (the problem's
-    part of them) to ``params``, the structure ``start.arcs`` held. Each step is an
+    part of them) to the solver's, the structure ``start.arcs`` held. Each step is an
     exact solve from the last answer, its length halved on failure down to
-    ``min_step`` and grown after a success. The end is judged by :meth:`_verdict`.
+    ``min_step`` and grown after a success. The end is judged by :func:`exact_solves.verdict`.
     A neighbour on a ladder (a thrust above, the same transfer without J2) is
     within a few steps; one whose structure differs fails, and the solve goes on
     from the costate draws.
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     start : HomotopyResult | None
         The neighbour's answer.
-    params : ArrayLike
-        Parameter values of the stated problem.
     tol : float
         The residual's norm at convergence.
     min_step : float | None, default None
@@ -113,15 +113,15 @@ def from_neighbour(
         The extremal, or ``None``.
     """
     if min_step is None:
-        min_step = self.neighbour_min_step
+        min_step = solver.settings.neighbour_min_step
     if not isinstance(start, HomotopySuccess):
         return None
-    n_own = len(self.problem.params)
+    n_own = len(solver.family.problem.params)
     p0 = np.asarray(start.params, dtype=float)[:n_own]
-    p1 = np.asarray(params, dtype=float).reshape(-1)
+    p1 = solver.params
     if p0.shape != p1.shape:
         return None
-    kx = self.exact_kernels
+    kx = solver.family.exact_kernels
     arcs = list(start.arcs or ())
     v = np.asarray(start.solution.v, dtype=float).copy()
     method = "lm" if kx.N_SWITCHING else "hybr"
@@ -130,22 +130,14 @@ def from_neighbour(
     began = time.perf_counter()
 
     def shooting_at(s: float) -> MultiArcShooting | SingleShooting:
-        self.params = (1 - s) * p0 + s * p1
-        px = self.exact_params()
-        if arcs:
-            return self._multi_arc(kx, px, arcs, max_nfev=self.attempt_nfev,
-                                   rtol=self.options.rtol, atol=self.options.atol)
-        return SingleShooting(kx, px, rtol=self.options.rtol, atol=self.options.atol)
+        return path_problem.exact_shooting(solver, arcs, (1 - s) * p0 + s * p1, open_end=False)
 
     # Rule R100: the exact tangent in the parameters at an answer of one arc. The
     # kernels' parameters are affine in the problem's, so their rate is constant.
-    exact = getattr(self, "neighbour_tangents", False) and not arcs
+    exact = solver.settings.neighbour_tangents and not arcs
     dq = np.zeros(0)
     if exact:
-        self.params = p0
-        q0 = np.asarray(self.exact_params(), dtype=float)
-        self.params = p1
-        dq = np.asarray(self.exact_params(), dtype=float) - q0
+        dq = solver.family.exact_params(p1) - solver.family.exact_params(p0)
 
     def tangent_at(s: float, w: NDArray[np.float64]) -> NDArray[np.float64] | None:
         try:
@@ -164,7 +156,7 @@ def from_neighbour(
 
     try:
         while sigma < 1.0:
-            if self._solve_end is not None and time.perf_counter() > self._solve_end:
+            if solver.end is not None and time.perf_counter() > solver.end:
                 return None
             s = min(1.0, sigma + ds)
             # The secant through the last two answers predicts the next one: down a
@@ -202,13 +194,13 @@ def from_neighbour(
                         if tan is None:
                             continue
                         w = v + (s - sigma) * tan
-                    self.diagnostics.fired("R100")
+                    solver.diagnostics.fired("R100")
                 else:
                     w = guess
                 try:
                     sh = shooting_at(s)
                     sol = sh.solve(w, method=method, tol=scaled_tolerance(step_tol, w),
-                                   budget=root_budget(method, self.attempt_evaluations))
+                                   budget=root_budget(method, solver.settings.attempt_evaluations))
                 except FAILURES:
                     continue
                 if sol.success:
@@ -220,28 +212,25 @@ def from_neighbour(
                 sigma, v, steps = s, sol.v, steps + 1
                 if exact:
                     tan_prev, tan = tan, (tangent_at(sigma, v) if sigma < 1.0 else None)
-                self._detail(f"from the neighbour: {sigma:.4f} after {steps} steps, "
-                             f"{time.perf_counter() - began:.1f} s")
+                solver.log.detail(f"from the neighbour: {sigma:.4f} after {steps} steps, "
+                                  f"{time.perf_counter() - began:.1f} s")
                 ds = min(2 * ds, 1.0)
                 continue
             # Half the step tried, not of ds: a doubled ds clipped at the end would
             # halve to the same end, and the same failing solve would run again.
             ds = (s - sigma) / 2
             if ds < min_step:
-                self._say(f"from the neighbour: stalled at {sigma:.3f}")
+                solver.log.say(f"from the neighbour: stalled at {sigma:.3f}")
                 return None
-        self.params = p1
         if last is None:
             return None
         sh, sol = last
-        if not self._accept(sh, sol, scaled_tolerance(tol, v)):
+        if not exact_solves.accept(solver, sh, sol, scaled_tolerance(tol, v)):
             return None
-        cost = self.objective(sh, sol.v)
+        cost = path_problem.objective(solver, sh, sol.v)
     except FAILURES:
         return None
-    finally:
-        self.params = p1
-    self._say(f"from the neighbour in {steps} steps")
+    solver.log.say(f"from the neighbour in {steps} steps")
     return HomotopySuccess(
         solution=sol,
         shooting=sh,

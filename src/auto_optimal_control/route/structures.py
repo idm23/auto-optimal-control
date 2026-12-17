@@ -10,27 +10,30 @@ from numpy.typing import NDArray
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import ArcEntry, ArcValues
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, junctions, sampling, touches
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.results import Structure
 
 if TYPE_CHECKING:
     from numpy.random import Generator
 
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Configured, Solver
 
 
 def merge_touching(
-    self: "Homotopy", arcs: Sequence[tuple[str, int]], values: Sequence[Sequence[float | NDArray[np.float64]]],
+    solver: "Solver", arcs: Sequence[tuple[str, int]], values: Sequence[Sequence[float | NDArray[np.float64]]],
 ) -> tuple[list[tuple[str, int]], list[Sequence[float | NDArray[np.float64]]]]:
     """Rule R11: boundary arcs of one limit that touch or overlap are one arc.
 
     When the gap between two arcs of a limit closes (a split whose stretch off the
     limit dies, or a predictor carrying one arc into the next), their union is the
     set of times on the limit, so they are one arc. Its entry jump carries both,
-    since mu = int d eta adds over the pieces (the convention of ``_activate``).
+    since mu = int d eta adds over the pieces (the convention of ``births.activate``).
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     arcs : Sequence[tuple[str, int]]
         The structure's arcs.
     values : Sequence[Sequence[float | NDArray[np.float64]]]
@@ -42,7 +45,7 @@ def merge_touching(
         The structure and its values.
     """
     arcs, values = list(arcs), list(values)
-    merged = self.merge_touching
+    merged = solver.settings.merge_touching
     while merged:
         merged = False
         # Consecutive arcs of the same limit, whatever other limits' arcs start between
@@ -57,16 +60,16 @@ def merge_touching(
                 keep = (a0, max(a1, b1), np.asarray(pa, dtype=float) + np.asarray(pb, dtype=float))
                 values[i] = keep
                 del arcs[j], values[j]
-                self.diagnostics.fired("R11")
+                solver.diagnostics.fired("R11")
                 merged = True
                 break
-    if getattr(self, "absorb_touches", False):
-        arcs, values = self._absorb_touches(arcs, values)
+    if solver.settings.absorb_touches:
+        arcs, values = touches.absorb_touches(solver.diagnostics, arcs, values)
     return arcs, values
 
 
 def mas_entries(
-    self: "Homotopy",
+    solver: "Solver",
     arcs: Sequence[tuple[str, int]],
     values: Sequence[Sequence[float | NDArray[np.float64]]],
     names: bool = False,
@@ -79,6 +82,8 @@ def mas_entries(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     arcs : Sequence[tuple[str, int]]
         The structure's arcs.
     values : Sequence[Sequence[float | NDArray[np.float64]]]
@@ -91,7 +96,7 @@ def mas_entries(
     tuple[list[ArcEntry], list[Sequence[float | NDArray[np.float64]]]]
         The entries and their values.
     """
-    arcs, values = self._merge_touching(arcs, values)
+    arcs, values = merge_touching(solver, arcs, values)
     # A predictor can carry a short arc past zero length: it stays an arc, just
     # barely, and the solve or the retirement rule decides what becomes of it.
     values = [(v[0], max(v[1], v[0] + 1e-10 * max(1.0, abs(v[0]))), *v[2:])
@@ -106,7 +111,7 @@ def mas_entries(
             if np.isfinite(val[1]):
                 events.append((float(val[1]), 0, "exit", i))
     events.sort(key=lambda e: (e[0], e[1]))
-    label = (lambda c: self.kr.CONSTRAINT_NAMES[c]) if names else (lambda c: c)
+    label = (lambda c: solver.family.kr.CONSTRAINT_NAMES[c]) if names else (lambda c: c)
     depth, overlap = 0, False
     for _, _, ev, _ in events:
         if ev != "exit" and depth > 0:
@@ -124,37 +129,8 @@ def mas_entries(
     return entries, [values[i] for i in order]
 
 
-def arcs_of(shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure:
-    """The structure and its values, as MultiArcShooting entries (``[]`` for none).
-
-    Parameters
-    ----------
-    shoot : MultiArcShooting | SingleShooting
-        The shooting problem.
-    v : NDArray[np.float64]
-        The unknowns.
-
-    Returns
-    -------
-    Structure
-        The structure and its values.
-    """
-    if not isinstance(shoot, MultiArcShooting):
-        return [], []
-    # An arc ridden from the start has t_in = -inf, one ridden to the end t_out = inf.
-    values: list[ArcValues] = []
-    for i, val in enumerate(shoot.unpack_arcs(v)):
-        if not isinstance(val, tuple):
-            val = (val,)               # a switch's lone time: (t_s,), packed back the same
-        elif shoot.arcs[i][0] == "boundary":
-            val = (-np.inf if i in shoot._started else val[0],
-                   np.inf if np.isnan(val[1]) else val[1], val[2])
-        values.append(val)
-    return [(kind, c) for kind, c, _ in shoot.arcs], values
-
-
 def peak_time(
-    self: "Homotopy",
+    solver: "Configured",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     c: int,
@@ -166,6 +142,8 @@ def peak_time(
 
     Parameters
     ----------
+    solver : Configured
+        The problem, its settings and its tolerances.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -186,7 +164,7 @@ def peak_time(
     """
     best_t, best_g = 0.5 * (a + b), -np.inf
     try:
-        samples = self._free_samples(shoot, v, n_points)
+        samples = sampling.free_samples(solver, shoot, v, n_points)
     except FAILURES:
         return best_t
     for t, g, active in samples:
@@ -200,7 +178,7 @@ def peak_time(
 
 
 def on_limit(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], c: int, which: int,
+    shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], c: int, which: int,
 ) -> bool:
     """Whether the true limit ``c`` holds at the start (0) or the end (-1) of the motion.
 
@@ -221,19 +199,19 @@ def on_limit(
         Whether it holds.
     """
     p = np.array(shoot.params, dtype=float)
-    p[len(p) - self.nc:] = 0.0                 # the offsets come last
+    p[len(p) - shoot.kernels.N_CONSTRAINTS:] = 0.0                 # the offsets come last
     if isinstance(shoot, MultiArcShooting):
-        _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
-        t, z = (shoot.t0, segs[0][4]) if which == 0 else (segs[-1][3], segs[-1][-1].z)
+        at = shoot.evaluate(v)
+        t, z = (shoot.t0, at.segments[0].z_start) if which == 0 else (at.segments[-1].t_end, at.z_end)
     else:
         x0, lam0, _, tf = shoot.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        t, z = (shoot.t0, z0) if which == 0 else (tf, shoot._propagate(z0, tf, stm=False).z)
+        t, z = (shoot.t0, z0) if which == 0 else (tf, shoot.propagate(z0, tf, stm=False).z)
     return abs(float(shoot.kernels.constraint(t, z, p)[c])) < 1e-5
 
 
 def end_structure(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
+    shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
 ) -> Structure | None:
     """The structure with arcs next to an end of the motion running out to it.
 
@@ -256,23 +234,23 @@ def end_structure(
     """
     if not isinstance(shoot, MultiArcShooting) or shoot.kernels.N_SWITCHING:
         return None
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     tf = shoot.unpack(v)[3]
     near = 0.1 * (tf - shoot.t0)
     out: list[ArcValues] = []
     changed = False
     for (kind, c), val in zip(arcs, values, strict=True):
         if kind == "boundary" and shoot.kernels.CONSTRAINT_ORDERS[c] == 1:
-            if np.isfinite(val[1]) and tf - val[1] < near and self._on_limit(shoot, v, c, -1):
+            if np.isfinite(val[1]) and tf - val[1] < near and on_limit(shoot, v, c, -1):
                 val, changed = (val[0], np.inf, val[2]), True
-            if np.isfinite(val[0]) and val[0] - shoot.t0 < near and self._on_limit(shoot, v, c, 0):
+            if np.isfinite(val[0]) and val[0] - shoot.t0 < near and on_limit(shoot, v, c, 0):
                 val, changed = (-np.inf, val[1], val[2]), True
         out.append(val)
     return (arcs, out) if changed else None
 
 
 def bound_options(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
+    shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64],
 ) -> list[Structure] | None:
     """Structures that undo an overlap of arcs whose riding control leaves its bounds.
 
@@ -296,7 +274,7 @@ def bound_options(
     """
     if not isinstance(shoot, MultiArcShooting) or len(shoot.arcs) < 2:
         return None
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     tr = shoot.trajectory(v, 801)
     k, p = shoot.kernels, shoot.params
     lo, hi = k.control_bounds_batch(tr.t, tr.z, p)
@@ -319,7 +297,6 @@ def bound_options(
 
 
 def jittered(
-    self: "Homotopy",
     arcs: Sequence[tuple[str, int]],
     values: Sequence[Sequence[float | NDArray[np.float64]]],
     rng: 'Generator',
@@ -356,13 +333,15 @@ def jittered(
     return out
 
 
-def retire(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure | None:
+def retire(solver: "Solver", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Structure | None:
     """The structure without arcs that have died: a boundary arc shrunk to
     nothing becomes a touch point (order 2 or more) or goes (order 1), and a touch
     point whose jump has the wrong sign goes. ``None`` if nothing changes.
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -373,22 +352,22 @@ def retire(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArra
     Structure | None
         The structure, or ``None``.
     """
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     if not arcs:
         return None
     duration = shoot.unpack(v)[3] - shoot.t0
     # Junctions that crossed (rule R10 lets the residual through them): the same arcs,
     # with their events sorted again, is a structure change.
-    crossed = isinstance(shoot, MultiArcShooting) and not shoot.in_order(v, self._coincide())
+    crossed = isinstance(shoot, MultiArcShooting) and not shoot.in_order(v, junctions.coincide(solver))
     out_a: list[tuple[str, int]] = []
     out_v: list[ArcValues] = []
     changed = crossed
-    convex = self._touch_curvatures(shoot, v) if getattr(self, "touch_curvature", False) else {}
+    convex = touches.touch_curvatures(solver.family.kr, shoot, v) if solver.settings.touch_curvature else {}
     for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
         if i in convex:
             # Rule R35: the touch has become an arc. Short, and inside its
             # neighbours' events, so that no two junctions coincide (Lemma D).
-            self.diagnostics.fired("R35")
+            solver.diagnostics.fired("R35")
             changed = True
             others = [t_ for j, (k_, v_) in enumerate(zip(arcs, values, strict=True)) if j != i
                       for t_ in ((v_[0],) if k_[0] == "touch" else (v_[0], v_[1]))
@@ -396,7 +375,7 @@ def retire(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArra
             # Events coincident with the touch (R38: other limits' touches at the
             # same instant, as by symmetry) bound no width: their arcs start and end
             # together with this one.
-            same = self._coincide() * duration
+            same = junctions.coincide(solver) * duration
             gap = min((abs(t_ - val[0]) for t_ in others if abs(t_ - val[0]) > same),
                       default=duration)
             w = min(1e-3 * duration, 0.25 * gap)
@@ -405,22 +384,22 @@ def retire(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArra
             continue
         if kind == "boundary" and val[1] - val[0] < 1e-6 * duration:
             changed = True
-            if self.kr.CONSTRAINT_ORDERS[c] >= 2 or (
-                    self.collapsed_touches and float(np.asarray(val[2])[0]) > 1e-12):
+            if solver.family.kr.CONSTRAINT_ORDERS[c] >= 2 or (
+                    solver.settings.collapsed_touches and float(np.asarray(val[2])[0]) > 1e-12):
                 # Rule R20 at order 1: a collapsed arc that still carries a jump.
-                if self.kr.CONSTRAINT_ORDERS[c] == 1:
-                    self.diagnostics.fired("R20 collapse")
+                if solver.family.kr.CONSTRAINT_ORDERS[c] == 1:
+                    solver.diagnostics.fired("R20 collapse")
                 out_a.append(("touch", c))
                 out_v.append((0.5 * (val[0] + val[1]), float(np.asarray(val[2])[0])))
             continue
         if kind == "touch" and val[1] < -1e-9:
             changed = True
             continue
-        if (getattr(self, "retire_negative", False) and kind == "boundary"
-                and self.kr.CONSTRAINT_ORDERS[c] == 1
+        if (solver.settings.retire_negative and kind == "boundary"
+                and solver.family.kr.CONSTRAINT_ORDERS[c] == 1
                 and float(np.atleast_1d(val[2])[0]) < -1e-7):
             # Rule R31: the jump monitor of an order-1 arc is negative.
-            self.diagnostics.fired("R31")
+            solver.diagnostics.fired("R31")
             changed = True
             continue
         out_a.append((kind, c))

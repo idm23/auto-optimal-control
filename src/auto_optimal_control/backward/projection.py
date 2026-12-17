@@ -126,12 +126,13 @@ def rows(
     """
     k, n = self.kernels, self.kernels.N_STATES
     v = self._pack(shoot, order, lam0, arcs, tf)
-    shoot.start_columns = tuple(int(i) for i in start) if jac else ()
-    try:
-        res, jac_full, segs = shoot._evaluate(v, jac=jac)
-    finally:
-        shoot.start_columns = ()
-    nb = len(shoot._rows)
+    if jac:
+        at = shoot.linearize(v, start_states=[int(i) for i in start])
+        evaluation, jac_full = at.evaluation, at.jacobian
+    else:
+        evaluation, jac_full = shoot.evaluate(v), None
+    res = evaluation.residual
+    nb = len(shoot.residual_rows)
     rows = list(res[nb:])
     z0 = np.concatenate([x0, lam0])
     cols = shoot.n_free + np.arange(n)
@@ -142,7 +143,7 @@ def rows(
         jw = np.zeros((len(res) - nb, n + 3 * m))
         jw[:, :n] = jac_full[nb:, cols]
         for pos, i in enumerate(order):
-            jw[:, self._arc_columns(n, i, arcs[i])] = jac_full[nb:, shoot._arc_slices[pos]]
+            jw[:, self._arc_columns(n, i, arcs[i])] = jac_full[nb:, shoot.layout.slices[pos]]
         jac_rows = np.hstack([jw, jac_full[nb:, shoot.n_unknowns:]])
     if self.free_time:
         rows.append(k.hamiltonian(self.t0, z0, self.params))
@@ -153,7 +154,7 @@ def rows(
             if len(start):
                 extra[n + 3 * m:] = np.asarray(h_z)[list(start)]
             jac_rows = np.vstack([jac_rows, extra])
-    return np.asarray(rows, dtype=float), jac_rows, v, segs
+    return np.asarray(rows, dtype=float), jac_rows, v, evaluation.segments
 
 
 def arc_columns(n: int, i: int, arc: tuple[int, float, float, float]) -> list[int]:

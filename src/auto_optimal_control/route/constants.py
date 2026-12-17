@@ -8,7 +8,7 @@ from auto_optimal_control.arcs.records import ShootingError
 PATH_JACOBIAN_RTOL = 1e-7
 SEED_ACCEPT = 100.0                # a seed is a guess: how far above tol a stalled Newton may stop
 #: Where the smoothing starts for a bang-bang control with a cost of its own, ``a u``:
-#: this fraction of ``|a| half`` (:meth:`Homotopy._first_eps`), so that at zero
+#: this fraction of ``|a| half`` (:meth:`.ProblemFamily.first_eps`), so that at zero
 #: costates the control is past its bound (below 1 is enough). On nine minimum-fuel
 #: raises of the orbit census, 0.06 solved all nine and 0.5 seven (Observation O14).
 FIRST_EPS_FRACTION = 0.06
@@ -19,7 +19,7 @@ FIRST_EPS_FRACTION = 0.06
 READY_RAMPS = 0.05
 READY_EARLY = 0.3
 #: The tolerance of a continuation's intermediate steps from a neighbour
-#: (:meth:`Homotopy._from_neighbour`); its last step is solved to the solve's own.
+#: (:func:`neighbours.from_neighbour`); its last step is solved to the solve's own.
 NEIGHBOUR_PATH_TOL = 1e-8
 #: An exact answer with bang-bang controls is rejected when its residual, evaluated
 #: again without the STM, exceeds this (or a hundred times the solve's own).

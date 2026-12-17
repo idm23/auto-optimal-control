@@ -8,17 +8,18 @@ from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, path_problem, structures, tangents
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.contexts import RouteState
 from auto_optimal_control.route.numerics import root_budget
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Limits, Solver
 
 
 def solve_structure(
-    self: "Homotopy",
+    solver: "Solver",
     arcs: Sequence[tuple[str, int]],
     values: Sequence[Sequence[float | NDArray[np.float64]]],
     base: NDArray[np.float64],
@@ -32,6 +33,8 @@ def solve_structure(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     arcs : Sequence[tuple[str, int]]
         The structure's arcs.
     values : Sequence[Sequence[float | NDArray[np.float64]]]
@@ -52,47 +55,47 @@ def solve_structure(
     tuple[MultiArcShooting | SingleShooting, ShootingSolution]
         The shooting problem and the result.
     """
-    entries, values = self._mas_entries(arcs, values)
-    sh = self._smoothed(entries, self._eps_at(le), off)
+    entries, values = structures.mas_entries(solver, arcs, values)
+    sh = path_problem.smoothed(solver, entries, solver.family.eps_at(le), off)
     guess = sh.pack_arcs(base, values) if arcs else np.asarray(base, dtype=float)
     if state is not None:
         state.solves += 1
-    if isinstance(sh, MultiArcShooting) and (sh._open or sh._started):
+    if isinstance(sh, MultiArcShooting) and sh.structure.rides_an_end:
         # On an arc that reaches a fixed end on the limit, the terminal row and the
         # riding say the same thing: rank-deficient, which needs the damped solver.
         return sh, sh.solve_damped(guess, tol=path_tol, max_steps=40, max_seconds=30.0)
-    budget = root_budget("hybr", self.path_evaluations)
-    if self.kr.system.riding is not None:
+    budget = root_budget("hybr", solver.settings.path_evaluations)
+    if solver.family.kr.system.riding is not None:
         # Limits ridden at run time make every evaluation dear: a cheap attempt
         # first, and only a step that gets close earns the slower solve.
-        reject = self._reject_theta
-        carried = self.__dict__.setdefault("_carried", {})
+        reject = solver.memory.reject_theta
+        carried = solver.memory.carried
         key = (repr(entries), len(guess))
         # Rule R61 (Lemma AC): the last Jacobian of this structure starts the chord.
-        j0 = carried.get(key) if self.carry_jacobian else None
+        j0 = carried.get(key) if solver.settings.carry_jacobian else None
         r = sh.solve_chord(guess, tol=path_tol, reject_theta=reject, jacobian=j0)
-        if self.carry_jacobian and r.jacobian is not None and r.success:
+        if solver.settings.carry_jacobian and r.jacobian is not None and r.success:
             carried.clear()
             carried[key] = r.jacobian
         if r.too_far:
             return sh, r               # Rule R37: a shorter step, not a slower solve
-        if (not r.success and r.residual_norm >= 1e5 and self.edge_exits and arcs
+        if (not r.success and r.residual_norm >= 1e5 and solver.settings.edge_exits and arcs
                 and isinstance(sh, MultiArcShooting)):
             # The seed did not propagate. If an arc rides past the edge of the
             # holdable set, its exit is pulled in to the edge (Lemma I).
             pulled = sh.pull_in_exits(guess)
             if pulled is not None:
-                self.diagnostics.fired("R8")
-                self._detail("    exits pulled in to the edge of the holdable set")
+                solver.diagnostics.fired("R8")
+                solver.log.detail("    exits pulled in to the edge of the holdable set")
                 guess = pulled
                 if state is not None:
                     state.solves += 1
                 r = sh.solve_chord(guess, tol=path_tol)
-        reach = max(self.path_fallback, float(getattr(self, "path_newton_reach", 0.0))
-                    if getattr(self, "path_newton", False) else 0.0)
+        reach = max(solver.settings.path_fallback, float(solver.settings.path_newton_reach)
+                    if solver.settings.path_newton else 0.0)
         if r.success or not r.residual_norm < reach:
             return sh, r
-        if getattr(self, "path_newton", False):
+        if solver.settings.path_newton:
             # Rule R90 (Lemma AC): the chord failed on its carried Jacobian's
             # contraction; Newton with a fresh Jacobian at each iterate and a line
             # search on ||R|| takes a few Jacobians where MINPACK's Broyden updates
@@ -101,9 +104,9 @@ def solve_structure(
                 state.solves += 1
             nr = sh.solve_line_newton(guess, tol=path_tol)
             if nr.success:
-                self.diagnostics.fired("R90")
+                solver.diagnostics.fired("R90")
                 return sh, nr
-        if not r.residual_norm < self.path_fallback:
+        if not r.residual_norm < solver.settings.path_fallback:
             return sh, r               # MINPACK only near the answer, as before
     r = sh.solve(guess, tol=path_tol, budget=budget)
     if (not r.success and r.residual_norm < 1e-2 and arcs and sh.tangent_junctions):
@@ -119,7 +122,7 @@ def solve_structure(
 
 
 def width_step(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], frac: float,
+    solver: "Solver", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], frac: float,
     point: Callable[[float], tuple[float, NDArray[np.float64]]], factor: float, tol: float,
     iterations: int = 10, guess: tuple[NDArray[np.float64], float] | None = None, arc: int | None = None,
 ) -> tuple[NDArray[np.float64], float, int, float, float] | None:
@@ -135,6 +138,8 @@ def width_step(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -163,8 +168,9 @@ def width_step(
         return None
     duration = shoot.unpack(v)[3] - shoot.t0
     best: tuple[int, float, slice] | None = None
-    for i, ((kind, _c, q), sl) in enumerate(zip(shoot.arcs, shoot._arc_slices, strict=True)):
-        if kind != "boundary" or q != 1 or i in shoot._started or i in shoot._open:
+    st = shoot.structure
+    for i, ((kind, _c, q), sl) in enumerate(zip(shoot.arcs, shoot.layout.slices, strict=True)):
+        if kind != "boundary" or q != 1 or i in st.started or i in st.open:
             continue
         if arc is not None and i != arc:
             continue
@@ -179,8 +185,8 @@ def width_step(
 
     def params(sv: float) -> NDArray[np.float64]:
         le, off = point(sv)
-        return np.asarray(self.regularized_params(self._eps_at(le), np.zeros(self.nc), off),
-                          dtype=float)
+        family = solver.family
+        return family.regularized_params(solver.params, family.eps_at(le), np.zeros(family.nc), off)
 
     # The route's line: point(s) is linear in s, so its direction is the difference
     # of two points.
@@ -193,11 +199,11 @@ def width_step(
         shoot.params = params(float(x[-1]))
         col = None
         if jac:
-            res, jac_full, segs = shoot._evaluate(x[:-1], jac=True)
+            at = shoot.linearize(x[:-1])
+            res, jac_full = at.residual, at.jacobian
             try:
                 # dR/ds exact (Lemmas WS and OF, or PM).
-                col = self._route_rows(shoot, x[:-1], dle, doff, res, jac_full,
-                                       np.asarray(segs[-1][-1].z, dtype=float))
+                col = tangents.route_rows(solver, shoot, x[:-1], dle, doff, at)
             except ValueError:
                 col = None
         else:
@@ -245,14 +251,14 @@ def width_step(
         return None
     finally:
         shoot.params = p_saved
-    self.diagnostics.fired("R2")
-    self._detail(f"    width step: arc {i} from {w:.3e} to {target:.3e}, route parameter "
-                 f"{frac:.6f} -> {x[-1]:.6f}")
+    solver.diagnostics.fired("R2")
+    solver.log.detail(f"    width step: arc {i} from {w:.3e} to {target:.3e}, route parameter "
+                      f"{frac:.6f} -> {x[-1]:.6f}")
     return x[:-1], float(x[-1]), i, w, target
 
 
 def order2_death(
-    self: "Homotopy",
+    limits: "Limits",
     shoot0: MultiArcShooting | SingleShooting,
     v0: NDArray[np.float64],
     shoot1: MultiArcShooting | SingleShooting,
@@ -265,6 +271,8 @@ def order2_death(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot0 : MultiArcShooting | SingleShooting
         The shooting problem before the step.
     v0 : NDArray[np.float64]
@@ -281,16 +289,16 @@ def order2_death(
     """
     if not (isinstance(shoot0, MultiArcShooting) and isinstance(shoot1, MultiArcShooting)):
         return None
-    a0, val0 = self._arcs_of(shoot0, v0)
-    a1, val1 = self._arcs_of(shoot1, v1)
+    a0, val0 = arc_values.arcs_of(shoot0, v0)
+    a1, val1 = arc_values.arcs_of(shoot1, v1)
     if a0 != a1:
         return None
     duration = shoot1.unpack(v1)[3] - shoot1.t0
     best = None
     for i, ((kind, c), x0, x1) in enumerate(zip(a0, val0, val1, strict=True)):
-        if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] < 2:
+        if kind != "boundary" or limits.CONSTRAINT_ORDERS[c] < 2:
             continue
-        if i in shoot0._open or i in shoot0._started:
+        if i in shoot0.structure.open or i in shoot0.structure.started:
             continue
         w0, w1 = float(x0[1] - x0[0]), float(x1[1] - x1[0])
         if not (w0 > 1e-6 * duration and w1 < 1e-6 * duration):
@@ -302,7 +310,7 @@ def order2_death(
 
 
 def death_points(
-    self: "Homotopy",
+    limits: "Limits",
     shoot: MultiArcShooting | SingleShooting,
     v1: NDArray[np.float64],
     v0: NDArray[np.float64],
@@ -322,6 +330,8 @@ def death_points(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v1 : NDArray[np.float64]
@@ -342,16 +352,16 @@ def death_points(
     """
     if not isinstance(shoot, MultiArcShooting) or not s0 > s1:
         return []
-    a0, val0 = self._arcs_of(shoot, v0)
-    a1, val1 = self._arcs_of(shoot, v1)
+    a0, val0 = arc_values.arcs_of(shoot, v0)
+    a1, val1 = arc_values.arcs_of(shoot, v1)
     if a0 != a1:
         return []
     duration = shoot.unpack(v0)[3] - shoot.t0
     out = []
     for i, ((kind, c), x0, x1) in enumerate(zip(a0, val0, val1, strict=True)):
-        if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1 or len(x0) < 2:
+        if kind != "boundary" or limits.CONSTRAINT_ORDERS[c] != 1 or len(x0) < 2:
             continue
-        if i in shoot._open or i in shoot._started:
+        if i in shoot.structure.open or i in shoot.structure.started:
             continue                   # an arc run out to an end has no death
         w0, w1 = float(x0[1] - x0[0]), float(x1[1] - x1[0])
         if not (w1 > w0 > 0 and w0 < 0.05 * duration):
@@ -363,7 +373,7 @@ def death_points(
 
 
 def width_moves(
-    self: "Homotopy",
+    solver: "Solver",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     frac: float,
@@ -382,6 +392,8 @@ def width_moves(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -398,7 +410,7 @@ def width_moves(
     tuple[NDArray[np.float64], float, int | None]
         The unknowns, the point on the leg and the arc dropped (``None`` if none is).
     """
-    half = self._width_step(shoot, v, frac, point, 0.5, tol)
+    half = width_step(solver, shoot, v, frac, point, 0.5, tol)
     if half is None:
         return
     v_h, s_h, i, w0, w_h = half
@@ -406,8 +418,8 @@ def width_moves(
         s_star = s_h + (s_h - frac) * w_h ** 2 / (w0 ** 2 - w_h ** 2)
         beyond = s_star + 0.25 * (s_star - frac)
         if s_star < 1.0:
-            self.diagnostics.fired("R2 death")
-            self._detail(f"    width steps: arc {i} dies at s = {s_star:.6f}; past it without")
+            solver.diagnostics.fired("R2 death")
+            solver.log.detail(f"    width steps: arc {i} dies at s = {s_star:.6f}; past it without")
             yield v, min(beyond, 1.0), i
         yield v_h, s_h, None
         return
@@ -418,7 +430,7 @@ def width_moves(
     w_t = 1.5 * w0
     s_t = s_star + kappa * w_t ** 2
     v_t = v + (v - v_h) * (w_t - w0) / (w0 - w_h)
-    grown = self._width_step(shoot, v, frac, point, 1.5, tol, guess=(v_t, float(s_t)), arc=i)
+    grown = width_step(solver, shoot, v, frac, point, 1.5, tol, guess=(v_t, float(s_t)), arc=i)
     if grown is not None and frac < grown[1] <= 1.0:
-        self.diagnostics.fired("R2 birth")
+        solver.diagnostics.fired("R2 birth")
         yield grown[0], grown[1], None

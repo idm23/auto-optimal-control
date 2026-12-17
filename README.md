@@ -1023,7 +1023,7 @@ keeps a one-line summary at the bottom. The rendered videos are in
   the horizon are switches, not singular arcs; limits closer than 2% are
   joined); the active-set route changes the structure where a free arc
   violates a limit by more than 1e-6 of that limit's range along the
-  unconstrained solution, and stops after `Homotopy.active_set_seconds`
+  unconstrained solution, and stops after `Settings.active_set_seconds`
   (60 s). Both only accept structures that pass the necessary-condition
   checks. A structure it cannot read, or that needs arcs shorter than
   that, is reported with `exact = False`. It returns one extremal: the

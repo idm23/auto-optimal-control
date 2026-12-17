@@ -18,6 +18,7 @@ from auto_optimal_control.arcs.records import (
     SwitchOptions,
     UnpackedArc,
 )
+from auto_optimal_control.arcs.structure import NO_ARCS
 from auto_optimal_control.arcs.unknowns import chains_of, looser_stm_rtol, unknown_layout
 from auto_optimal_control.kernels.kernel_types import (
     ArcFailure,
@@ -69,11 +70,11 @@ class SingleShooting:
         self.failures: dict[str, int] = {}     # failed evaluations by class (ShootingError.failure)
         u = unknown_layout(kernels, params, x0)
         self.params, self.t0, self.fixed_tf, self.x0 = u.params, u.t0, u.fixed_tf, u.x0
-        self._x0_given, self.free_states, self.n_free = u.x0_given, u.free_states, len(u.free_states)
+        self.x0_given, self.free_states, self.n_free = u.x0_given, u.free_states, len(u.free_states)
         #: The unknowns before any arc's (all of them here: a single shooting is a
         #: multi-arc one with no arcs).
         self.n_unknowns = self.n_base = u.n_unknowns
-        self._rows, self._zcols, self._transversality = u.rows, u.zcols, u.transversality
+        self.residual_rows, self._start_columns, self._transversality = u.rows, u.zcols, u.transversality
         self.options = Integrator(rtol=rtol, atol=atol, method=method)
         self.switches = SwitchOptions(max_switches=max_switches, terminate=terminate, n_interior=n_interior)
 
@@ -81,6 +82,8 @@ class SingleShooting:
     #: tolerance (steps below round-off) is taken again at a looser one
     #: (:data:`TANGENCY_STM_RTOLS`); :attr:`relaxed_jacobians` counts the retries.
     tangency_jacobians = True
+    #: No arcs: the whole motion is one free arc.
+    structure = NO_ARCS
     relaxed_jacobians = 0
     # Tolerance of the state transition matrix, when it may be looser than the state's
     # (None: the same). Steps fall by half or more, but a Jacobian this rough cannot bring
@@ -122,9 +125,9 @@ class SingleShooting:
     solve_newton = newton.solve_newton
     solve_line_newton = newton.solve_line_newton
     multistart = minpack.multistart
-    _failed = evaluations.count_failure
-    _safe = evaluations.safe_evaluation
-    _try = evaluations.try_evaluation
+    count_failure = evaluations.count_failure
+    safe_evaluation = evaluations.safe_evaluation
+    try_evaluation = evaluations.try_evaluation
     safe_residual = evaluations.safe_residual
     chord_result = evaluations.chord_result
     failed_start = evaluations.failed_start
@@ -174,14 +177,35 @@ class SingleShooting:
 
     # -- the system ---------------------------------------------------------
 
-    def _propagate(
+    def propagate(
         self, z0: NDArray[np.float64], tf: float, stm: bool,
     ) -> PropagationSuccess | FreePropagationSuccess:
+        """The motion from ``z0`` at ``t0`` to ``tf``.
+
+        Parameters
+        ----------
+        z0 : NDArray[np.float64]
+            Initial states and costates.
+        tf : float
+            The final time.
+        stm : bool
+            Compute the state transition matrix too.
+
+        Returns
+        -------
+        PropagationSuccess | FreePropagationSuccess
+            The propagation.
+
+        Raises
+        ------
+        ShootingError
+            If it fails, or ``tf`` is not after ``t0``.
+        """
         check_deadline()
         if not tf > self.t0:
             raise ShootingError(f"final time {tf} is not after the initial time {self.t0}",
                                 "bad_final_time")
-        chains = self._closed_chains()
+        chains = self.closed_chains()
         if chains is not None:
             # Rule R23 (Lemma T): the whole trajectory is one free arc of integrator
             # chains, so its flow and STM are the closed form, not an integration.
@@ -215,7 +239,7 @@ class SingleShooting:
             raise ShootingError(f"propagation failed with status {int(r.reason)}", "free_failed")
         return r
 
-    def _closed_chains(self) -> "IntegratorChains | None":
+    def closed_chains(self) -> "IntegratorChains | None":
         """R23's closed form for this single arc, or None: off, not certified, or the
         integration must stop at a violation (``terminate``)."""
         if "_chains" not in self.__dict__:
@@ -244,8 +268,8 @@ class SingleShooting:
         """
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        zf = self._propagate(z0, tf, stm=False).z
-        return self.kernels.residual(z0, zf, nu, tf, self.params)[self._rows]
+        zf = self.propagate(z0, tf, stm=False).z
+        return self.kernels.residual(z0, zf, nu, tf, self.params)[self.residual_rows]
 
     def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """``(R(v), dR/dv)``, with the exact Jacobian.
@@ -268,16 +292,16 @@ class SingleShooting:
         k = self.kernels
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        r = self._propagate(z0, tf, stm=True)
+        r = self.propagate(z0, tf, stm=True)
         zf = r.z
-        res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
+        res = k.residual(z0, zf, nu, tf, self.params)[self.residual_rows]
         jac = k.residual_jacobian(z0, zf, nu, tf, self.params)
-        r_z0, r_zf = jac.z0[self._rows], jac.zf[self._rows]
+        r_z0, r_zf = jac.z0[self.residual_rows], jac.zf[self.residual_rows]
         phi = r.stm
         assert phi is not None, "propagated with stm=True"
-        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jac.nu[self._rows]]
+        cols = [(r_z0 + r_zf @ phi)[:, self._start_columns], jac.nu[self.residual_rows]]
         if k.FREE_FINAL_TIME:
-            cols.append((jac.tf[self._rows] + r_zf @ r.dz_dt1)[:, None])
+            cols.append((jac.tf[self.residual_rows] + r_zf @ r.dz_dt1)[:, None])
         if self.observer is not None:
             self.observer(np.asarray(v, dtype=float), res)
         return res, np.hstack(cols)
@@ -319,25 +343,25 @@ class SingleShooting:
         if isinstance(r, ArcFailure):
             raise ShootingError(f"propagation failed with status {int(r.reason)}", "free_failed")
         zf, phi, psi = r.z, np.asarray(r.stm), np.asarray(r.dz_dp)
-        res = k.residual(z0, zf, nu, tf, self.params)[self._rows]
+        res = k.residual(z0, zf, nu, tf, self.params)[self.residual_rows]
         jb = k.residual_jacobian(z0, zf, nu, tf, self.params)
-        r_z0, r_zf = jb.z0[self._rows], jb.zf[self._rows]
-        cols = [(r_z0 + r_zf @ phi)[:, self._zcols], jb.nu[self._rows]]
+        r_z0, r_zf = jb.z0[self.residual_rows], jb.zf[self.residual_rows]
+        cols = [(r_z0 + r_zf @ phi)[:, self._start_columns], jb.nu[self.residual_rows]]
         if k.FREE_FINAL_TIME:
-            cols.append((jb.tf[self._rows] + r_zf @ r.dz_dt1)[:, None])
+            cols.append((jb.tf[self.residual_rows] + r_zf @ r.dz_dt1)[:, None])
         jac = np.hstack(cols)
         n = k.N_STATES
         dx0, dt0, dtf = k.start_gradients(self.params)
         dz0 = np.zeros((2 * n, len(self.params)))
         fixed = np.setdiff1d(np.arange(n), self.free_states)
-        if not self._x0_given:               # a given start does not move with them
+        if not self.x0_given:               # a given start does not move with them
             dz0[fixed] = dx0[fixed]
         # The flow from (t0, z0) to tf: z0 and both ends move with the parameters.
         f0 = np.asarray(k.rhs(self.t0, z0, self.params), dtype=float)
         dzf = phi @ dz0 + psi - np.outer(phi @ f0, dt0)
         if not k.FREE_FINAL_TIME:
             dzf += np.outer(np.asarray(r.dz_dt1, dtype=float), dtf)
-        r_p = jb.p[self._rows] + r_z0 @ dz0 + r_zf @ dzf
+        r_p = jb.p[self.residual_rows] + r_z0 @ dz0 + r_zf @ dzf
         return res, jac, r_p
 
     def guess_multipliers(
@@ -369,7 +393,7 @@ class SingleShooting:
             return v
         x0, lam0, nu, tf = self.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        zf = self._propagate(z0, tf, stm=False).z
+        zf = self.propagate(z0, tf, stm=False).z
         res = k.residual(z0, zf, nu, tf, self.params)[self._transversality]
         a = k.residual_jacobian(z0, zf, nu, tf, self.params).nu[self._transversality]
         nu = np.linalg.lstsq(a, -res, rcond=None)[0]
@@ -377,7 +401,19 @@ class SingleShooting:
 
     # -- solving ------------------------------------------------------------
 
-    def _max_violation(self, v: NDArray[np.float64]) -> float:
+    def max_violation(self, v: NDArray[np.float64]) -> float:
+        """The largest violation of a path constraint.
+
+        Parameters
+        ----------
+        v : NDArray[np.float64]
+            The unknowns.
+
+        Returns
+        -------
+        float
+            Its value.
+        """
         if not self.kernels.N_CONSTRAINTS:
             return 0.0
         return float(np.max(self.constraint_violation(v)))

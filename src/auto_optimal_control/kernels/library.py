@@ -1,11 +1,13 @@
 """The compiled kernels of one problem, as Python sees them."""
 
 from collections.abc import Sequence
+from functools import cached_property
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
 import numpy as np
+import sympy as sp
 from fast_numerical_integration.integrators import EventFunction
 from numpy.typing import ArrayLike, NDArray
 
@@ -50,11 +52,6 @@ class Kernels:
     ``Constraint``, ``ConstraintRate``). All of them take ``z = [x, lambda]`` and
     the parameter vector in the orders of ``system.z`` and ``system.params``.
     """
-
-    #: The control matrix ``G = df/du`` as a function of the parameters, and its shape,
-    #: when it is free of the states and controls (else None). Set on first use, by
-    #: :meth:`~auto_optimal_control.shooting.MultiArcShooting._control_matrix`.
-    _control_matrix_fn: "tuple[OfParams, tuple[int, int]] | None"
 
     if TYPE_CHECKING:
         # The generated module's names (``kernels/wrapper``), found by __getattr__.
@@ -357,6 +354,16 @@ class Kernels:
         self.path = path
         self._initial_state_fn: Evaluate | None = None
         self._start_gradients_fn: Evaluate | None = None
+
+    @cached_property
+    def constant_control_matrix(self) -> "tuple[OfParams, tuple[int, int]] | None":
+        """The control matrix ``G = df/du`` as a function of the parameters, and its shape,
+        when it is free of the states and controls (certificate C1), else None."""
+        prob = self.system.problem
+        g = sp.Matrix(prob.dynamics).jacobian(list(prob.controls))
+        if any(e.free_symbols & (set(prob.states) | set(prob.controls)) for e in g):
+            return None
+        return sp.lambdify(list(self.system.params), g, "numpy"), g.shape
 
     def __getattr__(self, attr: str) -> object:
         # ``module`` itself is missing only from an object never initialised (one made

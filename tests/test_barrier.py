@@ -60,7 +60,7 @@ def test_a_barrier_enters_h_and_the_costates_after_the_control_law() -> None:
 def test_the_barrier_route_finds_bryson_denhams_structure(kernel_cache: "Path", ell: float, kind: str) -> None:
     """The barrier route finds the boundary arc of Bryson and Denham's problem."""
     h = Homotopy(examples.bryson_denham(), cache_dir=kernel_cache)
-    h.barrier_route = True
+    h.settings.barrier_route = True
     r = h.solve([ell, 0.0], ([-10, -10], [10, 10]))
     assert isinstance(r, HomotopySuccess) and r.message.endswith("(barrier)"), r.message
     assert r.arcs == ((kind, "x_max"),)
@@ -79,7 +79,7 @@ def test_the_barrier_route_finds_the_s_curve(
 ) -> None:
     """The S-curve, whose acceleration arcs the penalty route cannot read at eps = 1."""
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
-    h.barrier_route = True
+    h.settings.barrier_route = True
     r = h.solve([j, accel, vmax, dist], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
     assert isinstance(r, HomotopySuccess) and r.message.endswith("(barrier)"), r.message
     tf, _, _ = examples.jerk_limited_min_time(j, accel, vmax, dist)

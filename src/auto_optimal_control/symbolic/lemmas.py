@@ -274,19 +274,19 @@ def check(
     for o, (lo, hi), rise in zip(order1, d.boundary_mu, d.boundary_mu_rise, strict=True):
         if o and (lo < -1e-7 * max(1.0, abs(hi)) or rise > 1e-6 * max(1.0, abs(hi))):
             out.h += 1
-    _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
-    span = max(segs[-1][3] - shoot.t0, 1e-12)
+    segs = shoot.evaluate(v).segments
+    span = max(segs[-1].t_end - shoot.t0, 1e-12)
     for j, (kind, aid, ta, tb, za, _flags, r) in enumerate(segs):
         if kind != "boundary" or aid is None or aid >= k.N_CONSTRAINTS or k.CONSTRAINT_ORDERS[aid] != 1:
             continue
         c = aid
         scale = max(1.0, np.abs(obj.rate_parts(c, ta, za)[0]).sum())
         # J: tangential at the junctions with free arcs.
-        if j > 0 and segs[j - 1][0] is None:
-            zb = segs[j - 1][6].z
+        if j > 0 and segs[j - 1].kind is None:
+            zb = segs[j - 1].flow.z
             if abs(obj.free_rate(c, ta, zb)[0]) > 1e-5 * scale:
                 out.j += 1
-        if j + 1 < len(segs) and segs[j + 1][0] is None:
+        if j + 1 < len(segs) and segs[j + 1].kind is None:
             ze = r.z
             if abs(obj.free_rate(c, tb, ze)[0]) > 1e-5 * scale:
                 out.j += 1

@@ -191,7 +191,7 @@ def test_regulator_exact(reg: "Kernels", duration: float, a: float) -> None:
 def test_switch_jacobian(reg: "Kernels") -> None:
     """A switch time is an unknown: the Jacobian chains the jump in F through dz/dt_s."""
     sh = MultiArcShooting(reg, [4.0, 1.0], [("switch", "u"), ("singular", "u", "upper", "lower")])
-    assert sh.frozen == {0: 0}
+    assert sh.structure.frozen == {0: 0}
     v = sh.pack_arcs(sh.pack([0.5], [0.2]), [0.4, (0.9, 2.5)])
     res, jac = sh.residual_jacobian(v)
     assert len(res) == len(v) == 5

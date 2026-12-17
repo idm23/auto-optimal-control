@@ -10,14 +10,24 @@ from numpy.typing import NDArray
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import ArcEntry
 from auto_optimal_control.arcs.single import SingleShooting
-from auto_optimal_control.route import exact_tries, settling, stepping
+from auto_optimal_control.route import (
+    exact_tries,
+    handovers,
+    neighbours,
+    path_problem,
+    sampling,
+    settling,
+    stepping,
+    structures,
+    widths,
+)
 from auto_optimal_control.route.constants import FAILURES
 from auto_optimal_control.route.contexts import RouteState
 from auto_optimal_control.route.results import Solved, Step
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Solver
 
 
 class ActiveSetRun:
@@ -34,8 +44,8 @@ class ActiveSetRun:
 
     Parameters
     ----------
-    homotopy : Homotopy
-        The solver whose problem, kernels and rules the run uses.
+    solver : Solver
+        The solve in progress: its problem, settings, rules and memory.
     sol : ShootingSolution
         The unconstrained regularized solution.
     eps0 : float or None
@@ -52,7 +62,7 @@ class ActiveSetRun:
 
     def __init__(
         self,
-        homotopy: "Homotopy",
+        solver: "Solver",
         sol: "ShootingSolution",
         eps0: float | None,
         s_max: float,
@@ -60,12 +70,11 @@ class ActiveSetRun:
         tol: float,
         max_solves: int,
     ) -> None:
-        h = homotopy
-        self.homotopy = homotopy
+        self.solver = solver
         self.s_max, self.steps, self.tol, self.max_solves = s_max, steps, tol, max_solves
         #: Exact solutions accepted.
         self.found: list[Solved] = []
-        self.deadline = time.perf_counter() + h.active_set_seconds
+        self.deadline = time.perf_counter() + solver.settings.active_set_seconds
         #: Structures ruled out by backing up, and the state and structure before each change.
         self.banned: set[tuple[ArcEntry, ...]] = set()
         self.checkpoints: list[tuple[RouteState, tuple[ArcEntry, ...]]] = []
@@ -73,45 +82,45 @@ class ActiveSetRun:
         #: How often each split structure was tried (at most 3 times).
         self.tried_splits: dict[tuple[ArcEntry, ...], int] = {}
 
-        le_start = float(np.log10(eps0)) if h.bang_bang else 0.0
+        le_start = float(np.log10(eps0)) if solver.family.bang_bang else 0.0
         self.le_target: float | None = None
-        if h._weight_route():
-            le_start = self.le_target = float(np.log10(h.weight_value))
-            factor = float(h.weight_start) if h.weight_start else 1.0
+        if solver.family.weight_route:
+            le_start = self.le_target = float(np.log10(solver.family.weight_value))
+            factor = float(solver.settings.weight_start) if solver.settings.weight_start else 1.0
             if factor != 1.0:
                 # Rule R24: the unconstrained solution at the larger weight, by Newton
                 # along log w from the one at its value (no arcs: a smooth path).
-                moved = h._weight_moved(sol, self.le_target, self.le_target + float(np.log10(factor)))
+                moved = path_problem.weight_moved(solver, sol, self.le_target, self.le_target + float(np.log10(factor)))
                 if moved is not None:
-                    h.diagnostics.fired("R24")
+                    solver.diagnostics.fired("R24")
                     sol, le_start = moved
-        shoot = h._smoothed([], h._eps_at(le_start) if not h.bang_bang else eps0,
-                            np.zeros(h.nc))
-        (_, g, _), = h._free_samples(shoot, sol.v)
+        shoot = path_problem.smoothed(solver, [], eps0 if solver.family.bang_bang else solver.family.eps_at(le_start),
+                                      np.zeros(solver.family.nc))
+        (_, g, _), = sampling.free_samples(solver, shoot, sol.v)
         # Violations are measured against how much each limit's g moves along the
         # unconstrained solution, or, when it hardly moves there (a joint the motion
         # barely uses), how far that solution is from the limit.
         self.scale = np.maximum(np.maximum(g.max(axis=0) - g.min(axis=0), np.abs(g.max(axis=0))), 1e-12)
-        h._route_scale = self.scale
+        solver.memory.route_scale = self.scale
         off0 = np.maximum(g.max(axis=0), 0.0) + 1e-3 * self.scale
-        if h.offset_start == "staggered":
+        if solver.settings.offset_start == "staggered":
             # Rule R1 (docs/notes/structure_certificates.md, Lemmas C and D): offsets that
             # all start just above their peaks bring every limit in at once; a random head
             # start per limit separates the births, with probability one.
             peaks = np.maximum(g.max(axis=0), 0.0)
-            draw = np.random.default_rng(h.offset_seed).uniform(0.5, 1.5, h.nc)
+            draw = np.random.default_rng(solver.settings.offset_seed).uniform(0.5, 1.5, solver.family.nc)
             off0 = peaks * (1.0 + draw) + 1e-3 * self.scale
         self.peaks0 = g.max(axis=0)
         v_start = sol.v
-        if h._route_start is not None:
+        if solver.start is not None:
             # Rule R102: the route from a neighbour's answer, at the offsets that make this
             # problem the neighbour's (its structure, its solution polished there).
-            got = h._neighbour_state(h._route_start, le_start, self.scale)
+            got = neighbours.neighbour_state(solver, solver.start, le_start, self.scale)
             if got is not None:
                 shoot, v_start, off0 = got
-                h.diagnostics.fired("R102")
-                h._say(f"  R102: the route starts from the neighbour's answer, offsets "
-                       f"up to {float(np.max(off0 / self.scale)):.3g} of their scales")
+                solver.diagnostics.fired("R102")
+                solver.log.say(f"  R102: the route starts from the neighbour's answer, offsets "
+                               f"up to {float(np.max(off0 / self.scale)):.3g} of their scales")
         self.state = RouteState(shoot, v_start, le_start, off0.copy())
         self.log_eps_min = self.state.le - self.s_max
         self.state.progress_at = time.perf_counter()
@@ -130,46 +139,46 @@ class ActiveSetRun:
         tuple or None
             The cost, the exact shooting and its solution, or None if the route failed.
         """
-        h = self.homotopy
-        h._say(f"active set: tightening the limits from offsets {np.round(self.offsets0, 6)}")
+        solver = self.solver
+        solver.log.say(f"active set: tightening the limits from offsets {np.round(self.offsets0, 6)}")
         if not self.anneal():
-            h._say("active set: tightening stalled")
+            solver.log.say("active set: tightening stalled")
             return None
         if self.le_target is not None and self.state.le != self.le_target:
             # Rule R24: the limits are in at the larger weight; walk it down to its value
             # with the structure following, and solve the exact problem there.
-            h._say(f"active set: secondary weight from {10.0 ** self.state.le:.3g} "
-                   f"to {h.weight_value:.3g}")
-            if not self.advance(self.le_target, np.zeros(h.nc), ds_min=1e-4):
+            solver.log.say(f"active set: secondary weight from {10.0 ** self.state.le:.3g} "
+                           f"to {solver.family.weight_value:.3g}")
+            if not self.advance(self.le_target, np.zeros(solver.family.nc), ds_min=1e-4):
                 gap = self.state.le - self.le_target
-                if not (getattr(h, "walk_exact", False) and gap < h.walk_exact_gap):
-                    h._say("active set: lowering the secondary weight stalled")
+                if not (solver.settings.walk_exact and gap < solver.settings.walk_exact_gap):
+                    solver.log.say("active set: lowering the secondary weight stalled")
                     return None
                 # Rule R47 (Lemma W (1)): the walk stalled close to the policy's weight;
                 # the exact problem there is the same family's, so its Newton solve is
                 # tried from the walk's last solution, and acceptance judges it.
-                h.diagnostics.fired("R47")
-                h._say(f"active set: the walk stalled {gap:.2f} decades above the weight; "
-                       f"the exact solve from there")
+                solver.diagnostics.fired("R47")
+                solver.log.say(f"active set: the walk stalled {gap:.2f} decades above the weight; "
+                               f"the exact solve from there")
             self.state.le = self.le_target
         if self.try_exact():
             return self.found[0]
-        converted = h._end_structure(self.state.shoot, self.state.v)
+        converted = structures.end_structure(self.state.shoot, self.state.v)
         if converted is not None:
             try:
                 sh, r = self.solve_structure(*converted, self.state.v[:self.state.shoot.n_base], self.state.le,
                                             self.state.off)
             except FAILURES as exc:
-                h._detail(f"  arcs run out to the ends: {exc}")
+                solver.log.detail(f"  arcs run out to the ends: {exc}")
             else:
-                h._detail(f"  arcs run out to the ends: residual {r.residual_norm:.1e}")
+                solver.log.detail(f"  arcs run out to the ends: residual {r.residual_norm:.1e}")
                 if r.success:
                     self.state.shoot, self.state.v = sh, r.v
                     if self.try_exact():
                         return self.found[0]
-        if not h.bang_bang:
+        if not solver.family.bang_bang:
             return None
-        if self.advance(self.log_eps_min, np.zeros(h.nc), on_step=self.try_exact) and self.found:
+        if self.advance(self.log_eps_min, np.zeros(solver.family.nc), on_step=self.try_exact) and self.found:
             return self.found[0]
         return self.found[0] if self.found else None
 
@@ -191,8 +200,8 @@ class ActiveSetRun:
         tuple[ArcEntry, ...]
             The entries.
         """
-        h = self.homotopy
-        return tuple(h._mas_entries(arcs, values, True)[0])
+        solver = self.solver
+        return tuple(structures.mas_entries(solver, arcs, values, True)[0])
 
     def stalled(self) -> bool:
         """Rule R15: no new low of the offsets for ``stall_seconds`` (with a portfolio,
@@ -203,10 +212,10 @@ class ActiveSetRun:
         bool
             Whether it has stalled.
         """
-        h = self.homotopy
-        if not h.portfolio or self.state.best_tight <= 1e-12:
+        solver = self.solver
+        if not solver.settings.portfolio or self.state.best_tight <= 1e-12:
             return False               # one route, or offsets at zero: the last phase
-        return time.perf_counter() - self.state.progress_at > h.stall_seconds
+        return time.perf_counter() - self.state.progress_at > solver.settings.stall_seconds
 
     def out_of_budget(self) -> bool:
         """Whether the run has used its solves or its time, or has stalled.
@@ -246,10 +255,10 @@ class ActiveSetRun:
         tuple[MultiArcShooting | SingleShooting, ShootingSolution]
             The shooting problem and the result.
         """
-        h = self.homotopy
-        sh_, r_ = h._solve_structure(arcs, values, base, le, off, self.path_tol, self.state)
-        if getattr(h, "degenerate_points", False) and getattr(r_, "success", False):
-            h._crossing_evidence(sh_, r_.v)       # Rule R101
+        solver = self.solver
+        sh_, r_ = widths.solve_structure(solver, arcs, values, base, le, off, self.path_tol, self.state)
+        if solver.settings.degenerate_points and getattr(r_, "success", False):
+            handovers.crossing_evidence(solver, sh_, r_.v)       # Rule R101
         return sh_, r_
 
     def anneal(self) -> bool:
@@ -260,9 +269,9 @@ class ActiveSetRun:
         bool
             Whether the offsets reached zero.
         """
-        h = self.homotopy
+        solver = self.solver
         backtracks = 0
-        if h.offset_order == "sequential":
+        if solver.settings.offset_order == "sequential":
             # Rule R13: the limits come in one at a time, the one the free motion
             # breaks most first. A limit that slows the motion is then tight before
             # the ones whose holdable set shrinks with speed are born (Lemma I'), so
@@ -273,15 +282,15 @@ class ActiveSetRun:
                     continue
                 target = self.state.off.copy()
                 target[c] = 0.0
-                h.diagnostics.fired("R13")
+                solver.diagnostics.fired("R13")
                 self.advance(self.state.le, target, ds_min=1e-4)
         while True:
             # Rule R45: with a larger starting weight (R24), the weight comes down
             # together with the offsets, on the diagonal of the (log w, offsets)
             # plane, instead of after them (each point a real problem: Lemma W).
-            le_leg = (self.le_target if getattr(h, "weight_path", "corner") == "diagonal"
+            le_leg = (self.le_target if solver.settings.weight_path == "diagonal"
                       and self.le_target is not None else self.state.le)
-            if self.advance(le_leg, np.zeros(h.nc)):
+            if self.advance(le_leg, np.zeros(solver.family.nc)):
                 return True
             if self.out_of_budget():
                 return False
@@ -295,15 +304,15 @@ class ActiveSetRun:
                 self.advance(self.state.le, target, ds_min=1e-3)
             moved = np.max(np.abs(self.state.off - before) / self.scale)
             if moved > 1e-3:
-                h._detail(f"    offsets moved one by one, by up to {moved:.1e} of their scale")
+                solver.log.detail(f"    offsets moved one by one, by up to {moved:.1e} of their scale")
                 continue
-            if not self.checkpoints or backtracks >= h.active_set_backtracks or self.out_of_budget():
+            if not self.checkpoints or backtracks >= solver.settings.active_set_backtracks or self.out_of_budget():
                 return False
             saved, structure = self.checkpoints.pop()
             self.banned.add(structure)
             backtracks += 1
             self.state.restore(saved)
-            h._detail(f"    backing up: ruling out {structure}")
+            solver.log.detail(f"    backing up: ruling out {structure}")
 
     settle = settling.settle
     advance = stepping.advance

@@ -9,18 +9,21 @@ from numpy.typing import NDArray
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import ArcTrajectory
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, junctions, sampling
 from auto_optimal_control.route.constants import FAILURES
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Limits, Solving
 
 
-def rise_report(self: "Homotopy", shoot: MultiArcShooting, v: NDArray[np.float64], n_points: int=4001) -> str:
+def rise_report(limits: "Limits", shoot: MultiArcShooting, v: NDArray[np.float64], n_points: int=4001) -> str:
     """Where each order-1 arc's multiplier rises most: its window and the junctions
     nearest it (a diagnostic of R103).
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot : MultiArcShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -34,14 +37,14 @@ def rise_report(self: "Homotopy", shoot: MultiArcShooting, v: NDArray[np.float64
         The text.
     """
     k, p = shoot.kernels, shoot.params
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     tr = shoot.trajectory(v, n_points)
     times = shoot.event_times(v)
-    labels = self._event_labels(shoot)
-    n = self.kr.CONSTRAINT_NAMES
+    labels = junctions.event_labels(shoot)
+    n = limits.CONSTRAINT_NAMES
     out = []
     for (kind, c), val in zip(arcs, values, strict=True):
-        if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
+        if kind != "boundary" or limits.CONSTRAINT_ORDERS[c] != 1:
             continue
         on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
         if len(on) < 3:
@@ -66,7 +69,6 @@ def rise_report(self: "Homotopy", shoot: MultiArcShooting, v: NDArray[np.float64
 
 
 def own_saturation(
-    self: "Homotopy",
     shoot: MultiArcShooting | SingleShooting,
     tr: ArcTrajectory,
     idx: NDArray[np.int64],
@@ -123,13 +125,15 @@ def own_saturation(
     return None
 
 
-def split_resolved(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> bool:
+def split_resolved(solver: "Solving", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> bool:
     """Rule R28: whether a split (or trim) solution has the density monitor of the
     limit it split back to zero: no rise of its multiplier beyond the final
     check's tolerance (V1), and no arc of it of zero width.
 
     Parameters
     ----------
+    solver : Solving
+        The solve in progress.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -140,15 +144,15 @@ def split_resolved(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v
     bool
         Whether it is.
     """
-    c = getattr(self, "_split_limit", None)
+    c = solver.memory.split_limit
     if c is None or not isinstance(shoot, MultiArcShooting):
         return True
     try:
-        dens = self._densities(shoot, v)
+        dens = sampling.densities(solver.family.kr, shoot, v)
     except FAILURES:
         return False
     duration = shoot.unpack(v)[3] - shoot.t0
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     spans = sorted((val[0], val[1]) for (kind, cc), val in zip(arcs, values, strict=True)
                    if kind == "boundary" and cc == c)
     if any(b - a <= 1e-6 * duration for a, b in spans) or any(
@@ -158,7 +162,7 @@ def split_resolved(self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v
 
 
 def split_weights(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, tr: ArcTrajectory, idx: NDArray[np.int64], c: int,
+    shoot: MultiArcShooting | SingleShooting, tr: ArcTrajectory, idx: NDArray[np.int64], c: int,
 ) -> NDArray[np.float64]:
     """``D = 1 / [(A_F R_F^{-1} A_F^T)^{-1}]_{cc}`` at the samples ``idx`` of
     ``tr``: how fast limit ``c`` moves per unit of its released multiplier, with

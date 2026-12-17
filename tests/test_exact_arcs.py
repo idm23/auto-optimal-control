@@ -24,7 +24,8 @@ import pytest
 import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.arcs.records import arc_values
+from auto_optimal_control.arcs.records import Columns, arc_values
+from auto_optimal_control.arcs.segments import Front, propagate_segment
 from auto_optimal_control.examples import velocity_limited_move_bounded_exact
 from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.pontryagin import BoundaryArc, derive
@@ -446,13 +447,14 @@ def test_a_segment_of_zero_width_is_the_identity_with_its_end_derivatives(bd: "K
     z = np.array([0.05, 0.2, 1.0, -0.5])
     d = np.zeros((4, n))
     dta, dtb = np.eye(n)[0], np.eye(n)[1]
-    r, d0 = shoot._segment(None, None, 0.3, dta, z, d, 0.3, dtb, True, flags={})
+    start, columns = Front(0.3, dta, z, d), Columns(n)
+    r, at0 = propagate_segment(shoot, None, None, start, 0.3, dtb, columns)
     np.testing.assert_array_equal(r.z, z)
     np.testing.assert_array_equal(r.stm, np.eye(4))
     delta = 1e-7
-    r1, d1 = shoot._segment(None, None, 0.3, dta, z, d, 0.3 + delta, dtb, True, flags={})
+    r1, at1 = propagate_segment(shoot, None, None, start, 0.3 + delta, dtb, columns)
     np.testing.assert_allclose((r1.z - z) / delta, r.dz_dt1, rtol=1e-5, atol=1e-8)
-    np.testing.assert_allclose(d1, d0, atol=1e-5)
+    np.testing.assert_allclose(at1.d, at0.d, atol=1e-5)
 
 
 @pytest.mark.parametrize("name, params, v", [

@@ -25,7 +25,7 @@ times Edelbaum's estimate ``dv / T`` and the costates in a box of half-width ``1
 (a minimum-time costate is how the arrival time moves with the elements). The rules are
 the arm census's, ``rules.CENSUS_RULES`` (``RULES``): one configuration of one solver.
 
-``--cap`` is the wall-clock budget of a case (``Homotopy.solve_seconds``) and a case over
+``--cap`` is the wall-clock budget of a case (``Settings.solve_seconds``) and a case over
 it is a failure. ``--export`` writes each case for the census page
 (``docs/orbit_census.md``) with a manifest of the directory.
 """
@@ -228,18 +228,19 @@ def _homotopy(census: Census, objective: str) -> Homotopy:
         h = Homotopy(low_thrust_transfer(objective=objective, zonal_degree=2),
                      cache_dir=None if args.cache is None else Path(args.cache))
         for r in RULES:
-            rules.set_rule(h, r, True)
+            rules.set_rule(h.settings, r, True)
         for item in args.rule or []:
             name, state = item.split("=", 1)
-            rules.set_rule(h, name, state.lower() in ("on", "1", "true"))
-        h.solve_seconds = args.cap
-        h.active_set_seconds = args.cap
-        h.parallel_routes = args.parallel_routes
-        h.verbose = args.verbose
-        if h.bang_bang:
-            _ = h.exact_kernels                # build the exact kernels now
+            rules.set_rule(h.settings, name, state.lower() in ("on", "1", "true"))
+        h.settings.solve_seconds = args.cap
+        h.settings.active_set_seconds = args.cap
+        h.settings.parallel_routes = args.parallel_routes
+        h.log.verbose = args.verbose
+        if h.family.bang_bang:
+            _ = h.family.exact_kernels                # build the exact kernels now
         census.homotopies[objective] = h
-        logger.info('%s %s', f"{objective}: rules on:", ", ".join(n for n, on in rules.enabled(h).items() if on))
+        logger.info('%s %s', f"{objective}: rules on:", ", ".join(
+            n for n, on in rules.enabled(h.settings).items() if on))
     return census.homotopies[objective]
 
 
@@ -263,7 +264,7 @@ def run(census: Census, name: str) -> CensusRow:
     try:
         c = case(name)
         h = _homotopy(census, c["objective"])
-        h.snapshot_tag = name
+        h.settings.snapshot_tag = name
         t0 = time.time()
         starts = [] if census.args.no_seed else [census.solved[n] for n in neighbours(name)
                                                  if n in census.solved]

@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from auto_optimal_control.arcs.records import EdgeReachedError, Segment, SegmentStart, ShootingError
+from auto_optimal_control.arcs import junctions
+from auto_optimal_control.arcs.edges import riding_edge
+from auto_optimal_control.arcs.records import Columns, Evaluation, Segment, SegmentStart, ShootingError
+from auto_optimal_control.arcs.segments import Front, active_arc, propagate_segment
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.multi_arc import MultiArcShooting
@@ -27,23 +30,29 @@ class EventEvaluation:
         The structure and its settings.
     v : ndarray
         The unknowns.
-    jac : bool
-        Whether to carry ``dz/dv`` and return the Jacobian.
+    columns : Columns or None
+        The columns of the Jacobian to carry along, None for the residual alone.
     record : bool
-        Whether the propagations keep their dense output.
+        Whether the propagations integrate the running cost too.
+    sweep : bool
+        Whether a node takes the value the motion reaches there, not the one in ``v``.
     """
 
-    def __init__(self, shoot: "MultiArcShooting", v: NDArray[np.float64], jac: bool, record: bool) -> None:
-        self.shoot, self.v, self.jac, self.record = shoot, v, jac, record
+    def __init__(
+        self, shoot: "MultiArcShooting", v: NDArray[np.float64], columns: Columns | None, record: bool = False,
+        sweep: bool = False,
+    ) -> None:
+        self.shoot, self.v, self.record, self.sweep = shoot, v, record, sweep
+        self.columns, self.jac = columns, columns is not None
         k, p = shoot.kernels, shoot.params
-        # With param_columns (and the Jacobian) the parameters' columns come last: dz/dp
+        # The parameters' columns, where they are asked for, come last: dz/dp
         # is carried with dz/dv, each row adds its own dR/dp, and the start, t0 and a fixed
         # tf move with the parameters as their symbolic expressions say.
-        self.with_p = with_p = bool(jac and shoot.param_columns)
-        self.po = po = shoot.n_unknowns + len(shoot.start_columns)
+        cols = columns or Columns(shoot.n_unknowns)
+        self.with_p = with_p = cols.n_params > 0
+        self.po = po = cols.first_param
         self.n = n = k.N_STATES
-        self.n_vec = n_vec = po + (k.N_PARAMS if with_p else 0)
-        shoot._param_offset = po if with_p else None
+        self.n_vec = n_vec = cols.total
         x0, lam0, self.nu, self.tf = shoot.unpack(v)
         self.z0 = np.concatenate([x0, lam0])
         m = shoot.n_free
@@ -51,13 +60,13 @@ class EventEvaluation:
         d0[shoot.free_states, np.arange(m)] = 1.0
         d0[n + np.arange(n), m + np.arange(n)] = 1.0
         # The fixed start states differentiated too (columns after the unknowns).
-        d0[list(shoot.start_columns), shoot.n_unknowns + np.arange(len(shoot.start_columns))] = 1.0
+        d0[list(cols.start_states), shoot.n_unknowns + np.arange(len(cols.start_states))] = 1.0
         # (no parameters' columns: their gradients are empty)
         dx0p, self.t0p, self.tfp = (
             k.start_gradients(p) if with_p else (np.zeros((n, 0)), np.zeros(0), np.zeros(0)))
         if with_p:
             fixed = np.setdiff1d(np.arange(n), shoot.free_states)
-            if not shoot._x0_given:           # a given start does not move with them
+            if not shoot.x0_given:           # a given start does not move with them
                 d0[fixed, po:] = dx0p[fixed]
         self.d0 = d0
         dt0 = np.zeros(n_vec)
@@ -73,24 +82,26 @@ class EventEvaluation:
         self.starts: list[SegmentStart] = []
         # Where the walk is: the state and its derivative, the time and its gradient.
         self.z, self.d, self.t, self.dt = self.z0, d0, shoot.t0, dt0
-        self.flags = dict(shoot.frozen)
-        self.active = {shoot.arcs[i][1] for i in shoot._started}
+        self.flags = dict(shoot.structure.frozen)
+        self.active = {shoot.arcs[i][1] for i in shoot.structure.started}
         self.node_index = 0
+        #: With ``sweep``, the value reached at each node.
+        self.reached: list[NDArray[np.float64]] = []
+        self.tie_rows: list[tuple[str, str]] = []
         # A tie replaces an event's H continuity or rate row, never its multiplier row:
         # that one is the control's continuity at the junction (Lemma J), which a
         # hand-over keeps. When the earlier event's row is a multiplier row, the tie
         # moves to the later event; when both are, the two are not one junction.
         self.tie_pending: int | None = None
 
-    def run(self) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
+    def run(self) -> tuple[Evaluation, NDArray[np.float64] | None]:
         """Walk the events and assemble the residual.
 
         Returns
         -------
         tuple
-            The residual, the Jacobian (None without it) and the segments propagated.
+            The evaluation, and the Jacobian (None without columns).
         """
-        self.shoot.tie_rows = []
         for j_ev, (ev, i) in enumerate(self.shoot.events):
             self.reach(j_ev)
             if ev == "out":
@@ -98,6 +109,11 @@ class EventEvaluation:
             else:
                 self.arrive(j_ev, i)
         return self.finish()
+
+    @property
+    def arc(self) -> int | None:
+        """The kernels' id of the limits ridden where the walk is (None: free)."""
+        return active_arc(self.shoot.kernels, self.active)
 
     # -- gradients -------------------------------------------------------------
 
@@ -151,10 +167,8 @@ class EventEvaluation:
         tuple
             The time and its gradient.
         """
-        ev, i = self.shoot.events[j]
-        sl = self.shoot._arc_slices[i]
-        at = (0 if i in self.shoot._started else 1) if ev == "out" else 0
-        return float(self.v[sl][at]), self.unit(sl.start + at)
+        column = self.shoot.layout.event_column(j)
+        return float(self.v[column]), self.unit(column)
 
     def propagate(
         self, seg: str | None, aid: int | None, t_end: float, d_end: NDArray[np.float64],
@@ -177,11 +191,11 @@ class EventEvaluation:
         ArcPropagation
             The segment's propagation; ``d`` holds ``dz/dv`` at its end.
         """
-        d_in = self.d
-        r, self.d = self.shoot._segment(seg, aid, self.t, self.dt, self.z, self.d, t_end, d_end,
-                                        self.jac, self.record, self.flags)
-        self.segments.append((seg, aid, self.t, t_end, self.z, dict(self.flags) if aid is None else None, r))
-        self.starts.append((d_in, self.dt, d_end))
+        r, end = propagate_segment(self.shoot, seg, aid, Front(self.t, self.dt, self.z, self.d), t_end, d_end,
+                                   self.columns, cost=self.record, held=self.flags)
+        self.segments.append(Segment(seg, aid, self.t, t_end, self.z, dict(self.flags) if aid is None else None, r))
+        self.starts.append(SegmentStart(self.d, self.dt, d_end))
+        self.d = end.d
         return r
 
     def stretch(self, t_end: float, d_end: NDArray[np.float64]) -> None:
@@ -195,27 +209,27 @@ class EventEvaluation:
             The end's gradient.
         """
         shoot, n, jac = self.shoot, self.n, self.jac
-        aid = shoot._arc_id(self.active)
+        aid = self.arc
         seg = None if aid is None else "boundary"
         ta, dta = self.t, self.dt
         for j in range(1, shoot.nodes):
             frac = j / shoot.nodes
             t_j, d_j = ta + frac * (t_end - ta), (1 - frac) * dta + frac * d_end
             r = self.propagate(seg, aid, t_j, d_j)
-            start = shoot.n_arcs_end + 2 * n * self.node_index
+            node = shoot.layout.node(self.node_index)
             self.node_index += 1
-            if shoot._filling is not None:
-                shoot._filling.append(r.z.copy())
+            if self.sweep:
+                self.reached.append(r.z.copy())
                 self.z = r.z
             else:
-                z_next = self.v[start:start + 2 * n]
+                z_next = self.v[node]
                 self.rows.extend(r.z - z_next)
                 if jac:
                     g_mat = self.d.copy()
-                    g_mat[np.arange(2 * n), start + np.arange(2 * n)] -= 1.0
+                    g_mat[np.arange(2 * n), node.start + np.arange(2 * n)] -= 1.0
                     self.grads.extend(g_mat)
                     self.d = np.zeros((2 * n, self.n_vec))
-                    self.d[np.arange(2 * n), start + np.arange(2 * n)] = 1.0
+                    self.d[np.arange(2 * n), node.start + np.arange(2 * n)] = 1.0
                 else:
                     self.grads.extend([None] * (2 * n))
                 self.z = z_next.copy()
@@ -248,14 +262,14 @@ class EventEvaluation:
         before = self.z, self.d, self.t, self.dt
         try:
             self.stretch(t_ev, d_ev)
-        except (ShootingError, EdgeReachedError):
+        except ShootingError:
             if not (shoot.past_edge and ev == "out" and kind == "boundary" and q == 1
                     and self.active == {c} and shoot.nodes == 1):
                 raise
             if self.with_p:
                 raise ShootingError("no parameter Jacobian past a riding edge", "other") from None
             self.z, self.d, self.t, self.dt = before
-            t_e = shoot._riding_edge(c, self.t, self.z, t_ev)
+            t_e = riding_edge(shoot, c, self.t, self.z, t_ev)
             if t_e is None:
                 raise
             zero = np.zeros(self.n_vec)
@@ -316,7 +330,7 @@ class EventEvaluation:
         if not (tied_here or tied_back):
             return False
         self.tie_row(j_ev, back=tied_back)
-        self.shoot.tie_rows.append((side, "rate" if rate_here else "H"))
+        self.tie_rows.append((side, "rate" if rate_here else "H"))
         return True
 
     def rate_row(self, c: int, side: int | None) -> None:
@@ -330,10 +344,10 @@ class EventEvaluation:
             The kernel of the limits ridden on that side (None: free).
         """
         t, z, flags = self.t, self.z, self.flags
-        val, gt, gz = self.shoot._rate_of(c, side, t, z, flags, grad=self.jac)
+        val, gt, gz = junctions.rate_of(self.shoot, c, side, t, z, flags, grad=self.jac)
         self.rows.append(val)
         self.grads.append(gt * self.dt + gz @ self.d
-                          + (self.pcol(self.shoot._rate_p(c, side, t, z, flags)) if self.with_p else 0.0)
+                          + (self.pcol(junctions.rate_p(self.shoot, c, side, t, z, flags)) if self.with_p else 0.0)
                           if self.jac else None)
 
     def leave(self, j_ev: int) -> None:
@@ -346,10 +360,10 @@ class EventEvaluation:
         """
         shoot, t, z, jac = self.shoot, self.t, self.z, self.jac
         kind, c, q = shoot.arcs[shoot.events[j_ev][1]]
-        aid, after = shoot._arc_id(self.active), shoot._arc_id(self.active - {c})
-        rate_here = shoot._rate_row_here(kind, q, aid, c, t, z)
-        mult_here = not rate_here and (shoot._regular_junction(kind, q, after, t, z)
-                                       or shoot._multiplier_row_here(kind, q))
+        aid, after = self.arc, active_arc(shoot.kernels, self.active - {c})
+        rate_here = junctions.rate_row_here(shoot, kind, q, aid, c, t, z)
+        mult_here = not rate_here and (junctions.regular_junction(shoot, kind, q, after, t, z)
+                                       or junctions.multiplier_row_here(shoot, kind, q))
         if self.tied(j_ev, "out", rate_here, mult_here):
             pass
         elif rate_here:
@@ -365,10 +379,10 @@ class EventEvaluation:
             # forces mu_c a_k = 0 (Lemma J). A simple root, where H continuity
             # has a double one.
             assert aid is not None, "an exit leaves an arc"
-            val, mt, mz = shoot._multiplier_of(aid, c, t, z, grad=jac)
+            val, mt, mz = junctions.multiplier_of(shoot, aid, c, t, z, grad=jac)
             self.rows.append(val)
             self.grads.append(mt * self.dt + mz @ self.d
-                              + (self.pcol(shoot._multiplier_p(aid, c, t, z)) if self.with_p else 0.0)
+                              + (self.pcol(junctions.multiplier_p(shoot, aid, c, t, z)) if self.with_p else 0.0)
                               if jac else None)
         else:
             self.hamiltonian_row(aid, after, z, self.d)
@@ -389,8 +403,8 @@ class EventEvaluation:
             Their derivative.
         """
         shoot, t, z, flags, jac = self.shoot, self.t, self.z, self.flags, self.jac
-        h1, h1t, h1z = shoot._set_hamiltonian(before, t, z, flags, grad=jac)
-        h2, h2t, h2z = shoot._set_hamiltonian(after, t, zp, flags, grad=jac)
+        h1, h1t, h1z = junctions.set_hamiltonian(shoot, before, t, z, flags, grad=jac)
+        h2, h2t, h2z = junctions.set_hamiltonian(shoot, after, t, zp, flags, grad=jac)
         self.rows.append(h1 - h2)
         if not jac:
             self.grads.append(None)
@@ -399,7 +413,8 @@ class EventEvaluation:
         # Without a jump the two sides share the state, and their difference is taken first.
         row = at_time + (h1z - h2z) @ self.d if dp is self.d else at_time + h1z @ self.d - h2z @ dp
         if self.with_p:
-            row = row + self.pcol(shoot._hamiltonian_p(before, t, z, flags) - shoot._hamiltonian_p(after, t, zp, flags))
+            row = row + self.pcol(junctions.hamiltonian_p(shoot, before, t, z, flags)
+                                  - junctions.hamiltonian_p(shoot, after, t, zp, flags))
         self.grads.append(row)
 
     def arrive(self, j_ev: int, i: int) -> None:
@@ -415,7 +430,7 @@ class EventEvaluation:
         shoot, t, z, d, d_ev, n, jac = self.shoot, self.t, self.z, self.d, self.dt, self.n, self.jac
         k, p = shoot.kernels, shoot.params
         kind, c, q = shoot.arcs[i]
-        sl = shoot._arc_slices[i]
+        sl = shoot.layout.slices[i]
         w = self.v[sl]
         n_v = k.tangency(c, t, z, p)
         n_xx = n_xt = None
@@ -435,7 +450,7 @@ class EventEvaluation:
             # An order-1 touch (Lemma L): at the edge, with the control at the corner on
             # both sides, the one-sided rates are both -margin, so dg/dt = 0 under the
             # arriving control.
-            self.rate_row(c, shoot._arc_id(self.active))
+            self.rate_row(c, self.arc)
         used = slice(0, 1) if kind == "touch" else slice(0, q)
         mult = w[1:2] if kind == "touch" else w[len(w) - q:]
         mult_cols = [sl.start + 1] if kind == "touch" else list(range(sl.stop - q, sl.stop))
@@ -477,10 +492,10 @@ class EventEvaluation:
         """
         shoot, t, z, jac = self.shoot, self.t, self.z, self.jac
         kind, c, q = shoot.arcs[shoot.events[j_ev][1]]
-        aid, after = shoot._arc_id(self.active), shoot._arc_id(self.active | {c})
-        rate_here = (shoot._rate_row_here(kind, q, after, c, t, zp)
-                     or shoot._regular_junction(kind, q, aid, t, z))
-        mult_here = not rate_here and shoot._multiplier_row_here(kind, q)
+        aid, after = self.arc, active_arc(shoot.kernels, self.active | {c})
+        rate_here = (junctions.rate_row_here(shoot, kind, q, after, c, t, zp)
+                     or junctions.regular_junction(shoot, kind, q, aid, t, z))
+        mult_here = not rate_here and junctions.multiplier_row_here(shoot, kind, q)
         if self.tied(j_ev, "in", rate_here, mult_here):
             pass
         elif rate_here:
@@ -494,12 +509,12 @@ class EventEvaluation:
             # the control at the junction forces (mu_c - pi) a_k = 0 (Lemma J).
             # Order 1: pi; order 2 (R43, Lemma H2): pi_2, the second coefficient.
             assert after is not None, "an entry starts an arc"
-            val, mt, mz = shoot._multiplier_of(after, c, t, zp, grad=jac)
+            val, mt, mz = junctions.multiplier_of(shoot, after, c, t, zp, grad=jac)
             self.rows.append(val - pi)
             if jac:
                 g = mt * self.dt + mz @ dp
                 if self.with_p:
-                    g = g + self.pcol(shoot._multiplier_p(after, c, t, zp))
+                    g = g + self.pcol(junctions.multiplier_p(shoot, after, c, t, zp))
                 g[pi_col] -= 1.0
                 self.grads.append(g)
             else:
@@ -510,80 +525,49 @@ class EventEvaluation:
 
     # -- the end ---------------------------------------------------------------
 
-    def finish(self) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
+    def finish(self) -> tuple[Evaluation, NDArray[np.float64] | None]:
         """The last segment (free, or the limits still ridden at ``t_f``) and the assembly.
 
         Returns
         -------
         tuple
-            The residual, the Jacobian (None without it) and the segments propagated.
+            The evaluation, and the Jacobian (None without columns).
         """
         shoot, n, jac, n_vec, flags, tf = self.shoot, self.n, self.jac, self.n_vec, self.flags, self.tf
         k, p, m, z0, nu = shoot.kernels, shoot.params, shoot.n_free, self.z0, self.nu
         d_tf = self.unit(m + n + k.N_MULTIPLIERS) if k.FREE_FINAL_TIME else np.zeros(n_vec)
         if self.with_p and not k.FREE_FINAL_TIME:
             d_tf[self.po:] = self.tfp                # a fixed final time that the parameters move
-        aid = shoot._arc_id(self.active)
+        aid = self.arc
         self.stretch(tf, d_tf)
         zf, d = self.z, self.d
-        base_rows = k.residual(z0, zf, nu, tf, p)[shoot._rows]
+        base_rows = k.residual(z0, zf, nu, tf, p)[shoot.residual_rows]
         fix = None
         if aid is not None and k.FREE_FINAL_TIME:
             # H(t_f) is the last residual row, written at the free law: on an arc
             # it is H at the riding control.
-            h_f, hft, hfz = shoot._set_hamiltonian(None, tf, zf, flags, grad=jac)
-            hb, hbt, hbz = shoot._set_hamiltonian(aid, tf, zf, flags, grad=jac)
+            h_f, hft, hfz = junctions.set_hamiltonian(shoot, None, tf, zf, flags, grad=jac)
+            hb, hbt, hbz = junctions.set_hamiltonian(shoot, aid, tf, zf, flags, grad=jac)
             base_rows[-1] += hb - h_f
             fix = (hbt - hft, hbz - hfz) if jac else None
         res = np.concatenate([base_rows, self.rows])
-        shoot.limit_rows = [(len(base_rows) + i, c) for i, c in self.limit_rows]
-        #: Per segment of the last evaluation, ``(dz/dv at its start, dt/dv of its start,
-        #: dt/dv of its end)`` (``dz/dv`` is None without the Jacobian): an integration
-        #: from there to any time inside it gives ``dz/dv`` at that time.
-        shoot.segment_starts = self.starts
+        limit_rows = [(len(base_rows) + i, c) for i, c in self.limit_rows]
+        evaluation = Evaluation(res, self.segments, limit_rows, self.tie_rows)
         if not jac:
-            if not self.record and shoot._filling is None:
-                # The checks sample the extremal at the iterate Newton stopped at, whose
-                # residual was the last evaluated: they reuse its segments.
-                shoot._last_segments = (shoot.memo_key(self.v), self.segments)
-            return res, None, self.segments
+            return evaluation, None
         jb = k.residual_jacobian(z0, zf, nu, tf, p)
-        jbase = jb.z0[shoot._rows] @ self.d0 + jb.zf[shoot._rows] @ d
+        jbase = jb.z0[shoot.residual_rows] @ self.d0 + jb.zf[shoot.residual_rows] @ d
         if k.N_MULTIPLIERS:
-            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb.nu[shoot._rows]
+            jbase[:, m + n:m + n + k.N_MULTIPLIERS] += jb.nu[shoot.residual_rows]
         if k.FREE_FINAL_TIME:
-            jbase += np.outer(jb.tf[shoot._rows], d_tf)
+            jbase += np.outer(jb.tf[shoot.residual_rows], d_tf)
         if fix is not None:
             jbase[-1] += fix[0] * d_tf + fix[1] @ d
         if self.with_p:
             # The boundary kernel's own dR/dp; its z0 and zf parts are in D0 and D.
-            jbase[:, self.po:] += jb.p[shoot._rows]
+            jbase[:, self.po:] += jb.p[shoot.residual_rows]
             if fix is not None:
-                jbase[-1] += self.pcol(shoot._hamiltonian_p(aid, tf, zf, flags)
-                                       - shoot._hamiltonian_p(None, tf, zf, flags))
+                jbase[-1] += self.pcol(junctions.hamiltonian_p(shoot, aid, tf, zf, flags)
+                                       - junctions.hamiltonian_p(shoot, None, tf, zf, flags))
         grads = [g[None, :] for g in self.grads if g is not None]
-        return res, np.vstack([jbase, *grads]) if grads else jbase, self.segments
-
-
-def evaluate_events(
-    shoot: "MultiArcShooting", v: NDArray[np.float64], jac: bool, record: bool = False,
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
-    """The residual over boundary arcs and touch points that may overlap.
-
-    Parameters
-    ----------
-    shoot : MultiArcShooting
-        The structure and its settings.
-    v : ndarray
-        The unknowns.
-    jac : bool
-        Whether to return the Jacobian too.
-    record : bool
-        Whether the segments keep their dense output.
-
-    Returns
-    -------
-    tuple
-        ``(R(v), dR/dv or None, segments)``.
-    """
-    return EventEvaluation(shoot, v, jac, record).run()
+        return evaluation, np.vstack([jbase, *grads]) if grads else jbase

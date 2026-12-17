@@ -16,12 +16,12 @@ from auto_optimal_control.route.constants import BARRIER_BAND, BARRIER_NEAR, REA
 from auto_optimal_control.route.results import Candidate, Event, Reading, control_of
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
     from auto_optimal_control.kernels.sampled import Trajectory
+    from auto_optimal_control.route.solver import Configured, Solver
 
 
 def read(
-    self: "Homotopy",
+    solver: "Configured",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     n_points: int = 2001,
@@ -37,6 +37,8 @@ def read(
 
     Parameters
     ----------
+    solver : Configured
+        The problem, its settings and its tolerances.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -59,18 +61,18 @@ def read(
         tr: ArcTrajectory | Trajectory = shoot.trajectory(v, n_points)   # stitched across its nodes
     else:
         single = kr.trajectory(shoot.t0, z0, tf, p, n_points=n_points,
-                               rtol=self.options.rtol, atol=self.options.atol)
+                               rtol=solver.options.rtol, atol=solver.options.atol)
         tr, crossings = single, (single.constraint_times, single.constraint_index)
     t, zs, us = tr.t, tr.z, tr.u
     duration = tf - shoot.t0
     out = Reading(t=t, z=zs, u=us, T=duration, t0=shoot.t0, tf=tf, z0=z0, violated=[], labels={})
     if barrier_scale is not None:
-        for c in range(self.nc):
+        for c in range(solver.family.nc):
             g = tr.g[:, c]
             margin = -float(g.max())
             spans = []
             if margin < BARRIER_NEAR * barrier_scale[c]:
-                spans = self._runs(t, g >= -BARRIER_BAND * max(margin, 0.0))
+                spans = runs(t, g >= -BARRIER_BAND * max(margin, 0.0))
             merged = []
             for a, b in spans:
                 if merged and a - merged[-1][1] < 0.02 * duration:
@@ -79,10 +81,10 @@ def read(
                     merged.append((a, b))
             out.violated.append(merged)
     # Violated intervals, from the located crossings and g between them.
-    if crossings is None and barrier_scale is None and self.nc:
+    if crossings is None and barrier_scale is None and solver.family.nc:
         raise ValueError("a multi-arc solution is read with barrier_scale (no crossings are located on it)")
     times, index = crossings if crossings is not None else (np.zeros(0), np.zeros(0, dtype=np.intp))
-    for c in range(self.nc if barrier_scale is None else 0):
+    for c in range(solver.family.nc if barrier_scale is None else 0):
         cross = np.sort(times[index == c])
         ts = np.concatenate([[shoot.t0], cross, [tf]])
         mids = 0.5 * (ts[:-1] + ts[1:])
@@ -96,7 +98,7 @@ def read(
                 merged.append((a, b))
         out.violated.append(merged)
     controls = list(kr.system.controls)
-    for u in self.bang_bang:
+    for u in solver.family.bang_bang:
         j = controls.index(u)
         lo_, hi_ = kr.control_bounds_batch(t, zs, p)
         lo, hi = lo_[:, j], hi_[:, j]
@@ -132,7 +134,7 @@ def runs(t: NDArray[np.float64], mask: NDArray[np.bool_]) -> list[tuple[np.float
     return out
 
 
-def candidates(self: "Homotopy", read: Reading, max_candidates: int = 24) -> tuple[list[Candidate], bool]:
+def candidates(solver: "Solver", read: Reading, max_candidates: int = 24) -> tuple[list[Candidate], bool]:
     """Candidate structures from a reading: ``(items, held)`` per candidate.
 
     ``items`` are ``(kind, index, a, b)`` in time order with kind
@@ -143,6 +145,8 @@ def candidates(self: "Homotopy", read: Reading, max_candidates: int = 24) -> tup
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     read : Reading
         The reading.
     max_candidates : int, default 24
@@ -153,7 +157,7 @@ def candidates(self: "Homotopy", read: Reading, max_candidates: int = 24) -> tup
     tuple[list[Candidate], bool]
         The candidates, and whether any could be built.
     """
-    kx = self.exact_kernels
+    kx = solver.family.exact_kernels
     t, duration = read.t, read.T
     options = []                       # per violated interval: kinds to try
     for c, spans in enumerate(read.violated):
@@ -179,7 +183,7 @@ def candidates(self: "Homotopy", read: Reading, max_candidates: int = 24) -> tup
         # Stretches strictly between the bounds, cut where a limit is
         # violated (the control there is the one riding the limit).
         pieces = []
-        for a, b in self._runs(t, lab == 0):
+        for a, b in runs(t, lab == 0):
             cuts = [(a, b)]
             for x, y in limited:
                 cuts = [(p, q) for (p0, q0) in cuts
@@ -207,10 +211,10 @@ def candidates(self: "Homotopy", read: Reading, max_candidates: int = 24) -> tup
             # Ready: the ramps not read as singular are short.
             rest = sum(b - a for u, subset in sing for a, b in ramps[u]
                        if (a, b) not in subset)
-            if rest > (READY_EARLY if self.early_candidates else READY_RAMPS) * duration:
+            if rest > (READY_EARLY if solver.settings.early_candidates else READY_RAMPS) * duration:
                 continue
-            if rest > READY_RAMPS * duration and getattr(self, "diagnostics", None) is not None:
-                self.diagnostics.fired("R91")      # ready only by its threshold
+            if rest > READY_RAMPS * duration and solver.diagnostics is not None:
+                solver.diagnostics.fired("R91")      # ready only by its threshold
             items = sorted(list(limits) + [("singular", u, a, b) for u, subset in sing
                                            for a, b in subset], key=lambda it: it[2])
             out.append(items)
@@ -220,7 +224,7 @@ def candidates(self: "Homotopy", read: Reading, max_candidates: int = 24) -> tup
 
 
 def structure(
-    self: "Homotopy", items: Sequence[tuple[str, int | sp.Symbol, float, float]], read: Reading,
+    items: Sequence[tuple[str, int | sp.Symbol, float, float]], read: Reading,
 ) -> tuple[list[tuple[float, Event]], list[tuple[int | None, int | None]]] | None:
     """``(arcs, values)`` for MultiArcShooting from candidate items, or None.
 
@@ -266,7 +270,7 @@ def structure(
         lab = read.labels[u]
         segs = []                      # (start, end, label) of free labeled stretches
         for value in (1, -1):
-            for a, b in self._runs(t, free & (lab == value)):
+            for a, b in runs(t, free & (lab == value)):
                 segs.append((a, b, value))
         segs.sort()
         held[u] = segs

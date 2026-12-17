@@ -1,30 +1,153 @@
 """Evaluating and solving a structure."""
 
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import is_dataclass
-from typing import (
-    TYPE_CHECKING,
-    Literal,
-    NoReturn,
-    overload,
-)
+from typing import TYPE_CHECKING, NoReturn
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.arcs.evaluations import check_deadline
-from auto_optimal_control.arcs.event_evaluation import evaluate_events
+from auto_optimal_control.arcs.event_evaluation import EventEvaluation
 from auto_optimal_control.arcs.minpack import solve_root
-from auto_optimal_control.arcs.records import M, MemoKey, RootBudget, Segment, ShootingError, ShootingSolution
+from auto_optimal_control.arcs.records import (
+    Columns,
+    Evaluation,
+    Linearization,
+    M,
+    MemoKey,
+    RootBudget,
+    Segment,
+    SegmentStart,
+    ShootingError,
+    ShootingSolution,
+)
 from auto_optimal_control.arcs.sequence_evaluation import evaluate_in_sequence
 
 if TYPE_CHECKING:
     from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 
 
+def evaluate(shoot: "MultiArcShooting", v: ArrayLike, *, record: bool = False) -> Evaluation:
+    """One evaluation of the residual, with the arcs it integrates.
+
+    Parameters
+    ----------
+    shoot : MultiArcShooting
+        The shooting problem.
+    v : ArrayLike
+        The unknowns.
+    record : bool, default False
+        Integrate the running cost too.
+
+    Returns
+    -------
+    Evaluation
+        The residual and the segments.
+    """
+    check_deadline()
+    v = np.asarray(v, dtype=float)
+    if shoot.structure.in_sequence:
+        return evaluate_in_sequence(shoot, v, None, record)[0]
+    out, _ = EventEvaluation(shoot, v, None, record).run()
+    if not record:
+        # The checks sample the extremal at the iterate Newton stopped at, whose
+        # residual was the last evaluated: they reuse its segments.
+        shoot.last_evaluation = (shoot.memo_key(v), out)
+    return out
+
+
+def linearize(
+    shoot: "MultiArcShooting", v: ArrayLike, *, start_states: Sequence[int] = (), with_params: bool = False,
+) -> Linearization:
+    """An evaluation with its exact Jacobian, and further columns after the unknowns'.
+
+    Parameters
+    ----------
+    shoot : MultiArcShooting
+        The shooting problem.
+    v : ArrayLike
+        The unknowns.
+    start_states : Sequence[int], default ()
+        Fixed initial states to differentiate in too (the STM has them: no integration).
+    with_params : bool, default False
+        Differentiate in the parameters too (``dz/dp`` on every segment, Lemmas RP and PS).
+
+    Returns
+    -------
+    Linearization
+        The evaluation, the Jacobian and the derivatives each segment starts from.
+    """
+    check_deadline()
+    v = np.asarray(v, dtype=float)
+    columns = Columns(shoot.n_unknowns, tuple(start_states), shoot.kernels.N_PARAMS if with_params else 0)
+    starts: list[SegmentStart] = []
+    if shoot.structure.in_sequence:
+        evaluation, jac = evaluate_in_sequence(shoot, v, columns)
+    else:
+        walk = EventEvaluation(shoot, v, columns)
+        evaluation, jac = walk.run()
+        starts = walk.starts
+    assert jac is not None, "evaluated with columns"
+    return Linearization(evaluation, jac, starts)
+
+
+def recent_segments(shoot: "MultiArcShooting", v: NDArray[np.float64]) -> list[Segment]:
+    """The segments of an evaluation at ``v``: the last one's when that was at ``v``.
+
+    Parameters
+    ----------
+    shoot : MultiArcShooting
+        The shooting problem.
+    v : NDArray[np.float64]
+        The unknowns.
+
+    Returns
+    -------
+    list[Segment]
+        The segments.
+    """
+    last = shoot.last_evaluation
+    if last is not None and not shoot.structure.in_sequence and last[0] == shoot.memo_key(v):
+        return last[1].segments
+    return evaluate(shoot, v).segments
+
+
+def with_nodes(
+    shoot: "MultiArcShooting", v: NDArray[np.float64], z_nodes: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """``v`` (from :meth:`pack_arcs`, or with nodes already) with the node unknowns set.
+
+    Parameters
+    ----------
+    shoot : MultiArcShooting
+        The shooting problem.
+    v : NDArray[np.float64]
+        The unknowns.
+    z_nodes : NDArray[np.float64] | None, default None
+        The nodes' states and costates ``(n_nodes, 2 n)``, in time order; by default each
+        node takes the value a forward sweep from ``v`` reaches there.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        The unknowns.
+    """
+    at = shoot.layout
+    full = np.concatenate([np.asarray(v, dtype=float).reshape(-1)[:at.n_arcs_end], np.zeros(at.n_nodes * at.n_node)])
+    if not at.n_nodes:
+        return full
+    if z_nodes is None:
+        sweep = EventEvaluation(shoot, full, None, sweep=True)
+        sweep.run()
+        z_nodes = np.array(sweep.reached)
+    full[at.n_arcs_end:] = np.asarray(z_nodes, dtype=float).reshape(-1)
+    return full
+
+
 def parameter_jacobian(
-    self: "MultiArcShooting", v: ArrayLike,
+    shoot: "MultiArcShooting", v: ArrayLike,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """``(R(v), dR/dv, dR/dp)``, both derivatives exact.
 
@@ -35,6 +158,8 @@ def parameter_jacobian(
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : ArrayLike
         The unknowns.
 
@@ -48,59 +173,18 @@ def parameter_jacobian(
     ShootingError
         For what it does not cover: singular arcs, switches, held bang-bang controls, and riding past an edge.
     """
-    saved = self.param_columns
-    self.param_columns = True
-    try:
-        res, jac, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
-    finally:
-        self.param_columns = saved
-        self._param_offset = None
-    po = self.n_unknowns + len(self.start_columns)
-    return res, jac[:, :self.n_unknowns], jac[:, po:]
+    at = shoot.linearize(v, with_params=True)
+    n = shoot.n_unknowns
+    return at.residual, at.jacobian[:, :n], at.jacobian[:, n:]
 
 
-@overload
-def evaluate(
-    self: "MultiArcShooting", v: NDArray[np.float64], jac: Literal[True], record: bool = False,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], list[Segment]]: ...
-@overload
-def evaluate(
-    self: "MultiArcShooting", v: NDArray[np.float64], jac: Literal[False], record: bool = False,
-) -> tuple[NDArray[np.float64], None, list[Segment]]: ...
-@overload
-def evaluate(
-    self: "MultiArcShooting", v: NDArray[np.float64], jac: bool, record: bool = False,
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]: ...
-def evaluate(
-    self: "MultiArcShooting", v: NDArray[np.float64], jac: bool, record: bool = False,
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]:
-    """``(R(v), dR/dv when jac else None, the segments)`` of one evaluation.
-
-    Parameters
-    ----------
-    v : NDArray[np.float64]
-        The unknowns.
-    jac : bool
-        Compute the Jacobian.
-    record : bool, default False
-        Keep the segments' trajectories.
-
-    Returns
-    -------
-    tuple[NDArray[np.float64], NDArray[np.float64] | None, list[Segment]]
-        The residual, the Jacobian and the segments.
-    """
-    check_deadline()
-    if not self._legacy:
-        return evaluate_events(self, v, jac, record)
-    return evaluate_in_sequence(self, v, jac, record)
-
-
-def residual(self: "MultiArcShooting", v: ArrayLike) -> NDArray[np.float64]:
+def residual(shoot: "MultiArcShooting", v: ArrayLike) -> NDArray[np.float64]:
     """The residual ``R(v)``.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : ArrayLike
         The unknowns.
 
@@ -109,14 +193,16 @@ def residual(self: "MultiArcShooting", v: ArrayLike) -> NDArray[np.float64]:
     NDArray[np.float64]
         The residual.
     """
-    return self._evaluate(np.asarray(v, dtype=float), jac=False)[0]
+    return shoot.evaluate(v).residual
 
 
-def residual_jacobian(self: "MultiArcShooting", v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+def residual_jacobian(shoot: "MultiArcShooting", v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """The residual and its exact Jacobian; ``observer`` sees each evaluation.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : ArrayLike
         The unknowns.
 
@@ -125,19 +211,21 @@ def residual_jacobian(self: "MultiArcShooting", v: ArrayLike) -> tuple[NDArray[n
     tuple[NDArray[np.float64], NDArray[np.float64]]
         The residual and its Jacobian.
     """
-    res, jac, _ = self._evaluate(np.asarray(v, dtype=float), jac=True)
-    if self.observer is not None:
-        self.observer(np.asarray(v, dtype=float), res)
-    return res, jac
+    at = shoot.linearize(v)
+    if shoot.observer is not None:
+        shoot.observer(np.asarray(v, dtype=float), at.residual)
+    return at.residual, at.jacobian
 
 
 def guess_multipliers(
-    self: "MultiArcShooting", lam0: ArrayLike, tf: float | None = None, x0_free: ArrayLike | None = None,
+    shoot: "MultiArcShooting", lam0: ArrayLike, tf: float | None = None, x0_free: ArrayLike | None = None,
 ) -> NoReturn:
     """Not available with arcs: :meth:`from_penalty` and :meth:`from_smoothed` give starting points.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     lam0 : ArrayLike
         Initial costates.
     tf : float | None, default None
@@ -155,7 +243,7 @@ def guess_multipliers(
 
 
 def solve_damped(
-    self: "MultiArcShooting", guess: NDArray[np.float64], tol: float = 1e-10, max_steps: int = 80,
+    shoot: "MultiArcShooting", guess: NDArray[np.float64], tol: float = 1e-10, max_steps: int = 80,
     max_seconds: float = np.inf,
 ) -> ShootingSolution:
     """Levenberg-Marquardt with the exact Jacobian and scaled columns: for node problems.
@@ -167,6 +255,8 @@ def solve_damped(
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     guess : NDArray[np.float64]
         The starting point.
     tol : float, default 1e-10
@@ -185,7 +275,7 @@ def solve_damped(
     failures = (ShootingError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
     damping, steps = 1e-6, 0
     try:
-        res, jac = self.residual_jacobian(v)
+        res, jac = shoot.residual_jacobian(v)
         err = float(np.linalg.norm(res))
     except failures:
         # no step is taken: the guess is returned, failed
@@ -204,13 +294,13 @@ def solve_damped(
         dv = np.zeros(len(v))
         try:
             dv = np.linalg.lstsq(a, -res, rcond=1e-8)[0] / scale
-            r_t = self.residual(v + dv)
+            r_t = shoot.residual(v + dv)
             trial = float(np.linalg.norm(r_t))
         except failures:
             trial = float("inf")
         if np.isfinite(trial) and trial < 0.5 * err:
             v = v + dv
-            res, jac = self.residual_jacobian(v)
+            res, jac = shoot.residual_jacobian(v)
             err = float(np.linalg.norm(res))
             continue
         moved = False
@@ -218,7 +308,7 @@ def solve_damped(
             aug = np.vstack([a, np.sqrt(damping) * np.eye(a.shape[1])])
             dv = np.linalg.lstsq(aug, np.concatenate([-res, np.zeros(a.shape[1])]), rcond=None)[0] / scale
             try:
-                r_t = self.residual(v + dv)
+                r_t = shoot.residual(v + dv)
                 trial = float(np.linalg.norm(r_t))
             except failures:
                 damping *= 10
@@ -230,22 +320,22 @@ def solve_damped(
             damping *= 10
         if not moved:
             break
-        res, jac = self.residual_jacobian(v)
+        res, jac = shoot.residual_jacobian(v)
         err = float(np.linalg.norm(res))
-    x0, lam0, nu, tf = self.unpack(v)
+    x0, lam0, nu, tf = shoot.unpack(v)
     violation = 0.0
     if err < tol:
         try:
-            violation = self._max_violation(v)
+            violation = shoot.max_violation(v)
         except failures:
             err = violation = float("inf")
-    return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
+    return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=shoot.t0, tf=tf,
                             residual_norm=err, success=err < tol, nfev=steps, result=None,
                             max_violation=violation)
 
 
 def solve_structure_rows(
-    self: "MultiArcShooting",
+    shoot: "MultiArcShooting",
     guess: ArrayLike,
     method: str | None = None,
     tol: float = 1e-10,
@@ -262,6 +352,8 @@ def solve_structure_rows(
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     guess : ArrayLike
         The starting point.
     method : str | None, default None
@@ -277,19 +369,19 @@ def solve_structure_rows(
         The result.
     """
     if method is None:
-        method = "lm" if self.kernels.N_SWITCHING else "hybr"
-    sol = solve_root(self, guess, method=method, tol=tol, budget=budget)
+        method = "lm" if shoot.kernels.N_SWITCHING else "hybr"
+    sol = solve_root(shoot, guess, method=method, tol=tol, budget=budget)
     if sol.success or not np.isfinite(sol.residual_norm) or sol.residual_norm > 1e-3:
         return sol
     v, best, steps = sol.v, sol.residual_norm, 0
     for step in range(1, 21):
         steps = step
         try:
-            res, jac = self.residual_jacobian(v)
+            res, jac = shoot.residual_jacobian(v)
             w = v - np.linalg.lstsq(jac, res, rcond=None)[0]
-            err = float(np.linalg.norm(self.residual(w)))
+            err = float(np.linalg.norm(shoot.residual(w)))
         except (ShootingError, RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
-            self._failed(exc)
+            shoot.count_failure(exc)
             break
         if not err < best:
             break
@@ -298,24 +390,26 @@ def solve_structure_rows(
             break
     if best >= sol.residual_norm:
         return sol
-    x0, lam0, nu, tf = self.unpack(v)
+    x0, lam0, nu, tf = shoot.unpack(v)
     violation = 0.0
     if best < tol:
         try:
-            violation = self._max_violation(v)
+            violation = shoot.max_violation(v)
         except (ShootingError, RuntimeError, ValueError):
             best = violation = float("inf")
-    return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=self.t0, tf=tf,
+    return ShootingSolution(v=v, x0=x0, lam0=lam0.copy(), nu=nu.copy(), t0=shoot.t0, tf=tf,
                             residual_norm=best, success=best < tol,
                             nfev=sol.nfev + 2 * steps, result=sol.result,
                             max_violation=violation)
 
 
-def cost(self: "MultiArcShooting", v: NDArray[np.float64]) -> float:
+def cost(shoot: "MultiArcShooting", v: NDArray[np.float64]) -> float:
     """The running cost integrated over every arc.
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
 
@@ -326,18 +420,19 @@ def cost(self: "MultiArcShooting", v: NDArray[np.float64]) -> float:
     """
     from auto_optimal_control.kernels.sampled import running_cost
 
-    _, _, segs = self._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
-    return running_cost(r for *_, r in segs)
+    return running_cost(s.flow for s in shoot.evaluate(v, record=True).segments)
 
 
 def memo_key(
-    self: "MultiArcShooting", v: NDArray[np.float64], *extra: Hashable,
+    shoot: "MultiArcShooting", v: NDArray[np.float64], *extra: Hashable,
 ) -> MemoKey:
     """What an evaluation at ``v`` depends on: ``v``, the parameters, the
     instance's scalar settings and the class switches (``*_default``).
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     v : NDArray[np.float64]
         The unknowns.
     *extra : Hashable
@@ -348,16 +443,16 @@ def memo_key(
     MemoKey
         The key.
     """
-    own = tuple(sorted((k, val) for k, val in vars(self).items()
+    own = tuple(sorted((k, val) for k, val in vars(shoot).items()
                        if not k.startswith("_memo") and isinstance(val, (bool, int, float, str))))
-    switches = tuple(sorted((k, val) for k, val in vars(type(self)).items()
+    switches = tuple(sorted((k, val) for k, val in vars(type(shoot)).items()
                             if k.endswith("_default")))
-    return (np.asarray(v, dtype=float).tobytes(), np.asarray(self.params, dtype=float).tobytes(), own, switches,
+    return (np.asarray(v, dtype=float).tobytes(), np.asarray(shoot.params, dtype=float).tobytes(), own, switches,
             *extra)
 
 
 def memoized(
-    self: "MultiArcShooting",
+    shoot: "MultiArcShooting",
     name: str,
     key: MemoKey,
     compute: Callable[[], M],
@@ -368,10 +463,12 @@ def memoized(
 
     Parameters
     ----------
+    shoot : MultiArcShooting
+        The shooting problem.
     name : str
         What is computed.
     key : MemoKey
-        What it depends on (:meth:`_memo_key`).
+        What it depends on (:meth:`memo_key`).
     compute : Callable[[], M]
         Computes it.
     size : int, default 4
@@ -382,7 +479,7 @@ def memoized(
     M
         The value.
     """
-    store: dict[MemoKey, M] = self.__dict__.setdefault("_memo_" + name, {})
+    store: dict[MemoKey, M] = shoot.__dict__.setdefault("_memo_" + name, {})
     if key in store:
         return store[key]
     out = compute()

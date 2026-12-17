@@ -1,26 +1,42 @@
 """Stand-ins for a shooting and its structure: what the route's rules read, without a solve."""
 
+import types
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from auto_optimal_control.homotopy import Homotopy
-from auto_optimal_control.route.diagnostics import Diagnostics
-from auto_optimal_control.shooting import ArcTrajectory, MultiArcShooting, ShootingSolution
+from auto_optimal_control.arcs.layout import arc_layout
+from auto_optimal_control.arcs.structure import NO_ARCS, ArcStructure
+from auto_optimal_control.route import arc_values
+from auto_optimal_control.route.log import Log
+from auto_optimal_control.route.pipeline import default_pipelines
+from auto_optimal_control.route.settings import Settings
+from auto_optimal_control.route.solve import Solve
+from auto_optimal_control.shooting import ArcTrajectory, MultiArcShooting, ShootingSolution, Tolerances
 
 if TYPE_CHECKING:
-    pass
+    from auto_optimal_control.route.family import ProblemFamily
 
 #: An unknowns vector for methods whose stubs never read it.
 UNKNOWNS = np.zeros(0)
 
 
-def bare_shooting() -> MultiArcShooting:
-    """A multi-arc shooting with nothing built: the stubs around it answer for it."""
-    return MultiArcShooting.__new__(MultiArcShooting)
+def structure_of(arcs: Sequence[tuple[str, int, int]], events: Sequence[tuple[str, int]]) -> ArcStructure:
+    """The structure with these arcs and events, none of them at an end of the motion."""
+    return ArcStructure(list(arcs), [()] * len(arcs), list(events), set(), set(), in_sequence=False, nested=False,
+                        frozen={})
+
+
+def bare_shooting(structure: ArcStructure = NO_ARCS) -> MultiArcShooting:
+    """A multi-arc shooting with nothing built but its structure: the stubs around it answer for it."""
+    shoot = MultiArcShooting.__new__(MultiArcShooting)
+    shoot.t0 = 0.0
+    shoot.layout = arc_layout(structure, n_base=0, n_states=1)
+    return shoot
 
 
 def solution(success: bool, residual_norm: float) -> ShootingSolution:
@@ -42,25 +58,29 @@ def sampled(
                          singular=np.full(n, -1), held=np.zeros((n, 0), int), junctions=np.zeros(0))
 
 
+def stub_solver(
+    names: Sequence[str] = (), orders: Sequence[int] = (), kernels: object = None, **settings: bool | float | None,
+) -> Solve:
+    """A solve of a problem that only has limits (their names and orders), or the stand-in
+    ``kernels``: nothing is derived or compiled. ``settings`` are changes to the defaults."""
+    n = max(len(names), len(orders))
+    kr = kernels or types.SimpleNamespace(
+        CONSTRAINT_NAMES=tuple(names) or tuple(f"g{c}" for c in range(n)), CONSTRAINT_ORDERS=tuple(orders) or (1,) * n)
+    family = cast("ProblemFamily", types.SimpleNamespace(kr=kr, nc=n, exact_kernels=kr, exact_params=np.asarray))
+    return Solve(family=family, settings=replace(Settings(), **settings), options=Tolerances(rtol=1e-12, atol=1e-12),
+                 params=np.zeros(0), pipelines=default_pipelines(), log=Log(False))
+
+
 def stub_structure(
     monkeypatch: pytest.MonkeyPatch, arcs: Sequence[tuple[str, int]],
     values: Sequence[Sequence[float | NDArray[np.float64] | None]],
     orders: Sequence[int],
     duration: float = 2.0,
-) -> "tuple[Homotopy, MultiArcShooting]":
-    """A Homotopy and a stand-in multi-arc shooting whose structure is ``(arcs, values)``."""
-    import types
-
-    import numpy as np
-
-    from auto_optimal_control.homotopy import MultiArcShooting
-
-    h = Homotopy.__new__(Homotopy)
-    monkeypatch.setattr(h, "kr", types.SimpleNamespace(CONSTRAINT_ORDERS=np.asarray(orders)), raising=False)
-    h.diagnostics = Diagnostics()
-    monkeypatch.setattr(h, "_arcs_of", lambda shoot, v: (list(arcs), list(values)))
-    shoot = MultiArcShooting.__new__(MultiArcShooting)
-    shoot.t0 = 0.0
+    names: Sequence[str] = (),
+) -> tuple[Solve, MultiArcShooting]:
+    """A solve and a stand-in multi-arc shooting whose structure is ``(arcs, values)``."""
+    monkeypatch.setattr(arc_values, "arcs_of", lambda shoot, v: (list(arcs), list(values)))
+    shoot = bare_shooting()
     monkeypatch.setattr(shoot, "unpack", lambda v: (None, None, None, duration))
     shoot.in_order = lambda v, tol=0.0: True
-    return h, shoot
+    return stub_solver(names, orders), shoot

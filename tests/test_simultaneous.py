@@ -60,7 +60,7 @@ def test_run_time_sets_reach_as_many_limits_as_controls() -> None:
 
 def test_set_control_rides_both_limits(arm: Homotopy) -> None:
     """At the set's control both torques are stationary: g1' = g2' = 0."""
-    k = arm.kr
+    k = arm.family.kr
     pmp = k.system
     sid = k.boundary_set(["tau1_max", "tau2_max"])
     assert k.arc_constraints(sid) == (0, 2)
@@ -84,7 +84,7 @@ def test_set_control_rides_both_limits(arm: Homotopy) -> None:
 
 def test_structure_entries_are_checked(arm: Homotopy) -> None:
     """A structure that enters or leaves a limit out of turn is refused."""
-    k = arm.kr
+    k = arm.family.kr
     p = np.concatenate([P, [17.0, 6.5], np.zeros(4), np.zeros(4)])   # + rho, offsets
     with pytest.raises(ValueError, match="entered twice"):
         MultiArcShooting(k, p, [("enter", "tau1_max"), ("enter", "tau1_max")])

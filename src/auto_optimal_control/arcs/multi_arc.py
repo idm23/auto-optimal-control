@@ -1,33 +1,24 @@
 """Shooting over a fixed sequence of arcs."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar
+from itertools import pairwise
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.arcs import (
-    checks,
-    evaluations,
-    guesses,
-    junctions,
-    layout,
-    minpack,
-    newton,
-    segments,
-    solves,
-    unknowns,
-)
+from auto_optimal_control.arcs import checks, edges, evaluations, guesses, minpack, newton, solves, unknowns
+from auto_optimal_control.arcs.layout import arc_layout
 from auto_optimal_control.arcs.records import (
     ArcEntry,
+    Evaluation,
     Integrator,
     MemoKey,
     Observer,
-    Segment,
-    SegmentStart,
     SwitchOptions,
+    UnpackedArc,
 )
-from auto_optimal_control.arcs.structure import read_structure
+from auto_optimal_control.arcs.structure import ArcStructure, read_structure
 from auto_optimal_control.arcs.unknowns import chains_of, unknown_layout
 
 if TYPE_CHECKING:
@@ -131,8 +122,6 @@ class MultiArcShooting:
     so the smoothed ``v`` is a starting point for the bang-bang one.
     """
 
-    _SIZES: ClassVar[dict[str, int]] = {"touch": 2, "singular": 2, "singular_joined": 1, "switch": 1}
-
     #: Junction rows of order-1 arcs from the limit's rate (Lemma J): ``dg/dt = 0``
     #: under the arriving control at an entry and the departing control at an exit.
     rate_junctions_default = True
@@ -174,13 +163,14 @@ class MultiArcShooting:
     natural_monotonicity = False
     observer: Observer | None = None
 
-    # What an evaluation leaves behind for the checks, the route's tangents and its margins.
-    limit_rows: list[tuple[int, int]]
-    tie_rows: list[tuple[str, str]]
-    segment_starts: list[SegmentStart]
-    _last_segments: tuple[MemoKey, list[Segment]]
+    #: Rule R60 (Lemma T''): boundary arcs whose limits all bound one chain state each
+    #: are integrated in closed form (needs the closed-form free arcs, R23).
+    pinned_riding = False
+    #: The last evaluation without a Jacobian, and what it depended on.
+    last_evaluation: tuple[MemoKey, Evaluation] | None = None
 
-    # The shared functions, as methods (as in SingleShooting).
+    # The methods, by topic: each module's functions take the shooting problem first.
+    # (Those shared with SingleShooting:)
     pack = unknowns.pack
     unpack = unknowns.unpack
     with_params = unknowns.with_params
@@ -188,12 +178,36 @@ class MultiArcShooting:
     solve_newton = newton.solve_newton
     solve_line_newton = newton.solve_line_newton
     multistart = minpack.multistart
-    _failed = evaluations.count_failure
-    _safe = evaluations.safe_evaluation
-    _try = evaluations.try_evaluation
+    count_failure = evaluations.count_failure
+    safe_evaluation = evaluations.safe_evaluation
+    try_evaluation = evaluations.try_evaluation
     safe_residual = evaluations.safe_residual
     chord_result = evaluations.chord_result
     failed_start = evaluations.failed_start
+    # The system and its solves.
+    evaluate = solves.evaluate
+    linearize = solves.linearize
+    recent_segments = solves.recent_segments
+    residual = solves.residual
+    residual_jacobian = solves.residual_jacobian
+    __call__ = solves.residual_jacobian
+    parameter_jacobian = solves.parameter_jacobian
+    solve = solves.solve_structure_rows
+    solve_damped = solves.solve_damped
+    # Starting points.
+    from_penalty = classmethod(guesses.from_penalty)
+    from_smoothed = classmethod(guesses.from_smoothed)
+    guess_multipliers = solves.guess_multipliers
+    with_nodes = solves.with_nodes
+    pull_in_exits = edges.pull_in_exits
+    # Results and checks.
+    cost = solves.cost
+    memo_key = solves.memo_key
+    memoized = solves.memoized
+    trajectory = checks.trajectory
+    constraint_violation = checks.constraint_violation
+    max_violation = checks.max_violation
+    diagnostics = checks.diagnostics
 
     def __init__(
         self,
@@ -215,14 +229,11 @@ class MultiArcShooting:
         self.failures: dict[str, int] = {}     # failed evaluations by class (ShootingError.failure)
         u = unknown_layout(kernels, params, x0)
         self.params, self.t0, self.fixed_tf, self.x0 = u.params, u.t0, u.fixed_tf, u.x0
-        self._x0_given, self.free_states, self.n_free = u.x0_given, u.free_states, len(u.free_states)
-        self.n_unknowns = u.n_unknowns
-        self._rows, self._zcols, self._transversality = u.rows, u.zcols, u.transversality
+        self.x0_given, self.free_states, self.n_free = u.x0_given, u.free_states, len(u.free_states)
+        self.residual_rows = u.rows
         if order1_touches is None:
             order1_touches = MultiArcShooting.order1_touches_default
         self.nodes = int(nodes)
-        if self.nodes < 1:
-            raise ValueError("nodes must be at least 1")
         if junctions not in ("auto", "hamiltonian"):
             raise ValueError("junctions must be 'auto' or 'hamiltonian'")
         self.junctions = junctions
@@ -232,37 +243,18 @@ class MultiArcShooting:
         #: continuity elsewhere) or "rate" (rate rows at every order-1 junction).
         self.junction_rows = MultiArcShooting.junction_rows_default
         self.order2_rows = MultiArcShooting.order2_rows_default
-        self._find_edges = False
         self.past_edge = MultiArcShooting.past_edge_default
         self.backward_segments = MultiArcShooting.backward_default
         self.backward_fallback = MultiArcShooting.backward_fallback_default
         self.held_events = MultiArcShooting.held_events_default
         self.closed_free = MultiArcShooting.closed_free_default
-        self._chains = chains_of(kernels) if self.closed_free else None
+        self.chains = chains_of(kernels) if self.closed_free else None
         self.entries = tuple(arcs)
-        st = read_structure(kernels, arcs, open_end=open_end, order1_touches=order1_touches)
-        self.arcs, self.held_sides, self.events = st.arcs, st.held_sides, st.events
-        self._started, self._open = st.started, st.open
-        self._legacy, self._nested, self.frozen = st.in_sequence, st.nested, st.frozen
-        self.n_base = self.n_unknowns
-        self._arc_slices = []
-        off = self.n_base
-        for i, (kind, _c, q) in enumerate(self.arcs):
-            if kind == "boundary" and i in self._started:
-                size = 0 if i in self._open else 1   # only the exit, if it has one
-            else:
-                size = (1 if i in self._open else 2) + q if kind == "boundary" else self._SIZES[kind]
-            self._arc_slices.append(slice(off, off + size))
-            off += size
-        self.n_arcs_end = off
-        if self.nodes > 1 and self._legacy:
-            raise ValueError("nodes > 1 needs a structure of enter, exit and touch entries")
-        # Multiple shooting: each stretch between events is cut into `nodes` pieces at
-        # fixed fractions of it, so a node moves with the events and cannot cross one.
-        self.n_nodes = (self.nodes - 1) * (len(self.events) + 1)
-        off += self.n_nodes * 2 * kernels.N_STATES
-        self.n_unknowns = off
-        self._filling: list[NDArray[np.float64]] | None = None  # a list while with_nodes reads a forward sweep
+        #: Where each arc's unknowns are, after the base unknowns, and the nodes' after them.
+        self.layout = arc_layout(
+            read_structure(kernels, arcs, open_end=open_end, order1_touches=order1_touches),
+            u.n_unknowns, kernels.N_STATES, self.nodes)
+        self.n_base, self.n_unknowns = u.n_unknowns, self.layout.n_unknowns
         self.options = Integrator(rtol=rtol, atol=atol, method=method)
         self.switches = SwitchOptions()      # the arcs are given: the kernels' defaults
         self.max_nfev = int(max_nfev)
@@ -277,17 +269,8 @@ class MultiArcShooting:
         #: into :attr:`events`. Two limits that hand over at one instant (one leaves
         #: where the other enters) share their junction; the tied event's own row
         #: (rate, multiplier or H continuity) gives way to ``t_next - t = tie_gap * T``.
-        self.tied = set()
+        self.tied: set[int] = set()
         self.tie_gap = 1e-12
-        #: Fixed initial states whose derivative the Jacobian also carries, as extra
-        #: columns after the unknowns' (the STM has them: no integration). Empty for
-        #: a solve, whose Jacobian is square.
-        self.start_columns: tuple[int, ...] = ()
-        #: The parameters' columns in the Jacobian (MultiArcShooting.parameter_jacobian):
-        #: dz/dp carried after the unknowns' and the start's columns, from index
-        #: ``_param_offset``; off for a solve.
-        self.param_columns = False
-        self._param_offset: int | None = None
 
     def __repr__(self) -> str:
         k = self.kernels
@@ -302,67 +285,87 @@ class MultiArcShooting:
         return (f"<MultiArcShooting {k.module.__name__}: [{arcs}], "
                 f"{self.n_unknowns} unknowns, params={self.params.tolist()}>")
 
-    # -- unknowns -----------------------------------------------------------
+    # -- the structure ------------------------------------------------------
 
-    pack_arcs = layout.pack_arcs
-    with_nodes = layout.with_nodes
-    nodes_of = layout.nodes_of
-    unpack_arcs = layout.unpack_arcs
+    @property
+    def structure(self) -> ArcStructure:
+        """The arcs and their events."""
+        return self.layout.structure
 
-    # -- the system ---------------------------------------------------------
+    @property
+    def arcs(self) -> list[tuple[str, int, int]]:
+        """Per arc, its kind, its limit or switching function, and the limit's order."""
+        return self.layout.structure.arcs
 
-    _free_arc = segments.free_arc
-    _free_hamiltonian = junctions.free_hamiltonian
+    @property
+    def events(self) -> list[tuple[str, int]]:
+        """The junctions in time order, each ``(kind, arc index)``."""
+        return self.layout.structure.events
 
-    #: Rule R60 (Lemma T''): boundary arcs whose limits all bound one chain state each
-    #: are integrated in closed form (needs the closed-form free arcs, R23).
-    pinned_riding = False
-    _pins_of = segments.pins_of
-    _segment = segments.propagate_segment
-    event_times = layout.event_times
-    in_order = layout.in_order
-    _arc_id = layout.arc_id
-    _riding_edge = layout.riding_edge
-    pull_in_exits = layout.pull_in_exits
-    _rate_row_here = junctions.rate_row_here
-    _multiplier_row_here = junctions.multiplier_row_here
+    def pack_arcs(self, base: ArrayLike, arc_values: Sequence[ArrayLike]) -> NDArray[np.float64]:
+        """``v`` (without nodes) from the base unknowns and each arc's values (:meth:`.ArcLayout.pack_arcs`).
 
-    #: ``df/du`` at the parameters (None where it is not constant), set on first use.
-    _G: NDArray[np.float64] | None
+        Parameters
+        ----------
+        base : ArrayLike
+            The unknowns without arcs.
+        arc_values : Sequence[ArrayLike]
+            The values of each arc, in the structure's order.
 
-    _control_matrix = junctions.control_matrix
-    _regular_junction = junctions.regular_junction
-    _rate_of = junctions.rate_of
-    _multiplier_of = junctions.multiplier_of
-    _rate_p = junctions.rate_p
-    _multiplier_p = junctions.multiplier_p
-    _hamiltonian_p = junctions.hamiltonian_p
-    parameter_jacobian = solves.parameter_jacobian
-    _set_hamiltonian = junctions.set_hamiltonian
-    _evaluate = solves.evaluate
-    residual = solves.residual
-    residual_jacobian = solves.residual_jacobian
-    __call__ = solves.residual_jacobian
-    guess_multipliers = solves.guess_multipliers
-    solve_damped = solves.solve_damped
-    solve = solves.solve_structure_rows
+        Returns
+        -------
+        NDArray[np.float64]
+            The unknowns.
+        """
+        return self.layout.pack_arcs(base, arc_values)
 
-    # -- results ------------------------------------------------------------
+    def unpack_arcs(self, v: ArrayLike) -> list[UnpackedArc]:
+        """Each arc's values in ``v`` (:meth:`.ArcLayout.unpack_arcs`).
 
-    cost = solves.cost
-    memo_key = solves.memo_key
-    memoized = solves.memoized
-    trajectory = checks.trajectory
-    _sampled = checks.sampled
-    _trajectory = checks.sample_trajectory
-    constraint_violation = checks.constraint_violation
-    _max_violation = checks.max_violation
-    _bound_violation = checks.bound_violation
-    _singular_bound_violation = checks.singular_bound_violation
-    _violations = checks.violations
-    diagnostics = checks.diagnostics
+        Parameters
+        ----------
+        v : ArrayLike
+            The unknowns.
 
-    # -- starting points ----------------------------------------------------
+        Returns
+        -------
+        list[UnpackedArc]
+            The values, in the structure's order.
+        """
+        return self.layout.unpack_arcs(v, self.t0)
 
-    from_penalty = classmethod(guesses.from_penalty)
-    from_smoothed = classmethod(guesses.from_smoothed)
+    def event_times(self, v: NDArray[np.float64]) -> list[float]:
+        """The junction times in ``v``, in the order of :attr:`events`.
+
+        Parameters
+        ----------
+        v : NDArray[np.float64]
+            The unknowns.
+
+        Returns
+        -------
+        list[float]
+            The times.
+        """
+        return self.layout.event_times(v)
+
+    def in_order(self, v: NDArray[np.float64], tol: float = 0.0) -> bool:
+        """Whether ``v``'s junctions come in the order of the structure (with
+        :attr:`backward_segments` the residual is defined either way), up to ``tol``
+        of ``T``: junctions closer than that are coincident, in either order.
+
+        Parameters
+        ----------
+        v : NDArray[np.float64]
+            The unknowns.
+        tol : float, default 0.0
+            How far, as a part of the duration, two junctions may cross.
+
+        Returns
+        -------
+        bool
+            Whether they do.
+        """
+        tf = self.unpack(v)[3]
+        slack = tol * (tf - self.t0)
+        return all(b >= a - slack for a, b in pairwise([self.t0, *self.event_times(v), tf]))

@@ -9,14 +9,15 @@ from numpy.typing import NDArray
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import ArcValues
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values, rises
 from auto_optimal_control.route.results import Structure
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Limits, Solver
 
 
 def split_rising_order2(
-    self: "Homotopy",
+    solver: "Solver",
     arcs: Sequence[tuple[str, int]],
     values: Sequence[ArcValues],
     i: int,
@@ -42,6 +43,8 @@ def split_rising_order2(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     arcs : Sequence[tuple[str, int]]
         The structure's arcs.
     values : Sequence[ArcValues]
@@ -76,9 +79,9 @@ def split_rising_order2(
     """
     a_, b_, pi = values[i]
     a, b = float(a_), float(b_)
-    self.diagnostics.fired("R36")
-    self._detail(f"    {self.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
-                 f"[{t_lo:.5f}, {t_hi:.5f}] (Lemma H2): split the order-2 arc")
+    solver.diagnostics.fired("R36")
+    solver.log.detail(f"    {solver.family.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
+                      f"[{t_lo:.5f}, {t_hi:.5f}] (Lemma H2): split the order-2 arc")
     # The trajectory samples each junction from both sides, so a time can repeat: mu
     # and its exact rate mu' (``dmu_on``) are taken on the distinct times (the last
     # value at each).
@@ -127,7 +130,7 @@ def split_rising_order2(
 
 
 def jump_splits(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int=4001,
+    limits: "Limits", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int=4001,
 ) -> list[Structure] | None:
     """Rule R103: where an order-1 arc's multiplier jumps up at one instant (another
     limit's junction), the structures that take the limit off there: a short gap
@@ -138,6 +141,8 @@ def jump_splits(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -153,12 +158,12 @@ def jump_splits(
     if not isinstance(shoot, MultiArcShooting):
         return None
     k, p = shoot.kernels, shoot.params
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     tr = shoot.trajectory(v, n_points)
     duration = shoot.unpack(v)[3] - shoot.t0
     best = None
     for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
-        if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
+        if kind != "boundary" or limits.CONSTRAINT_ORDERS[c] != 1:
             continue
         on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
         if len(on) < 3:
@@ -196,7 +201,7 @@ def jump_splits(
 
 
 def split_rising(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int = 801,
+    solver: "Solver", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int = 801,
 ) -> list[Structure] | None:
     """Structures with an order-1 boundary arc split where its multiplier rises.
 
@@ -209,6 +214,8 @@ def split_rising(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -224,14 +231,14 @@ def split_rising(
     if not isinstance(shoot, MultiArcShooting):
         return None
     k, p = shoot.kernels, shoot.params
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     tr = shoot.trajectory(v, n_points)
     duration = shoot.unpack(v)[3] - shoot.t0
     best = None
     best_abs = None
-    orders = (1, 2) if getattr(self, "order2_rise", False) else (1,)
+    orders = (1, 2) if solver.settings.order2_rise else (1,)
     for i, ((kind, c), val) in enumerate(zip(arcs, values, strict=True)):
-        if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] not in orders:
+        if kind != "boundary" or solver.family.kr.CONSTRAINT_ORDERS[c] not in orders:
             continue
         on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
         if len(on) < 3:
@@ -251,7 +258,7 @@ def split_rising(
         j_lo = int(np.flatnonzero(mu[:j_hi + 1] == run_min[j_hi])[-1])
         t_lo, t_hi = float(tr.t[on[j_lo]]), float(tr.t[on[j_hi]])
         score = rise[j_hi]
-        if getattr(self, "relative_rise", False):
+        if solver.settings.relative_rise:
             score = rise[j_hi] / max(float(np.abs(mu).max()), 1e-300)
         if t_hi - t_lo < 1e-6 * duration:
             continue
@@ -266,10 +273,10 @@ def split_rising(
     _, i, t_lo, t_hi, mu_lo, mu_hi, at_entry, at_exit, t_on, mu_on, on_idx = best
     if best_abs is not None and best_abs[1] != i:
         # Rule R33 chose another arc than the largest absolute rise.
-        self.diagnostics.fired("R33")
-    self._split_limit = arcs[i][1]
+        solver.diagnostics.fired("R33")
+    solver.memory.split_limit = arcs[i][1]
     a, b, pi = values[i]
-    if self.kr.CONSTRAINT_ORDERS[arcs[i][1]] == 2:
+    if solver.family.kr.CONSTRAINT_ORDERS[arcs[i][1]] == 2:
         # dmu/dt at the samples, exact: the multiplier's generated gradient on the arc's
         # flow (boundary_multiplier_rate_batch), for the second piece's jump.
         c_r = arcs[i][1]
@@ -282,11 +289,11 @@ def split_rising(
                    else list(k.arc_constraints(int(aid))).index(c_r))
             dmu_on[sel] = k.boundary_multiplier_rate_batch(
                 int(aid), tr.t[idx[sel]], tr.z[idx[sel]], p)[:, col]
-        return self._split_rising_order2(arcs, values, i, t_lo, t_hi, mu_lo, mu_hi,
-                                         at_entry, at_exit, t_on, mu_on, duration, dmu_on)
-    self.diagnostics.fired("R5")
-    self._detail(f"    {self.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
-                 f"[{t_lo:.5f}, {t_hi:.5f}] (eta < 0): split the arc")
+        return split_rising_order2(solver, arcs, values, i, t_lo, t_hi, mu_lo, mu_hi,
+                                   at_entry, at_exit, t_on, mu_on, duration, dmu_on)
+    solver.diagnostics.fired("R5")
+    solver.log.detail(f"    {solver.family.kr.CONSTRAINT_NAMES[arcs[i][1]]}: multiplier rises on "
+                      f"[{t_lo:.5f}, {t_hi:.5f}] (eta < 0): split the arc")
     out_a = [*arcs[:i], arcs[i], arcs[i], *arcs[i + 1:]]
     # The first piece must leave with mu = 0: mu_new = mu - mu(t_lo) on it, so its
     # entry jump falls by mu(t_lo). The second enters with mu(t_hi).
@@ -298,23 +305,23 @@ def split_rising(
     # offered a little wider, then a little narrower.
     d = 0.02 * (t_hi - t_lo)
     out = []
-    if self.trim_rising and (at_entry or at_exit):
+    if solver.settings.trim_rising and (at_entry or at_exit):
         # Rule R18: mu on an arc is at most its entry value (Lemma H), so a rise that
         # starts at the entry (ends at the exit) is a stretch the arc must not cover;
         # the split would leave a piece of zero width there, and the trimmed arc is
         # the structure it tends to. It is offered first.
-        self.diagnostics.fired("R18")
+        solver.diagnostics.fired("R18")
         lo_t, hi_t = (t_hi, b) if at_entry else (a, t_lo)
         pi_t = pi2 if at_entry else pi1
         if hi_t - lo_t > 1e-6 * duration:
             out.append((arcs, [*values[:i], (lo_t, hi_t, pi_t), *values[i + 1:]]))
-    if self.exit_before_saturation:
-        t_s = self._own_saturation(shoot, tr, on_idx, arcs[i][1], t_lo)
+    if solver.settings.exit_before_saturation:
+        t_s = rises.own_saturation(shoot, tr, on_idx, arcs[i][1], t_lo)
         if t_s is not None and t_s - a > 1e-6 * duration:
             # Rule R29 (Lemma U): the rise starts where the limit's own control joins
             # the held set, so the piece leaves just before that moment: a gap from
             # there to the rise's end, or, for a rise to the exit, a trim.
-            self.diagnostics.fired("R29")
+            solver.diagnostics.fired("R29")
             t_e = t_s - 0.02 * (t_s - a)
             p1 = np.atleast_1d(np.asarray(pi, float)).copy()
             p1[0] -= float(np.interp(t_e, t_on, mu_on))
@@ -322,7 +329,7 @@ def split_rising(
                 out.insert(0, (arcs, [*values[:i], (a, t_e, p1), *values[i + 1:]]))
             else:
                 out.insert(0, (out_a, [*values[:i], (a, t_e, p1), (t_hi + d, b, pi2), *values[i + 1:]]))
-    if self.split_normal_form:
+    if solver.settings.split_normal_form:
         c_split = arcs[i][1]
         on_idx = np.asarray(on_idx)
         eta_on = np.empty(len(on_idx))
@@ -333,11 +340,11 @@ def split_rising(
                    else list(k.arc_constraints(int(aid))).index(c_split))
             eta_on[sel] = -k.boundary_multiplier_rate_batch(
                 int(aid), tr.t[on_idx[sel]], tr.z[on_idx[sel]], p)[:, col]
-        gap = self._split_gap(t_on, mu_on, self._split_weights(shoot, tr, on_idx, c_split),
-                              eta=eta_on)
+        gap = split_gap(t_on, mu_on, rises.split_weights(shoot, tr, on_idx, c_split),
+                        eta=eta_on)
         if gap is not None and a < gap[0] < gap[1] < b:
             # Rule R27: the gap of Lemma E3's moment conditions, offered first.
-            self.diagnostics.fired("R27")
+            solver.diagnostics.fired("R27")
             lo, hi, level = gap
             p1 = np.atleast_1d(np.asarray(pi, float)).copy()
             p1[0] -= level
@@ -347,7 +354,7 @@ def split_rising(
         if not (lo > a and hi < b):
             continue
         out.append((out_a, [*values[:i], (a, lo, pi1), (hi, b, pi2), *values[i + 1:]]))
-    if getattr(self, "wide_gaps", False):
+    if solver.settings.wide_gaps:
         # Rule R34: the same split seeded by continuity (the first piece keeps the
         # arc's entry jump, so the seed is the current solution up to the gap),
         # with the gap wider than the rise.
@@ -355,7 +362,7 @@ def split_rising(
         for f in (0.5, 2.0):
             lo, hi = t_lo - f * w, t_hi + f * w
             if lo > a and hi < b:
-                self.diagnostics.fired("R34")
+                solver.diagnostics.fired("R34")
                 out.append((out_a, [*values[:i], (a, lo, np.atleast_1d(np.asarray(pi, float)).copy()), (hi, b, pi2),
                                     *values[i + 1:]]))
     return out or None

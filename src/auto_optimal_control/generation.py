@@ -72,8 +72,8 @@ def from_homotopy(
     ExtremalGenerator
         The generator.
     """
-    homotopy.params = np.asarray(params, dtype=float)
-    return cls(homotopy.exact_kernels, homotopy.exact_params(), **kwargs)
+    family = homotopy.family
+    return cls(family.exact_kernels, family.exact_params(np.asarray(params, dtype=float)), **kwargs)
 
 
 class ExtremalGenerator:

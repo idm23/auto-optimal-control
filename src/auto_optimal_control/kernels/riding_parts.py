@@ -87,7 +87,7 @@ def riding_hamiltonian(pmp: "PontryaginSystem") -> sp.Expr:
 def small_functions(
     pmp: "PontryaginSystem", p: str, mapping: Mapping[sp.Symbol, sp.Symbol],
 ) -> list[CFunction]:
-    """The functions of the problem's own ``H`` and ``f``: ``P_r_quadratic``, ``_flow``, ...
+    """The functions of the problem's own ``H`` and ``f``: ``P_r_quadratic``, ``riding_flow.flow``, ...
 
     Parameters
     ----------

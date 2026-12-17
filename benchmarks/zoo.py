@@ -25,7 +25,7 @@ trapezoidal rule and Ipopt, on the catalogue's default grid, 200 to 600 steps). 
 discretization, so it agrees with the exact optimum to about the square of the step.
 
 Each case runs in a process of its own: the build (derivation and compilation) has its
-own budget, ``--build-cap``, and the solve ``--cap`` (``Homotopy.solve_seconds``). A row
+own budget, ``--build-cap``, and the solve ``--cap`` (``Settings.solve_seconds``). A row
 records the outcome as one of:
 
 - ``unsupported``: the statement has a feature the problem class lacks (``reason``);
@@ -136,18 +136,18 @@ def run_case(name: str, args: argparse.Namespace) -> dict[str, Json]:
                 "build_sec": round(time.perf_counter() - t0, 3)}
     try:
         h = Homotopy(problem, cache_dir=args.cache)
-        _ = h.exact_kernels            # build the exact kernels now, outside the solve's clock
+        _ = h.family.exact_kernels            # build the exact kernels now, outside the solve's clock
     except Exception as exc:
         return {**row, "outcome": "build", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "trace": traceback.format_exc()[-1500:],
                 "build_sec": round(time.perf_counter() - t0, 3)}
     row["build_sec"] = round(time.perf_counter() - t0, 3)
     row["policy"] = h.policy_text
-    h.solve_seconds = args.cap
-    h.active_set_seconds = args.cap
+    h.settings.solve_seconds = args.cap
+    h.settings.active_set_seconds = args.cap
     if args.census_rules:
         from auto_optimal_control.route import rules
-        rules.apply(h)
+        rules.apply(h.settings)
     n = len(problem.states)
     costates = costate_sampler(args.costates, n, args.half_width)
     final = None

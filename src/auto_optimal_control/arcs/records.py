@@ -1,8 +1,8 @@
 """The errors, options and results of shooting, and the types its modules share."""
 
 from collections.abc import Callable, Hashable
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeAlias, TypedDict, TypeVar
 
 import numpy as np
 from numpy.random import Generator
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from fast_numerical_integration.integrators import MethodName
     from scipy.optimize import OptimizeResult
 
+    from auto_optimal_control.arcs.structure import ArcStructure
     from auto_optimal_control.kernels.library import Kernels
 
 MAX_NFEV = 1000000                 # right-hand-side evaluations per propagation
@@ -35,15 +36,13 @@ class ShootingError(FloatingPointError):
         super().__init__(message)
         self.failure = failure
 
+class RidingFailedError(ShootingError):
+    """A boundary arc could not be ridden over ``[ta, tb]`` from ``z`` at ``ta``: somewhere
+    on the way no admissible control holds its limits (the edge of the holdable set)."""
 
-class EdgeReachedError(FloatingPointError):
-    """A boundary arc's riding stopped being feasible at ``t_edge`` in ``[ta, tb]``:
-    past it no admissible control holds the limits (the edge of the holdable set)."""
-
-    def __init__(self, message: str, t_edge: float, ta: float, tb: float) -> None:
-        super().__init__(message)
-        self.failure = "riding_failed"
-        self.t_edge, self.ta, self.tb = t_edge, ta, tb
+    def __init__(self, message: str, failure: str, arc: int, ta: float, z: NDArray[np.float64], tb: float) -> None:
+        super().__init__(message, failure)
+        self.arc, self.ta, self.z, self.tb = arc, ta, z, tb
 
 
 #: What :meth:`SingleShooting.memoized` keeps: a trajectory, or samples per segment.
@@ -90,14 +89,87 @@ class ArcTrajectory:
     junctions: NDArray[np.float64]
 
 
-#: One arc of an evaluation, as ``_evaluate`` records it: ``(kind, arc, t_start, t_end,
-#: z_start, flags, propagation)``; ``kind`` None for a free arc (``flags`` its held
-#: controls), ``"boundary"`` or ``"singular"``.
-Segment: TypeAlias = (
-    "tuple[str | None, int | None, float, float, NDArray[np.float64], dict[int, int] | None, ArcPropagation]")
-#: ``(dz/dv, dt/dv)`` at a segment's start and ``dt/dv`` at its end; ``dz/dv`` None without
-#: the Jacobian.
-SegmentStart: TypeAlias = "tuple[NDArray[np.float64] | None, NDArray[np.float64], NDArray[np.float64]]"
+class Segment(NamedTuple):
+    """One arc of an evaluation, as it was integrated."""
+
+    #: ``"boundary"``, ``"singular"``, or None for a free arc.
+    kind: str | None
+    #: The kernels' id of the limits ridden, or the singular arc's switching function.
+    arc: int | None
+    t_start: float
+    t_end: float
+    #: States and costates at the start.
+    z_start: NDArray[np.float64]
+    #: On a free arc, the bound each held control is at (None on the others).
+    held: dict[int, int] | None
+    flow: ArcPropagation
+
+
+class SegmentStart(NamedTuple):
+    """The derivatives a segment starts from: an integration from there to any time inside
+    the segment gives ``dz/dv`` at that time."""
+
+    #: ``dz/dv`` at the start.
+    d: NDArray[np.float64]
+    #: ``dt/dv`` of the start and of the end.
+    dt: NDArray[np.float64]
+    dt_end: NDArray[np.float64]
+
+
+@dataclass(frozen=True, eq=False)
+class Evaluation:
+    """What one evaluation of a structure's residual finds."""
+
+    residual: NDArray[np.float64]
+    #: The arcs, in time order.
+    segments: list[Segment]
+    #: ``(row, limit)``: the rows that hold a limit's value ``g_c`` (Lemma OF).
+    limit_rows: list[tuple[int, int]]
+    #: Rule R39: per tie taken, the junction's side and the row it took the place of.
+    tie_rows: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def z_end(self) -> NDArray[np.float64]:
+        """States and costates at the final time."""
+        return np.asarray(self.segments[-1].flow.z, dtype=float)
+
+
+@dataclass(frozen=True, eq=False)
+class Linearization:
+    """An :class:`Evaluation` with the residual's exact Jacobian, and the derivatives each
+    segment starts from."""
+
+    evaluation: Evaluation
+    jacobian: NDArray[np.float64]
+    starts: list[SegmentStart]
+
+    @property
+    def residual(self) -> NDArray[np.float64]:
+        """The residual."""
+        return self.evaluation.residual
+
+
+@dataclass(frozen=True)
+class Columns:
+    """The columns of an evaluation's derivatives: the unknowns', then those of the fixed
+    start states asked for, then the parameters' (both empty in a solve, whose Jacobian is
+    square)."""
+
+    n_unknowns: int
+    #: Fixed initial states whose derivative is carried too (the STM has them: no integration).
+    start_states: tuple[int, ...] = ()
+    #: Number of parameters carried (all or none): ``dz/dp`` on every segment (Lemmas RP, PS).
+    n_params: int = 0
+
+    @property
+    def first_param(self) -> int:
+        """Where the parameters' columns begin."""
+        return self.n_unknowns + len(self.start_states)
+
+    @property
+    def total(self) -> int:
+        """How many there are."""
+        return self.first_param + self.n_params
 
 
 @dataclass(frozen=True)
@@ -170,7 +242,7 @@ class SolveScope:
     #: A ``time.perf_counter()`` value past which every propagation fails at once
     #: (``"deadline"``), so that a solve over its budget stops inside a root-finder or a
     #: continuation, not only between them (the solver sets it for the length of a
-    #: solve from ``Homotopy.solve_seconds``).
+    #: solve from ``Settings.solve_seconds``).
     deadline: float | None = None
 
 
@@ -252,6 +324,20 @@ class LmBudget:
 RootBudget: TypeAlias = HybrBudget | LmBudget
 
 
+class KernelsAt(Protocol):
+    """A problem's kernels at values of the parameters."""
+
+    @property
+    def kernels(self) -> "Kernels":
+        """The compiled kernels."""
+        ...
+
+    @property
+    def params(self) -> NDArray[np.float64]:
+        """The parameters' values."""
+        ...
+
+
 class NewtonSystem(Protocol):
     """What the Newton-type iterations (:func:`solve_chord`, :func:`solve_newton`,
     :func:`solve_line_newton`) use of a system: its residual, its guarded evaluations
@@ -264,11 +350,15 @@ class NewtonSystem(Protocol):
     def residual(self, v: ArrayLike) -> NDArray[np.float64]:
         """The residual at ``v``."""
         ...
-    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None: ...
+    def try_evaluation(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+        """The residual and its Jacobian at ``v``, or None where they cannot be evaluated."""
+        ...
     def safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
         """The residual at ``v``, or a large one where it cannot be evaluated."""
         ...
-    def _failed(self, exc: Exception) -> None: ...
+    def count_failure(self, exc: Exception) -> None:
+        """Count a failed evaluation by its class."""
+        ...
     def chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
         """The result of a chord iteration that ended at ``v``."""
         ...
@@ -279,21 +369,27 @@ class NewtonSystem(Protocol):
 
 class Shooting(NewtonSystem, Protocol):
     """What :class:`SingleShooting` and :class:`MultiArcShooting` have in common: the base
-    unknowns, the residual and its Jacobian, and the solvers. The two are separate
-    classes; the functions below are written once, over this, and each binds them."""
+    unknowns, the structure (empty in a single shooting), the residual and its Jacobian,
+    and the solvers. The two are separate classes; the functions below are written once,
+    over this, and each binds them."""
 
     kernels: "Kernels"
     params: NDArray[np.float64]
     t0: float
     fixed_tf: float | None
     x0: NDArray[np.float64]
-    _x0_given: bool
+    x0_given: bool
     free_states: NDArray[np.intp]
     n_free: int
     n_unknowns: int
     n_base: int
     failures: dict[str, int]
     fast_residuals: bool
+
+    @property
+    def structure(self) -> "ArcStructure":
+        """The arcs and their events."""
+        ...
 
     def residual_jacobian(self, v: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """The residual at ``v`` and its exact Jacobian."""
@@ -303,13 +399,17 @@ class Shooting(NewtonSystem, Protocol):
     ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], float]:
         """The parts of ``v``: initial states, initial costates, multipliers and final time."""
         ...
-    def _safe(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    def safe_evaluation(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """The residual and its Jacobian at ``v``, or a large residual where they cannot be evaluated."""
+        ...
     def solve(
         self, guess: ArrayLike, method: str = ..., tol: float = ..., budget: RootBudget | None = ...,
     ) -> ShootingSolution:
         """Solve ``R(v) = 0`` from ``guess``."""
         ...
-    def _max_violation(self, v: NDArray[np.float64]) -> float: ...
+    def max_violation(self, v: NDArray[np.float64]) -> float:
+        """The largest violation of a limit or of a control's bounds at ``v``."""
+        ...
 
 
 #: A shooting of either class, kept as itself (see :func:`with_params`).

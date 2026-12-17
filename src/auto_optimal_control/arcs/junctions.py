@@ -1,19 +1,32 @@
 """The quantities in a junction's rows: rates, multipliers and Hamiltonians on each side."""
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
-from auto_optimal_control.arcs.records import ShootingError
+from auto_optimal_control.arcs.records import KernelsAt, ShootingError
+from auto_optimal_control.arcs.segments import free_arc
 
 if TYPE_CHECKING:
-    from auto_optimal_control.arcs.multi_arc import MultiArcShooting
+    from auto_optimal_control.kernels.library import Kernels
+
+
+class RowRules(KernelsAt, Protocol):
+    """Which rows the junctions of order-1 and order-2 limits take (rules R7 and R43)."""
+
+    #: ``"auto"``, or ``"hamiltonian"`` to keep ``H`` continuity everywhere.
+    junctions: str
+    rate_junctions: bool
+    junction_rows: str
+    order2_rows: bool
+    tangent_junctions: bool
 
 
 def free_hamiltonian(
-    self: "MultiArcShooting", t: float, z: NDArray[np.float64], flags: Mapping[int, int], grad: bool = True,
+    shoot: "KernelsAt", t: float, z: NDArray[np.float64], flags: Mapping[int, int], grad: bool = True,
 ) -> tuple[float, float, NDArray[np.float64]]:
     """``(H, dH/dt, dH/dz)`` on a free arc, with the held controls at their bounds
     (without ``grad``, zero derivatives: not computed).
@@ -24,6 +37,8 @@ def free_hamiltonian(
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     t : float
         Time of the junction.
     z : NDArray[np.float64]
@@ -38,7 +53,7 @@ def free_hamiltonian(
     tuple[float, float, NDArray[np.float64]]
         The Hamiltonian and its derivatives.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     ham = k.hamiltonian(t, z, p)
     h_t, h_z = k.hamiltonian_gradient(t, z, p) if grad else (0.0, np.zeros(k.N_Z))
     if not flags:
@@ -63,7 +78,7 @@ def free_hamiltonian(
 
 
 def rate_row_here(
-    self: "MultiArcShooting", kind: str, q: int, ride_id: int | None, c: int, t: float, z: NDArray[np.float64],
+    shoot: "RowRules", kind: str, q: int, ride_id: int | None, c: int, t: float, z: NDArray[np.float64],
 ) -> bool:
     """Rule R7: whether a junction of order-1 limit ``c`` takes the rate row
     ``dg/dt = 0`` under the control off the arc. Lemma J makes that row necessary at
@@ -75,6 +90,8 @@ def rate_row_here(
 
     Parameters
     ----------
+    shoot : RowRules
+        The kernels, and which rows the junctions take.
     kind : str
         The arc's kind.
     q : int
@@ -93,20 +110,20 @@ def rate_row_here(
     bool
         Whether the rate row is used.
     """
-    if not (self.rate_junctions and kind == "boundary" and q == 1
-            and self.junctions == "auto" and not self.kernels.N_SWITCHING
-            and self.kernels.system.problem.control_sets and ride_id is not None):
+    if not (shoot.rate_junctions and kind == "boundary" and q == 1
+            and shoot.junctions == "auto" and not shoot.kernels.N_SWITCHING
+            and shoot.kernels.system.problem.control_sets and ride_id is not None):
         return False
-    if self.junction_rows == "rate":
+    if shoot.junction_rows == "rate":
         return True
-    g = self._control_matrix()
+    g = control_matrix(shoot)
     if g is None:
         return False
     # In C: a = G^T dN_c/dx moves dg/dt; every such control must hold a bound.
-    return self.kernels.rate_corner(ride_id, c, t, z, self.params, g)
+    return shoot.kernels.rate_corner(ride_id, c, t, z, shoot.params, g)
 
 
-def multiplier_row_here(self: "MultiArcShooting", kind: str, q: int) -> bool:
+def multiplier_row_here(shoot: "RowRules", kind: str, q: int) -> bool:
     """Rule R7, off the corner: whether an order-1 junction takes a multiplier row
     (``mu = 0`` at an exit, ``mu = pi`` at an entry) in place of ``H`` continuity.
     Under C2 these hold at every junction where the riding control is not at the
@@ -121,6 +138,8 @@ def multiplier_row_here(self: "MultiArcShooting", kind: str, q: int) -> bool:
 
     Parameters
     ----------
+    shoot : RowRules
+        The kernels, and which rows the junctions take.
     kind : str
         The arc's kind.
     q : int
@@ -131,45 +150,44 @@ def multiplier_row_here(self: "MultiArcShooting", kind: str, q: int) -> bool:
     bool
         Whether the multiplier row is used.
     """
-    if not (self.rate_junctions and self.junction_rows == "lemma J"
-            and kind == "boundary" and self.junctions == "auto"
-            and not self.kernels.N_SWITCHING
-            and self.kernels.system.problem.control_sets
-            and self._control_matrix() is not None):
+    if not (shoot.rate_junctions and shoot.junction_rows == "lemma J"
+            and kind == "boundary" and shoot.junctions == "auto"
+            and not shoot.kernels.N_SWITCHING
+            and shoot.kernels.system.problem.control_sets
+            and control_matrix(shoot) is not None):
         return False
-    return q == 1 or (q == 2 and self.order2_rows)
+    return q == 1 or (q == 2 and shoot.order2_rows)
 
-
-def control_matrix(self: "MultiArcShooting") -> NDArray[np.float64] | None:
+def control_matrix(shoot: "KernelsAt") -> NDArray[np.float64] | None:
     """``df/du``, constant by certificate C1, or None if it is not.
+
+    Parameters
+    ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
 
     Returns
     -------
     NDArray[np.float64] | None
         The matrix, or ``None``.
     """
-    if not hasattr(self, "_G"):
-        # The symbolic work is done once per kernels, not once per structure tried.
-        k = self.kernels
-        if not hasattr(k, "_control_matrix_fn"):
-            import sympy as sp
-            prob = k.system.problem
-            g = sp.Matrix(prob.dynamics).jacobian(list(prob.controls))
-            if any(e.free_symbols & (set(prob.states) | set(prob.controls)) for e in g):
-                k._control_matrix_fn = None
-            else:
-                k._control_matrix_fn = (sp.lambdify(list(k.system.params), g, "numpy"), g.shape)
-        if k._control_matrix_fn is None:
-            self._G = None
-        else:
-            fn, shape = k._control_matrix_fn
-            self._G = np.ascontiguousarray(np.array(fn(*self.params), dtype=float)
-                                           .reshape(shape))
-    return self._G
+    return _control_matrix_at(shoot.kernels, shoot.params.tobytes())
+
+
+@lru_cache(maxsize=64)
+def _control_matrix_at(kernels: "Kernels", params: bytes) -> NDArray[np.float64] | None:
+    """:func:`control_matrix` at the parameters' bytes: every junction of every evaluation asks for it."""
+    found = kernels.constant_control_matrix
+    if found is None:
+        return None
+    fn, shape = found
+    out = np.ascontiguousarray(np.array(fn(*np.frombuffer(params)), dtype=float).reshape(shape))
+    out.setflags(write=False)
+    return out
 
 
 def regular_junction(
-    self: "MultiArcShooting", kind: str, q: int, side: int | None, t: float, z: NDArray[np.float64],
+    shoot: "RowRules", kind: str, q: int, side: int | None, t: float, z: NDArray[np.float64],
 ) -> bool:
     """Whether a boundary arc's junction drops ``H`` continuity: an order-1
     limit when ``H`` is regular (strictly convex, or convex with clipped
@@ -185,6 +203,8 @@ def regular_junction(
 
     Parameters
     ----------
+    shoot : RowRules
+        The kernels, and which rows the junctions take.
     kind : str
         The arc's kind.
     q : int
@@ -201,17 +221,17 @@ def regular_junction(
     bool
         Whether ``H`` continuity is dropped.
     """
-    if not (kind == "boundary" and q == 1 and self.junctions == "auto"
-            and not self.kernels.N_SWITCHING):
+    if not (kind == "boundary" and q == 1 and shoot.junctions == "auto"
+            and not shoot.kernels.N_SWITCHING):
         return False
-    k, p = self.kernels, self.params
-    if not k.system.problem.control_sets or self.tangent_junctions:
+    k, p = shoot.kernels, shoot.params
+    if not k.system.problem.control_sets or shoot.tangent_junctions:
         return True
     return k.interior_controls(side, t, z, p)
 
 
 def rate_of(
-    self: "MultiArcShooting", c: int, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    shoot: "KernelsAt", c: int, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
     grad: bool = True,
 ) -> tuple[float, float, NDArray[np.float64]]:
     """``(dg_c/dt, its t-derivative, its z-gradient)`` along the free arc
@@ -220,6 +240,8 @@ def rate_of(
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     c : int
         Index of the limit.
     arc_id : int | None
@@ -238,10 +260,10 @@ def rate_of(
     tuple[float, float, NDArray[np.float64]]
         The rate and its derivatives.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     n = k.N_STATES
     if arc_id is None:
-        f = k.rhs_arc(t, z, p, self._free_arc(t, z, flags)) if k.N_MODES else k.rhs(t, z, p)
+        f = k.rhs_arc(t, z, p, free_arc(shoot, t, z, flags)) if k.N_MODES else k.rhs(t, z, p)
     else:
         f = k.boundary_rhs(arc_id, t, z, p)
     if not grad:
@@ -249,7 +271,7 @@ def rate_of(
         return float(n_x[0] @ f[:n]), 0.0, np.zeros(k.N_Z)
     _, n_x, n_xx, n_xt = k.tangency_gradient(c, t, z, p)
     if arc_id is None:
-        a = (k.jacobian(t, z, p, arc=self._free_arc(t, z, flags)) if k.N_MODES
+        a = (k.jacobian(t, z, p, arc=free_arc(shoot, t, z, flags)) if k.N_MODES
              else k.jacobian(t, z, p))
     else:
         a = k.boundary_jacobian(arc_id, t, z, p)
@@ -260,7 +282,7 @@ def rate_of(
     # The t-derivative at fixed z, exact: N_xt F + N_x F_t, with F_t generated (zero
     # for an autonomous problem, as N_xt is for a time-invariant limit).
     if arc_id is None:
-        ft = k.dfdt(t, z, p, self._free_arc(t, z, flags) if k.N_MODES else None)
+        ft = k.dfdt(t, z, p, free_arc(shoot, t, z, flags) if k.N_MODES else None)
     else:
         ft = k.boundary_dfdt(arc_id, t, z, p)
     gt = float(np.asarray(n_xt, dtype=float)[0] @ f[:n] + gx @ np.asarray(ft, dtype=float)[:n])
@@ -268,13 +290,15 @@ def rate_of(
 
 
 def multiplier_of(
-    self: "MultiArcShooting", arc_id: int, c: int, t: float, z: NDArray[np.float64], grad: bool = True,
+    shoot: "KernelsAt", arc_id: int, c: int, t: float, z: NDArray[np.float64], grad: bool = True,
 ) -> tuple[float, float, NDArray[np.float64]]:
     """``(mu_c, dmu_c/dt, dmu_c/dz)`` of constraint ``c`` on arc ``arc_id``; without
     ``grad`` the derivatives (a riding sensitivity solve) are zero (not computed).
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     arc_id : int
         The boundary arc.
     c : int
@@ -291,7 +315,7 @@ def multiplier_of(
     tuple[float, float, NDArray[np.float64]]
         The multiplier and its derivatives.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     mu = np.atleast_1d(k.boundary_multiplier(arc_id, t, z, p))
     i = list(k.arc_constraints(arc_id)).index(c)
     if not grad:
@@ -301,13 +325,15 @@ def multiplier_of(
 
 
 def rate_p(
-    self: "MultiArcShooting", c: int, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    shoot: "KernelsAt", c: int, arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
 ) -> NDArray[np.float64]:
     """``d/dp`` of ``dg_c/dt = N_x F`` at fixed ``(t, z)`` along the free arc (``arc_id``
     None) or a boundary arc: ``N_xp^T F + N_x F_p`` (NP,), from the generated kernels.
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     c : int
         Index of the limit.
     arc_id : int | None
@@ -324,12 +350,12 @@ def rate_p(
     NDArray[np.float64]
         The derivatives, one per parameter.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     n = k.N_STATES
     _, n_x = k.tangency_first(c, t, z, p)
     _, n_xp = k.tangency_pgradient(c, t, z, p)
     if arc_id is None:
-        arc = self._free_arc(t, z, flags)
+        arc = free_arc(shoot, t, z, flags)
         f = k.rhs_arc(t, z, p, arc) if k.N_MODES else k.rhs(t, z, p)
         fp = k.dfdp(t, z, p, arc)
     else:
@@ -339,12 +365,14 @@ def rate_p(
 
 
 def multiplier_p(
-    self: "MultiArcShooting", arc_id: int, c: int, t: float, z: NDArray[np.float64],
+    shoot: "KernelsAt", arc_id: int, c: int, t: float, z: NDArray[np.float64],
 ) -> NDArray[np.float64]:
     """``dmu_c/dp`` (NP,) on boundary arc ``arc_id`` at fixed ``(t, z)``.
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     arc_id : int
         The boundary arc.
     c : int
@@ -359,19 +387,21 @@ def multiplier_p(
     NDArray[np.float64]
         The derivatives, one per parameter.
     """
-    k = self.kernels
+    k = shoot.kernels
     i = list(k.arc_constraints(arc_id)).index(c)
-    return k.boundary_multiplier_pgradient(arc_id, t, z, self.params)[i]
+    return k.boundary_multiplier_pgradient(arc_id, t, z, shoot.params)[i]
 
 
 def hamiltonian_p(
-    self: "MultiArcShooting", arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    shoot: "KernelsAt", arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
 ) -> NDArray[np.float64]:
     """``dH/dp`` (NP,) at fixed ``(t, z)`` on the free arc (``arc_id`` None) or a boundary
-    arc, as :meth:`_set_hamiltonian` writes ``H``.
+    arc, as :func:`junctions.set_hamiltonian` writes ``H``.
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     arc_id : int | None
         The boundary arc ridden, or ``None`` for the free arc.
     t : float
@@ -386,17 +416,17 @@ def hamiltonian_p(
     NDArray[np.float64]
         The derivatives, one per parameter.
     """
-    k = self.kernels
+    k = shoot.kernels
     if arc_id is None:
         if flags:
             raise ShootingError("no parameter Jacobian with held bang-bang controls",
                                 "other")
-        return k.hamiltonian_pgradient(t, z, self.params)
-    return k.hamiltonian_pgradient(t, z, self.params, boundary=arc_id)
+        return k.hamiltonian_pgradient(t, z, shoot.params)
+    return k.hamiltonian_pgradient(t, z, shoot.params, boundary=arc_id)
 
 
 def set_hamiltonian(
-    self: "MultiArcShooting", arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
+    shoot: "KernelsAt", arc_id: int | None, t: float, z: NDArray[np.float64], flags: Mapping[int, int],
     grad: bool = True,
 ) -> tuple[float, float, NDArray[np.float64]]:
     """``(H, dH/dt, dH/dz)`` on the free arc (``arc_id`` None) or a boundary arc;
@@ -404,6 +434,8 @@ def set_hamiltonian(
 
     Parameters
     ----------
+    shoot : KernelsAt
+        The kernels and the parameters.
     arc_id : int | None
         The boundary arc ridden, or ``None`` for the free arc.
     t : float
@@ -420,9 +452,9 @@ def set_hamiltonian(
     tuple[float, float, NDArray[np.float64]]
         The Hamiltonian and its derivatives.
     """
-    k, p = self.kernels, self.params
+    k, p = shoot.kernels, shoot.params
     if arc_id is None:
-        return self._free_hamiltonian(t, z, flags, grad)
+        return free_hamiltonian(shoot, t, z, flags, grad)
     if not grad:
         return k.boundary_hamiltonian(arc_id, t, z, p), 0.0, np.zeros(k.N_Z)
     h_t, h_z = k.hamiltonian_gradient(t, z, p, boundary=arc_id)

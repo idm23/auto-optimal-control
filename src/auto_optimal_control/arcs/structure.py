@@ -31,6 +31,20 @@ class ArcStructure:
     #: The bound each control with a singular arc holds on the first free arc.
     frozen: dict[int, int]
 
+    @property
+    def rides_an_end(self) -> bool:
+        """Whether an arc is ridden from ``t0`` or to ``t_f``."""
+        return bool(self.started or self.open)
+
+    @property
+    def labels(self) -> list[tuple[str, int]]:
+        """Each event as ``(kind, limit)``: ``("out", c)``, ``("in", c)``..."""
+        return [(ev, self.arcs[i][1]) for ev, i in self.events]
+
+
+#: The structure of a single shooting: one free arc.
+NO_ARCS = ArcStructure([], [], [], set(), set(), in_sequence=False, nested=False, frozen={})
+
 
 def switching_index(k: "Kernels", c: str | int) -> int:
     """The index of a switching function given by index or by its control's name.

@@ -1014,7 +1014,7 @@ What did not pay, or hurt:
   move the initial costate instead, so R66 leaves such a touch alone.
 - **Consequence.** A touch on an arc of its own limit (its closure included) should be
   absorbed into the arc, its jump carried to the arc's entry jump. That is R66. At order
-  1 it is the convention of `_activate` and R11. The answer is unchanged, the system has two
+  1 it is the convention of `births.activate` and R11. The answer is unchanged, the system has two
   unknowns and two rows fewer, and it is no longer singular.
 - **Seen.** Vrest 12, route 4 (`weight_start` 10, `offset_seed` 1), on 2026-11-21.
   - A split of a `tau1_max` arc left an R20 collapsed touch in the gap, and R11 then
@@ -1564,7 +1564,7 @@ system, and a *monitor* is a scalar that must stay $\ge 0$ (peak, width,
 jump, density, gap, order, bound, end, held sign).
 
 - **V1. Acceptance is the monitors — proved, relative to S1.** At $s = 1$,
-  `_verdict` accepts exactly when every monitor is $\ge 0$. Depends on H.
+  `exact_solves.verdict` accepts exactly when every monitor is $\ge 0$. Depends on H.
   - *The resolution of the sampled monitors (update, 2026-11-20).* The peak and density
     monitors are functionals of one extremal, read at the samples of one integration
     of it (801 points over $[0, T]$, by length on each segment). Between samples spaced
@@ -2022,7 +2022,7 @@ jump, density, gap, order, bound, end, held sign).
   flow is the same on both sides.
 - **Consequence.** R95's offset part is a sparse vector and one call of the boundary
   kernel's Jacobian: no integration, where a difference of residuals cost one.
-- **Used by.** R95 (`Homotopy._offset_rows`, `MultiArcShooting.limit_rows`).
+- **Used by.** R95 (`tangents.offset_rows`, `MultiArcShooting.limit_rows`).
 
 ### MR. A margin moves at the envelope theorem's rate — proved (elementary)
 
@@ -2050,7 +2050,7 @@ jump, density, gap, order, bound, end, held sign).
   integration of the segments that hold a peak, up to it, where a difference costs two
   evaluations and is contaminated by the samples' motion: a sampled maximum moves with
   the event times that place the samples.
-- **Used by.** R64 and R16 under R95 (`Homotopy._margin_rates`), R97's births.
+- **Used by.** R64 and R16 under R95 (`event_margins.margin_rates`), R97's births.
 
 ### PS. A single arc's residual has an exact parameter derivative — proved (elementary)
 
@@ -2167,12 +2167,12 @@ $u^* = \mathrm{clip}(c - r^2 (a + \lambda^\top f_u)/\varepsilon)$.
    From $\varepsilon_0 \le |a| r$ the ends must be met through the costates, and
    that branch does not arise.
 
-*Use.* `Homotopy._first_eps` starts the smoothing at `FIRST_EPS_FRACTION` $|a| r$ (0.06)
+*Use.* `ProblemFamily.first_eps` starts the smoothing at `FIRST_EPS_FRACTION` $|a| r$ (0.06)
 for a control with such a term; others start at 1 as before (Observation O14).
 
 ### FX. A free candidate's answer is an extremal however early it is tried — proved, relative to the kernels' switch events
 
-*Setting.* `Homotopy._attempt` builds, from a reading, candidates whose items are the
+*Setting.* `exact_candidates.attempt` builds, from a reading, candidates whose items are the
 special arcs (boundary, touch, singular) and, for a control with singular arcs, the
 switches between its held bounds. A candidate without items is the exact problem's
 single shooting, on kernels whose bang-bang controls switch at the zeros of their
@@ -2183,7 +2183,7 @@ and readiness (`READY_RAMPS`, `READY_EARLY`) changes only which readings are tri
 *Proof.* Without items the control is the law $\arg\min_u H$ at every instant: the
 integration switches at each zero of $S$ it meets, whatever the reading said, and the
 residual is the boundary conditions. A converged solve is therefore an extremal. With
-items, the verdict (`_verdict`) checks the multipliers, the Legendre condition and
+items, the verdict (`exact_solves.verdict`) checks the multipliers, the Legendre condition and
 the held signs, as for a late reading. Neither depends on when the reading was taken.
 $\square$
 
@@ -2396,7 +2396,7 @@ the throttle in $[0, 1]$ and $t_f$ fixed at 1.2, 1.5 and 2 times the minimum tim
   to over 1 time unit, and a whole burn fell inside one step. The switching functions'
   guards were tested only at the steps' ends: the kernels tested inside every step only
   when the problem had path constraints. They now test inside every step when it has
-  bang-bang controls too. `_verdict` now evaluates an exact answer's residual again
+  bang-bang controls too. `exact_solves.verdict` now evaluates an exact answer's residual again
   without the STM, and rejects one that disagrees ("replay disagrees",
   `REPLAY_TOLERANCE`).
 - **The census of the family**, with all of the above and R91 (18 cases): 15 of 18,
@@ -2510,7 +2510,7 @@ configuration with R101 on, against the same tree with it off:
 
 The last were replaced by exact forms:
 
-- **A rate row's t-derivative** (`MultiArcShooting._rate_of`): $N_{xt} F + N_x F_t$, with
+- **A rate row's t-derivative** (`junctions.rate_of`): $N_{xt} F + N_x F_t$, with
   $F_t$ generated for free arcs (`dfdt`), symbolic riding arcs and run-time riding (time
   as one more column of the riding system's right-hand sides, as the parameters are). On
   an autonomous problem it is zero, exactly, where the difference was rounding.

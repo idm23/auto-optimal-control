@@ -1,6 +1,6 @@
 """Where the solver's rules act, and the protocol they implement.
 
-The route (``Homotopy._active_set``) is a loop of path steps. Each rule of
+The route (``active_set.ActiveSetRun``) is a loop of path steps. Each rule of
 :mod:`auto_optimal_control.route.rules` acts at one *hook* of that loop, on a trigger,
 and its specification there names the lemma it rests on. This module gives the
 hooks names, the state a rule sees there (a :class:`StepContext`), and the
@@ -45,15 +45,15 @@ step failed                    ``advance`` *pipeline*                 R25 (split
                                                                       size: R16 R37 R46
 step accepted                  ``advance`` *pipeline*                 R46 R37, growth
 exact rejected                 ``try_exact`` *pipeline*               R20 R21 R32
-path step                      ``advance``, ``_solve_structure``      R37 (rejection), R50
-route start                    ``Homotopy._solve``, ``_active_set``   R1 R13 R24 R45
-route failed                   ``_solve.active_route`` (portfolio)    R15 R47
-solve failed                   ``Homotopy._through_reversal``         R4
-seed failed                    ``Homotopy._solve_structure``          R8
-newborn arc                    ``Homotopy._activate``                 R6 R12 R26
-structure                      ``_merge_touching``, touches           R11 R66
-settle failed: density neg.    ``Homotopy._split_fraction``           R54
-exact rejected (reorders)      ``_exact_jump``                        R41
+path step                      ``advance``, ``solve_structure``       R37 (rejection), R50
+route start                    ``homotopy.solve``, ``ActiveSetRun``   R1 R13 R24 R45
+route failed                   ``portfolio``                          R15 R47
+solve failed                   ``reversal.through_reversal``          R4
+seed failed                    ``widths.solve_structure``             R8
+newborn arc                    ``births.activate``                    R6 R12 R26
+structure                      ``structures``, ``touches``            R11 R66
+settle failed: density neg.    ``event_margins.split_fraction``       R54
+exact rejected (reorders)      ``exact_solves.exact_jump``            R41
 not converged (evaluation)     ``SingleShooting.solve_chord``         R55
 junction rows (evaluation)     ``arcs.event_evaluation``              R7 R43
 evaluation (evaluation)        shooting, kernels                      R9 R10 R10b R22 R23 R60
@@ -115,7 +115,6 @@ from auto_optimal_control.route.settle_rules import (
 )
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
     from auto_optimal_control.route.contexts import (
         ExactContext,
         ExactHit,
@@ -125,6 +124,7 @@ if TYPE_CHECKING:
         StepContext,
         Verdict,
     )
+    from auto_optimal_control.route.settings import Settings
 
 C = TypeVar("C", bound="StepContext | SettleContext | ExactContext", contravariant=True)
 R = TypeVar("R", covariant=True)
@@ -160,15 +160,15 @@ class PathRule(Protocol[C, R]):
         ...
 
 
-def is_on(rule: "PathRule[CtxT, AnsT]", h: "Homotopy") -> bool:
-    """Whether ``rule`` is on for Homotopy ``h``, by its specification's switch.
+def is_on(rule: "PathRule[CtxT, AnsT]", settings: "Settings") -> bool:
+    """Whether ``rule`` is on in ``settings``, by its specification's switch.
 
     Parameters
     ----------
     rule : PathRule[CtxT, AnsT]
         The rule.
-    h : Homotopy
-        The solver.
+    settings : Settings
+        The solver's settings.
 
     Returns
     -------
@@ -180,7 +180,7 @@ def is_on(rule: "PathRule[CtxT, AnsT]", h: "Homotopy") -> bool:
     from auto_optimal_control.route.rules import BY_NAME, enabled
     if rule.name not in BY_NAME:
         return True
-    return enabled(h)[rule.name]
+    return enabled(settings)[rule.name]
 
 
 class Pipeline(Generic[CtxT, AnsT]):
@@ -194,20 +194,20 @@ class Pipeline(Generic[CtxT, AnsT]):
         for r in self.rules:
             assert r.hook == hook, (r, hook)
 
-    def active(self, h: "Homotopy") -> "list[PathRule[CtxT, AnsT]]":
+    def active(self, settings: "Settings") -> "list[PathRule[CtxT, AnsT]]":
         """The hook's rules that are on, in order.
 
         Parameters
         ----------
-        h : Homotopy
-            The solver.
+        settings : Settings
+            The solver's settings.
 
         Returns
         -------
         list[PathRule[CtxT, AnsT]]
             The rules.
         """
-        return [r for r in self.rules if is_on(r, h)]
+        return [r for r in self.rules if is_on(r, settings)]
 
     def first(self, ctx: CtxT) -> AnsT | None:
         """The first answer any of the hook's rules gives.
@@ -222,11 +222,11 @@ class Pipeline(Generic[CtxT, AnsT]):
         AnsT | None
             The answer, or ``None``.
         """
-        for r in self.active(ctx.homotopy):
+        for r in self.active(ctx.solver.settings):
             out = r.act(ctx)
             if out is not None:
                 if r.name is not None and r.fires:
-                    ctx.homotopy.diagnostics.fired(r.name)
+                    ctx.solver.diagnostics.fired(r.name)
                 return out
         return None
 
@@ -261,7 +261,7 @@ class Pipeline(Generic[CtxT, AnsT]):
         list[AnsT]
             The answers.
         """
-        return [got for r in self.active(ctx.homotopy) if (got := r.act(ctx)) is not None]
+        return [got for r in self.active(ctx.solver.settings) if (got := r.act(ctx)) is not None]
 
 
 @dataclass

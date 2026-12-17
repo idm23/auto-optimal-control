@@ -9,117 +9,71 @@ import numpy as np
 import sympy as sp
 from numpy.typing import NDArray
 
-from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.records import Sampler
 from auto_optimal_control.arcs.single import SingleShooting
-from auto_optimal_control.kernels.sampled import running_cost
 from auto_optimal_control.problem import Box
+from auto_optimal_control.route import path_problem
 from auto_optimal_control.route.constants import FAILURES, PATH_JACOBIAN_RTOL, SEED_ACCEPT
 from auto_optimal_control.route.numerics import damped_newton, draw_from, root_budget
-from auto_optimal_control.route.results import Costates, EndFn, FinalTime
+from auto_optimal_control.route.results import Costates, FinalTime
 
 if TYPE_CHECKING:
     from numpy.random import Generator
 
     from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.family import ProblemFamily
     from auto_optimal_control.route.results import BlockSystem
+    from auto_optimal_control.route.solver import AtParameters, Solver
 
 
-def objective(self: "Homotopy", shooting: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> float:
-    """``phi(t_f, x(t_f)) + int L`` of the exact problem at ``v``.
-
-    Parameters
-    ----------
-    shooting : MultiArcShooting | SingleShooting
-        The shooting problem.
-    v : NDArray[np.float64]
-        The unknowns.
-
-    Returns
-    -------
-    float
-        The cost.
-    """
-    if isinstance(shooting, MultiArcShooting):
-        _, _, segs = shooting._evaluate(np.asarray(v, dtype=float), jac=False, record=True)
-        running = running_cost(r for *_, r in segs)
-        tf, xf = segs[-1][3], segs[-1][-1].z[:shooting.kernels.N_STATES]
-    else:
-        x0, lam0, _, tf = shooting.unpack(v)
-        r = shooting.kernels.propagate(shooting.t0, np.concatenate([x0, lam0]), tf,
-                                       shooting.params, cost=True, rtol=self.options.rtol, atol=self.options.atol)
-        running, xf = running_cost([r]), r.z[:shooting.kernels.N_STATES]
-    return running + float(self._terminal(tf, list(xf), list(self.params)))
-
-
-def end_functions(self: "Homotopy") -> tuple[EndFn | None, EndFn | None]:
-    """``(start, at_end)``: the fixed initial and final states as functions of the
-    parameters, each None where an end is not fixed in every state, or both None if
-    some limit depends on time. Built once per problem.
-
-    Returns
-    -------
-    tuple[EndFn | None, EndFn | None]
-        The two functions, each ``None`` where its end is not fixed.
-    """
-    if self._ends is None:
-        problem = self.problem
-        t, x, p = problem.time, problem.states, problem.params
-        final = {}
-        for psi in problem.terminal_constraints:
-            involved = [s for s in x if s in psi.free_symbols]
-            if len(involved) == 1 and sp.diff(psi, involved[0]) == 1:
-                final[involved[0]] = involved[0] - psi
-        at_end = None
-        if len(final) == len(x) and not any(
-                t in e.free_symbols for e in final.values()):
-            at_end = sp.lambdify([p], [final[s] for s in x], "numpy")
-        start = None
-        if len(problem.initial_state) == len(x):
-            start = sp.lambdify([p], [problem.initial_state[s] for s in x], "numpy")
-        ok = not any(t in c.expr.free_symbols for c in problem.path_constraints)
-        self._ends = (start, at_end) if ok else (None, None)
-    return self._ends
-
-
-def limits_broken_at_the_ends(self: "Homotopy") -> list[str]:
+def limits_broken_at_the_ends(solver: "AtParameters") -> list[str]:
     """Path constraints the fixed initial or final state already violates.
 
     No motion can satisfy them, whatever the search does; finding that
     out by searching takes minutes on a large problem. Only ends with
     every state fixed are checked, and only time-invariant limits.
 
+    Parameters
+    ----------
+    solver : AtParameters
+        The problem and the values of its parameters.
+
     Returns
     -------
     list[str]
         The limits' names.
     """
-    kr = self.kr
-    if not self.nc:
+    kr = solver.family.kr
+    if not solver.family.nc:
         return []
-    start, at_end = self._end_functions()
-    params = self.regularized_params(1.0 if self.bang_bang else None, np.zeros(self.nc))
+    start, at_end = solver.family.ends
+    family = solver.family
+    params = family.regularized_params(solver.params, 1.0 if family.bang_bang else None, np.zeros(family.nc))
     broken = []
     for label, end in (("the initial state", start), ("the final state", at_end)):
         if end is None:
             continue
-        x = np.asarray(end(list(self.params)), dtype=float)
+        x = np.asarray(end(list(solver.params)), dtype=float)
         g = np.asarray(kr.constraint(0.0, np.concatenate([x, np.zeros(len(x))]), params))
         for c in np.flatnonzero(g > 1e-9 * np.maximum(1.0, np.abs(g))):
             broken.append(f"{label} violates {kr.CONSTRAINT_NAMES[c]} by {g[c]:.6g}")
     return broken
 
 
-def free_arc_params(self: "Homotopy") -> list[int]:
+def free_arc_params(family: "ProblemFamily") -> list[int]:
     """Indices of the parameters that matter off the path constraints.
+
+    Parameters
+    ----------
+    family : ProblemFamily
+        The problem and its versions.
 
     Returns
     -------
     list[int]
         The indices.
     """
-    problem = self.problem
+    problem = family.problem
     exprs = [*problem.dynamics, problem.running_cost, problem.terminal_cost,
              *problem.terminal_constraints, *problem.initial_state.values(),
              problem.initial_time]
@@ -130,7 +84,7 @@ def free_arc_params(self: "Homotopy") -> list[int]:
 
 
 def separate_blocks(
-    self: "Homotopy", shoot: SingleShooting,
+    family: "ProblemFamily", shoot: SingleShooting,
 ) -> list[tuple[NDArray[np.int64], NDArray[np.int64]]] | None:
     """Per controlled component, its state indices and its terminal rows, or None.
 
@@ -140,6 +94,8 @@ def separate_blocks(
 
     Parameters
     ----------
+    family : ProblemFamily
+        The problem and its versions.
     shoot : SingleShooting
         The shooting problem.
 
@@ -148,8 +104,8 @@ def separate_blocks(
     list[tuple[NDArray[np.int64], NDArray[np.int64]]] | None
         The states and the terminal rows of each component, or ``None``.
     """
-    k, problem = shoot.kernels, self.problem
-    parts = self.analysis.controlled
+    k, problem = shoot.kernels, family.problem
+    parts = family.analysis.controlled
     if (len(parts) < 2 or not k.FREE_FINAL_TIME or problem.terminal_cost != 0
             or shoot.n_free or k.N_SWITCHING):
         return None
@@ -168,7 +124,7 @@ def separate_blocks(
 
 
 def block_system(
-    self: "Homotopy", shoot: SingleShooting, states: NDArray[np.int64], rows: NDArray[np.int64],
+    shoot: SingleShooting, states: NDArray[np.int64], rows: NDArray[np.int64],
 ) -> "BlockSystem":
     """One component's equations ``(R, J)`` in its costates, and ``t_f`` when it is free.
 
@@ -196,7 +152,7 @@ def block_system(
         lam0 = np.zeros(n)
         lam0[states] = lam
         z0 = np.concatenate([shoot.x0, lam0])
-        r = shoot._propagate(z0, tf, stm=with_jacobian)
+        r = shoot.propagate(z0, tf, stm=with_jacobian)
         zf, phi = r.z, r.stm
         psi = k.residual(z0, zf, nu, tf, shoot.params)[n:][rows]
         if not with_jacobian:
@@ -218,7 +174,7 @@ def block_system(
 
 
 def separate_seed(
-    self: "Homotopy", shoot: SingleShooting, final_time: FinalTime | None, tol: float,
+    solver: "Solver", shoot: SingleShooting, final_time: FinalTime | None, tol: float,
 ) -> NDArray[np.float64] | None:
     """A first guess from the components solved one at a time: ``v``, or None.
 
@@ -231,6 +187,8 @@ def separate_seed(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     shoot : SingleShooting
         The shooting problem.
     final_time : FinalTime | None
@@ -243,7 +201,7 @@ def separate_seed(
     NDArray[np.float64] | None
         The unknowns, or ``None``.
     """
-    blocks = self._separate_blocks(shoot)
+    blocks = separate_blocks(solver.family, shoot)
     if blocks is None or final_time is None:
         return None
     # A guess, not the answer: the whole system's solve polishes it afterwards.
@@ -259,29 +217,29 @@ def separate_seed(
     rng = np.random.default_rng(0)
     start = max(float(draw_from(final_time, rng)) for _ in range(8)) if callable(final_time) \
         else float(np.max(final_time[1]))
-    if self.joint_seed:
+    if solver.settings.joint_seed:
         # The components are independent, so one trace of all the moving ones at once
         # ends where the whole system's H is zero: the same common time the
         # one-at-a-time traces interpolate to, for one integration per step instead
         # of one per component.
         moving = []
         for states, rows in blocks:
-            system = self._block_system(shoot, states, rows)
+            system = block_system(shoot, states, rows)
             if np.max(np.abs(system(np.zeros(len(states)), start, False)[0])) >= tol:
                 moving.append((states, rows))
         if not moving:
             return None
         states = np.concatenate([np.atleast_1d(st) for st, _ in moving])
         rows = np.concatenate([np.atleast_1d(rw) for _, rw in moving])
-        system = self._block_system(shoot, states, rows)
-        path = self._shrink(shoot, system, states, start, tol)
+        system = block_system(shoot, states, rows)
+        path = shrink(shoot, system, states, start, tol)
         if path is not None and path[-1][2] == 0.0:
             duration, lam = path[-1][0], path[-1][1]
-            self._say(f"separate seed: t_f = {duration:.6f}")
+            solver.log.say(f"separate seed: t_f = {duration:.6f}")
             lam0 = np.zeros(n)
             lam0[states] = lam
             try:
-                r = whole._propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
+                r = whole.propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
             except FAILURES:
                 r = None
             if r is not None:
@@ -289,36 +247,36 @@ def separate_seed(
         # Otherwise the one-at-a-time traces below.
     paths = []
     for states, rows in blocks:
-        system = self._block_system(shoot, states, rows)
+        system = block_system(shoot, states, rows)
         if np.max(np.abs(system(np.zeros(len(states)), start, False)[0])) < tol:
             paths.append(None)         # already there: it never moves
             continue
         # A component only has to reach the slowest time found so far.
         floor = max((p[-1][0] for p in paths if p is not None), default=0.0)
-        path = self._shrink(shoot, system, states, start, tol, floor)
+        path = shrink(shoot, system, states, start, tol, floor)
         if path is None:
-            self._say("separate seed: a component's time did not shrink to its minimum")
+            solver.log.say("separate seed: a component's time did not shrink to its minimum")
             return None
         paths.append(path)
     moving = [p for p in paths if p is not None]
     if not moving:
         return None
-    duration = self._common_time(moving)
-    self._say(f"separate seed: t_f = {duration:.6f}")
+    duration = common_time(moving)
+    solver.log.say(f"separate seed: t_f = {duration:.6f}")
     lam0 = np.zeros(n)
     for (states, rows), path in zip(blocks, paths, strict=True):
         if path is None:
             continue
-        system = self._block_system(shoot, states, rows)
+        system = block_system(shoot, states, rows)
         at = [point[1] for point in path if point[0] >= duration][-1]
         lam = damped_newton(lambda w, jac, tf=duration, system=system: system(w, tf, False, jac), at, tol,
                       accept=SEED_ACCEPT * tol)
         if lam is None:
-            self._say("separate seed: a component did not reach the common time")
+            solver.log.say("separate seed: a component did not reach the common time")
             return None
         lam0[states] = lam
     try:
-        r = whole._propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
+        r = whole.propagate(np.concatenate([whole.x0, lam0]), duration, stm=False)
     except FAILURES:
         return None
     return whole.pack(lam0, r.z[n:n + k.N_MULTIPLIERS], duration)
@@ -363,7 +321,6 @@ def common_time(paths: Sequence[Sequence[tuple[float, None, float]]]) -> float:
 
 
 def shrink(
-    self: "Homotopy",
     shoot: SingleShooting,
     system: "BlockSystem",
     states: NDArray[np.int64],
@@ -404,7 +361,7 @@ def shrink(
     def hamiltonian(lam_: NDArray[np.float64], tf: float) -> float:
         lam0 = np.zeros(k.N_STATES)
         lam0[states] = lam_
-        zf = shoot._propagate(np.concatenate([shoot.x0, lam0]), tf, stm=False).z
+        zf = shoot.propagate(np.concatenate([shoot.x0, lam0]), tf, stm=False).z
         return float(np.atleast_1d(k.hamiltonian(tf, zf, shoot.params))[0])
 
     h0 = hamiltonian(lam, duration)
@@ -451,7 +408,6 @@ def shrink(
 
 
 def sampler(
-    self: "Homotopy",
     shoot: SingleShooting,
     costates: Costates,
     final_time: FinalTime | None,
@@ -472,14 +428,14 @@ def sampler(
     Sampler
         The sampler.
     """
-    n = self.kr.N_STATES
+    n = shoot.kernels.N_STATES
 
     def sample(rng: "Generator") -> NDArray[np.float64]:
         lam0 = np.asarray(draw_from(costates, rng), dtype=float).reshape(-1)
         if lam0.shape != (n,):
             raise ValueError(f"the costate sample must have {n} entries")
         tf = None
-        if self.kr.FREE_FINAL_TIME:
+        if shoot.kernels.FREE_FINAL_TIME:
             if final_time is None:
                 raise ValueError("the final time is free: give a final_time distribution")
             tf = float(draw_from(final_time, rng))
@@ -489,7 +445,7 @@ def sampler(
 
 
 def first_solution(
-    self: "Homotopy",
+    solver: "Solver",
     costates: Costates,
     final_time: FinalTime | None,
     rng: "Generator",
@@ -505,6 +461,8 @@ def first_solution(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     costates : Costates
         Distribution of the initial costates.
     final_time : FinalTime | None
@@ -523,38 +481,38 @@ def first_solution(
     tuple[SingleShooting | None, ShootingSolution | None, float | None, int]
         The shooting problem, the last solve, its smoothing weight and the draws made.
     """
-    kr = self.kr
+    kr = solver.family.kr
     eps_start: list[float | None] = [None]
-    if self.bang_bang:
+    if solver.family.bang_bang:
         assert eps0 is not None, "a bang-bang problem has a first smoothing weight"
         eps_start = [eps0, 10 * eps0, 0.1 * eps0]
-    zero = np.zeros(self.nc)
+    zero = np.zeros(solver.family.nc)
     sol, tries = None, 0
     shoot: SingleShooting | None = None
-    if kr.FREE_FINAL_TIME and not self.bang_bang:
-        shoot = SingleShooting(kr, self.regularized_params(None, zero),
-                               rtol=self.options.rtol, atol=self.options.atol)
+    if kr.FREE_FINAL_TIME and not solver.family.bang_bang:
+        shoot = SingleShooting(kr, solver.family.regularized_params(solver.params, None, zero),
+                               rtol=solver.options.rtol, atol=solver.options.atol)
         # With the penalties off the limits do not enter, so their values can change.
-        key = tuple(self.params[self._free_arc_params()])
-        if key != self._seed_key:
-            self._seed_key = key
-            self._seed = self._separate_seed(shoot, final_time, tol)
-        seed_v = self._seed
-        smoothed = None if seed_v is None else self._smoothed([], None, zero)
+        key = tuple(solver.params[free_arc_params(solver.family)])
+        if key != solver.seeds.key:
+            solver.seeds.key = key
+            solver.seeds.seed = separate_seed(solver, shoot, final_time, tol)
+        seed_v = solver.seeds.seed
+        smoothed = None if seed_v is None else path_problem.smoothed(solver, [], None, zero)
         if seed_v is not None and isinstance(smoothed, SingleShooting):   # no arcs: single
             # To the path's accuracy: the exact solve at the end polishes it.
             shoot = smoothed
-            shoot.max_nfev = self.attempt_nfev
+            shoot.max_nfev = solver.settings.attempt_nfev
             candidate = shoot.solve(seed_v, tol=max(tol, 1e-6), budget=root_budget("hybr", 80))
             if candidate.success:
                 sol = candidate
     for e0 in eps_start if sol is None else ():
-        if self._solve_end is not None and tries and time.perf_counter() > self._solve_end:
+        if solver.end is not None and tries and time.perf_counter() > solver.end:
             break
-        shoot = SingleShooting(kr, self.regularized_params(e0, zero),
-                               rtol=self.options.rtol, atol=self.options.atol)
-        sol, n = shoot.multistart(self._sampler(shoot, costates, final_time),
-                                  n_tries=n_tries, seed=rng, deadline=self._solve_end,
+        shoot = SingleShooting(kr, solver.family.regularized_params(solver.params, e0, zero),
+                               rtol=solver.options.rtol, atol=solver.options.atol)
+        sol, n = shoot.multistart(sampler(shoot, costates, final_time),
+                                  n_tries=n_tries, seed=rng, deadline=solver.end,
                                   tol=tol)
         tries += n
         if sol is not None and sol.success:

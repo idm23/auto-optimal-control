@@ -14,9 +14,12 @@ import sympy as sp
 from auto_optimal_control import examples
 from auto_optimal_control.examples import GODDARD_PARAMS
 from auto_optimal_control.homotopy import Homotopy, HomotopyFailure, HomotopySuccess, Regularized, exact, regularize
-from auto_optimal_control.pontryagin import bang_bang_controls
+from auto_optimal_control.policy import analyze
+from auto_optimal_control.pontryagin import OUTLINE_ABOVE_OPS
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
+from auto_optimal_control.route import arc_values, path_problem, structures, tangents
 from auto_optimal_control.route.constants import EPS, FIRST_EPS_FRACTION, OFF, RHO
+from auto_optimal_control.route.family import ProblemFamily
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -31,11 +34,9 @@ def bryson_denham_cost(ell: float) -> float:
     return c0 ** 2 * duration + c0 * c1 * duration ** 2 + c1 ** 2 * duration ** 3 / 3
 
 
-def _bare(problem: OptimalControlProblem) -> Homotopy:
-    """A homotopy that knows only its problem and bang-bang controls (no kernels built)."""
-    h = Homotopy.__new__(Homotopy)
-    h.problem, h.bang_bang = problem, bang_bang_controls(problem)
-    return h
+def _family(problem: OptimalControlProblem) -> ProblemFamily:
+    """A problem's versions, with no kernels built."""
+    return ProblemFamily(problem, problem, None, analyze(problem), None, OUTLINE_ABOVE_OPS)
 
 
 def test_the_smoothing_starts_where_a_controls_own_cost_holds_it_past_its_bound() -> None:
@@ -44,13 +45,13 @@ def test_the_smoothing_starts_where_a_controls_own_cost_holds_it_past_its_bound(
     # half = 1/2; minimum time and Goddard's rocket have no such term and start at 1.
     fuel = examples.planar_low_thrust_fuel()
     params = {"mu": 1.0, "T_max": 0.05, "c": 2.0, "m_0": 1.0, "r_0": 1.0, "r_f": 1.5, "t_f": 6.0}
-    eps = _bare(fuel)._first_eps([params[str(p)] for p in fuel.params])
+    eps = _family(fuel).first_eps([params[str(p)] for p in fuel.params])
     assert eps == pytest.approx(FIRST_EPS_FRACTION * 0.05 / 2.0 / 2)
     # At zero costates the smoothed throttle, mid - a half^2 / eps, is below 0.
     assert 0.5 - (0.05 / 2.0) * 0.25 / eps < 0
     for problem, values in ((examples.double_integrator_min_time(), [1.0, 1.0, 0.0]),
                             (examples.goddard(), list(GODDARD_PARAMS))):
-        assert _bare(problem)._first_eps(values) == 1.0
+        assert _family(problem).first_eps(values) == 1.0
 
 
 def test_regularize_adds_smoothing_and_penalties() -> None:
@@ -232,20 +233,20 @@ def test_r95_s_tangent_follows_a_bang_bang_route(kernel_cache: "Path") -> None:
     h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache)
     r = h.solve([1.0, 1.0, 2.0, 10.0], ([-3, -3, -3], [3, 3, 3]), (0.5, 30.0))
     assert isinstance(r, HomotopySuccess), r.message
-    assert h.bang_bang and not h.weight_scales
-    assert r.solution is not None and isinstance(r, HomotopySuccess)
-    entries, _ = h._mas_entries(*h._arcs_of(r.shooting, r.solution.v))
-    le, off = -3.0, np.zeros(h.nc)
-    smoothed = h._smoothed(entries, 10.0 ** le, off)
+    assert h.family.bang_bang and not h.family.weight_scales
+    at = h.at([1.0, 1.0, 2.0, 10.0])
+    entries, _ = structures.mas_entries(at, *arc_values.arcs_of(r.shooting, r.solution.v))
+    le, off = -3.0, np.zeros(h.family.nc)
+    smoothed = path_problem.smoothed(at, entries, 10.0 ** le, off)
     s0 = smoothed.solve_newton(np.asarray(r.solution.v, dtype=float), tol=1e-12, max_iterations=30)
     assert s0.residual_norm < 1e-10
     v0 = np.asarray(s0.v, dtype=float)
-    t = h._exact_tangent(smoothed, v0, 1.0, off)
+    t = tangents.exact_tangent(at, smoothed, v0, 1.0, off)
     assert t is not None
     d = 1e-2
     sides = []
     for sign in (1.0, -1.0):
-        s = h._smoothed(entries, 10.0 ** (le + sign * d), off).solve_newton(
+        s = path_problem.smoothed(at, entries, 10.0 ** (le + sign * d), off).solve_newton(
             v0 + sign * d * t, tol=1e-13, max_iterations=20)
         assert s.residual_norm < 1e-10
         sides.append(np.asarray(s.v, dtype=float))

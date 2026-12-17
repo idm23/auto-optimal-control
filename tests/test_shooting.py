@@ -11,6 +11,7 @@ import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 from scipy.linalg import expm
 
+from auto_optimal_control.arcs.junctions import control_matrix
 from auto_optimal_control.arcs.newton import solve_chord
 from auto_optimal_control.build import build_kernels
 from auto_optimal_control.kernels.kernel_types import expect_success
@@ -206,7 +207,7 @@ def test_trajectory_integrates_with_the_shootings_options(
     sol = SingleShooting(k, p).solve(SingleShooting(k, p).pack([-0.7, -0.7], [-0.7, -0.7], tf=1.0))
     loose = SingleShooting(k, p, rtol=1e-4, atol=1e-4)
     x0, lam0, _, tf = loose.unpack(sol.v)
-    own = expect_success(loose._propagate(np.concatenate([x0, lam0]), tf, stm=False)).z
+    own = expect_success(loose.propagate(np.concatenate([x0, lam0]), tf, stm=False)).z
     np.testing.assert_allclose(loose.trajectory(sol.v, n_points=5).z[-1], own, rtol=0, atol=1e-13)
     # The loose tolerances matter here, so the check above could fail; an explicit
     # argument still wins.
@@ -318,7 +319,7 @@ class _Scripted:
     def residual(self, v: ArrayLike) -> NDArray[np.float64]:
         return self.fun(np.asarray(v, dtype=float))
 
-    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    def try_evaluation(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         self.calls["jac"] += 1
         return self.fun(v), self.jac(v)
 
@@ -326,7 +327,7 @@ class _Scripted:
         self.calls["res"] += 1
         return self.fun(v)
 
-    def _failed(self, exc: Exception) -> None:
+    def count_failure(self, exc: Exception) -> None:
         raise AssertionError(f"a scripted residual does not fail: {exc}")
 
     def chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
@@ -482,3 +483,27 @@ def test_rule_r105_leaves_a_problem_without_kinks_alone(
     with pytest.raises(ShootingError, match="status -1"):
         shoot.residual_jacobian(v)
     assert asked == [None]
+
+
+@dataclass(frozen=True)
+class At:
+    """Kernels at values of the parameters, and nothing else: all the junction rows ask for."""
+
+    kernels: "Kernels"
+    params: NDArray[np.float64]
+
+
+def test_the_control_matrix_follows_the_parameters(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
+    """A problem's constant ``df/du`` may depend on its parameters (a boat's speed): each
+    value of them has its own matrix, though the kernels are the same."""
+    _, _, kernels = compiled["zermelo"]
+    params = np.ones(kernels.N_PARAMS)
+    matrices = []
+    for speed in (1.0, 2.0):
+        params[kernels.param_names.index("V")] = speed
+        found = control_matrix(At(kernels, params.copy()))
+        assert found is not None
+        matrices.append(found)
+    np.testing.assert_array_equal(matrices[1], 2.0 * matrices[0])

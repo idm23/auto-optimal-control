@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
 from auto_optimal_control.arcs.single import SingleShooting
 from auto_optimal_control.pontryagin import BARRIER_POWER
+from auto_optimal_control.route import exact_candidates, path_problem, reading
 from auto_optimal_control.route.constants import BARRIER_CLEARANCE, BARRIER_NODES, BARRIER_RAMP, BARRIER_START, FAILURES
 from auto_optimal_control.route.results import BarrierState, Step
 
@@ -17,11 +18,11 @@ if TYPE_CHECKING:
     from numpy.random import Generator
 
     from auto_optimal_control.arcs.records import ShootingSolution
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.route.solver import Solver
 
 
 def barrier_route(
-    self: "Homotopy",
+    solver: "Solver",
     sol: "ShootingSolution",
     eps0: float | None,
     s_max: float,
@@ -53,6 +54,8 @@ def barrier_route(
 
     Parameters
     ----------
+    solver : Solver
+        The solver.
     sol : ShootingSolution
         The solution.
     eps0 : float | None
@@ -74,37 +77,37 @@ def barrier_route(
         The cost, the shooting problem and the solution; or ``None``.
     """
     started = time.perf_counter()
-    kb = self.barrier_kernels
-    deadline = time.perf_counter() + self.barrier_seconds
-    self._say(f"barrier: kernels in {time.perf_counter() - started:.1f} s")
+    kb = solver.family.barrier_kernels
+    deadline = time.perf_counter() + solver.settings.barrier_seconds
+    solver.log.say(f"barrier: kernels in {time.perf_counter() - started:.1f} s")
     started = time.perf_counter()
-    le0 = float(np.log10(eps0)) if self.bang_bang else 0.0
-    zero = np.zeros(self.nc)
-    shoot0 = SingleShooting(self.kr, self.regularized_params(
-        eps0 if self.bang_bang else None, zero), rtol=self.options.rtol, atol=self.options.atol)
+    le0 = float(np.log10(eps0)) if solver.family.bang_bang else 0.0
+    zero = np.zeros(solver.family.nc)
+    shoot0 = SingleShooting(solver.family.kr, solver.family.regularized_params(solver.params,
+        eps0 if solver.family.bang_bang else None, zero), rtol=solver.options.rtol, atol=solver.options.atol)
     x0, lam0, _, tf = shoot0.unpack(sol.v)
-    tr = self.kr.trajectory(shoot0.t0, np.concatenate([x0, lam0]), tf, shoot0.params,
-                            n_points=2001, rtol=self.options.rtol, atol=self.options.atol)
+    tr = solver.family.kr.trajectory(shoot0.t0, np.concatenate([x0, lam0]), tf, shoot0.params,
+                                     n_points=2001, rtol=solver.options.rtol, atol=solver.options.atol)
     t, g = tr.t, tr.g
     scale = np.maximum(np.maximum(g.max(axis=0) - g.min(axis=0), np.abs(g.max(axis=0))),
                        1e-12)
     off0 = np.maximum(g.max(axis=0) + BARRIER_CLEARANCE * scale, 0.0)
-    cost = abs(self._regularized_cost(shoot0, sol.v)) or 1.0
+    cost = abs(path_problem.regularized_cost(solver, shoot0, sol.v)) or 1.0
     b = np.array([np.trapezoid((off0[c] - g[:, c]) ** (-float(BARRIER_POWER)), t)
-                  for c in range(self.nc)])
+                  for c in range(solver.family.nc)])
     delta_ref = cost / np.maximum(b, 1e-300)
     path_tol = max(tol, 1e-6)
 
     def params_at(le: float, ld: float, s: float) -> NDArray[np.float64]:
-        eps = 10.0 ** le if self.bang_bang else None
-        return self.regularized_params(eps, delta_ref * 10.0 ** ld, off0 * (1.0 - s))
+        eps = 10.0 ** le if solver.family.bang_bang else None
+        return solver.family.regularized_params(solver.params, eps, delta_ref * 10.0 ** ld, off0 * (1.0 - s))
 
     def shooting_at(point: tuple[float, float, float]) -> MultiArcShooting:
         # Multiple shooting: forward in time a barrier pushes its costates toward the
         # limit (Lemma IP's remark), so a sweep from t0 alone runs into it unless its
         # costates are nearly exact; nodes bound how far each sweep runs.
-        return MultiArcShooting(kb, params_at(*point), (), nodes=BARRIER_NODES,
-                                max_nfev=self.attempt_nfev, rtol=self.options.rtol, atol=self.options.atol)
+        return MultiArcShooting(kb, params_at(*point), (), nodes=BARRIER_NODES, max_nfev=solver.settings.attempt_nfev,
+                                rtol=solver.options.rtol, atol=solver.options.atol)
 
     def solve_at(
         point: tuple[float, float, float], guesses: Sequence[NDArray[np.float64]],
@@ -114,15 +117,15 @@ def barrier_route(
             try:
                 r = sh.solve(guess, tol=path_tol)
             except FAILURES as e:
-                self._detail(f"    barrier at {point}: {type(e).__name__}: {e}")
+                solver.log.detail(f"    barrier at {point}: {type(e).__name__}: {e}")
                 continue
             if not r.success:
-                self._detail(f"    barrier at {point}: residual {r.residual_norm:.3g}, "
-                             f"failures {sh.failures}")
+                solver.log.detail(f"    barrier at {point}: residual {r.residual_norm:.3g}, "
+                                  f"failures {sh.failures}")
                 continue
             crossed = sh.constraint_violation(r.v)
             if (crossed > 0).any():
-                self._detail(f"    barrier at {point}: crosses by {crossed}")
+                solver.log.detail(f"    barrier at {point}: crosses by {crossed}")
                 continue
             return sh, r
         return None
@@ -140,17 +143,17 @@ def barrier_route(
 
     def attempt(sh: MultiArcShooting, r: "ShootingSolution", point: tuple[float, float, float]) -> bool:
         le, ld, _s = point
-        eps = 10.0 ** le if self.bang_bang else np.nan
+        eps = 10.0 ** le if solver.family.bang_bang else np.nan
         step = Step(le0 - le, eps, delta_ref * 10.0 ** ld, r.residual_norm)
         steps.append(step)
-        read = self._read(sh, r.v, barrier_scale=scale)
-        accepted, tried, _ = self._attempt(read, r.v[:sh.n_base], n_jitter, rng, tol)
+        read = reading.read(solver, sh, r.v, barrier_scale=scale)
+        accepted, tried, _ = exact_candidates.attempt(solver, read, r.v[:sh.n_base], n_jitter, rng, tol)
         step.candidates = tried
         on = [kb.CONSTRAINT_NAMES[c] for c, sp_ in enumerate(read.violated) if sp_]
-        self._say(f"  barrier {time.perf_counter() - started:5.1f} s: eps = {eps:.3g}  "
-                  f"delta x {10.0 ** ld:.3g}  limits on: "
-                  f"{', '.join(on) or 'none'}  candidates tried: {tried}, "
-                  f"accepted: {len(accepted)}")
+        solver.log.say(f"  barrier {time.perf_counter() - started:5.1f} s: eps = {eps:.3g}  "
+                       f"delta x {10.0 ** ld:.3g}  limits on: "
+                       f"{', '.join(on) or 'none'}  candidates tried: {tried}, "
+                       f"accepted: {len(accepted)}")
         if accepted:
             step.accepted = True
             hits.extend(accepted)
@@ -191,7 +194,7 @@ def barrier_route(
     # answer, with the barrier weights brought up from where they hardly act.
     got = solve_at((le0, lo, 0.0), [state.v])
     if got is None:
-        self._say("barrier: no solve at the start")
+        solver.log.say("barrier: no solve at the start")
         return None
     state.v = got[1].v
     reached = [lo]
@@ -202,12 +205,12 @@ def barrier_route(
 
     walk(lambda s_: (le0, lo + s_ * BARRIER_RAMP, 0.0), 0.25, 1e-3, ramped)
     ld0 = reached[0]
-    self._say(f"barrier {time.perf_counter() - started:.1f} s: offsets from "
-              f"{np.round(off0 / scale, 3)} of their scales, "
-              f"delta {10.0 ** ld0:.3g} of the cost there")
+    solver.log.say(f"barrier {time.perf_counter() - started:.1f} s: offsets from "
+                   f"{np.round(off0 / scale, 3)} of their scales, "
+                   f"delta {10.0 ** ld0:.3g} of the cost there")
     # 2. Tighten the limits to their true values.
     if not walk(lambda s_: (le0, ld0, s_), 0.25, 1e-4):
-        self._say("barrier: the offsets stalled")
+        solver.log.say("barrier: the offsets stalled")
         return None
     point = (le0, ld0, 1.0)
     sh = shooting_at(point)
@@ -216,7 +219,7 @@ def barrier_route(
         return min(hits, key=lambda a: a[0])
     # 3. Sharpen: the barrier weights fall, and eps with them.
     dec = float(s_max)
-    walk(lambda s_: (le0 - s_ * dec if self.bang_bang else le0, ld0 - s_ * dec, 1.0),
+    walk(lambda s_: (le0 - s_ * dec if solver.family.bang_bang else le0, ld0 - s_ * dec, 1.0),
          0.5 / dec, 1e-3 / dec, attempt)
     if hits:
         return min(hits, key=lambda a: a[0])

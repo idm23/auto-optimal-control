@@ -122,11 +122,11 @@ def test_generated_extremals_with_tangential_entries_meet_every_condition(smooth
     entered = 0
     for e in samples:
         shoot, v = gen.shooting_of(e)
-        _, _, segs = shoot._evaluate(v, jac=False)
+        segs = shoot.evaluate(v).segments
         for (_kind, c), (t_in, _, pi) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
             # dg/dt = 0 at the end of the free arc before the entry: the arrival is tangential.
-            before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            rate = np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]
+            before = next(sg for sg in segs if sg.kind is None and abs(sg.t_end - t_in) < 1e-12)
+            rate = np.atleast_1d(k.constraint_rate(t_in, before.flow.z, p))[c]
             assert abs(rate) < 1e-7
             assert pi >= -1e-12
             entered += 1
@@ -222,8 +222,8 @@ def test_a_set_of_extremals_saves_and_loads(
 
 def test_an_arc_left_open_needs_open_end(bang: Homotopy) -> None:
     """An arc that is never left is refused without ``open_end``."""
-    bang.params = np.array(params(np.zeros(3), np.array([4.0, 0, 0])))
-    kx, px = bang.exact_kernels, bang.exact_params()
+    kx = bang.family.exact_kernels
+    px = bang.family.exact_params(np.array(params(np.zeros(3), np.array([4.0, 0, 0]))))
     with pytest.raises(ValueError, match="never left"):
         MultiArcShooting(kx, px, [("enter", 0)])
     shoot = MultiArcShooting(kx, px, [("enter", 0)], open_end=True)
@@ -267,13 +267,13 @@ def test_anchored_extremals_start_on_an_exact_entry(smooth: Homotopy) -> None:
     assert len(anchored) >= 10
     for e, name in anchored:
         shoot, v = gen.shooting_of(e)
-        _, _, segs = shoot._evaluate(v, jac=False)
+        segs = shoot.evaluate(v).segments
         c = k.CONSTRAINT_NAMES.index(name)
         entries = [(cc, val[0]) for (kind, cc), val in zip([a for a in e.arcs if a[0] == "enter"], e.values,
                                                            strict=True)]
         t_in = next(t for cc, t in entries if cc == c)
-        before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-        assert abs(np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]) < 1e-7
+        before = next(sg for sg in segs if sg.kind is None and abs(sg.t_end - t_in) < 1e-12)
+        assert abs(np.atleast_1d(k.constraint_rate(t_in, before.flow.z, p))[c]) < 1e-7
 
 
 def test_a_constructed_anchor_is_a_peak_of_the_limit(smooth: Homotopy) -> None:
@@ -313,10 +313,10 @@ def test_the_entry_rows_have_exact_jacobians(smooth: Homotopy) -> None:
     checked = 0
     for e in samples:
         shoot, v = gen.shooting_of(e)
-        _, _, segs = shoot._evaluate(v, jac=False)
+        segs = shoot.evaluate(v).segments
         for (_kind, c), (t_in, _, _) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
-            before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            z = np.asarray(before[-1].z, dtype=float)
+            before = next(sg for sg in segs if sg.kind is None and abs(sg.t_end - t_in) < 1e-12)
+            z = np.asarray(before.flow.z, dtype=float)
             # Off the junction a little, where every row is smooth.
             z = z + 1e-3 * np.random.default_rng(checked).normal(size=len(z)) * np.abs(z).clip(1e-2)
             for gap in (False, True):
@@ -339,21 +339,17 @@ def test_the_entry_rows_have_exact_jacobians(smooth: Homotopy) -> None:
     assert checked >= 3
 
 
-def test_the_jacobian_carries_exact_start_columns(monkeypatch: pytest.MonkeyPatch, smooth: Homotopy) -> None:
+def test_the_jacobian_carries_exact_start_columns(smooth: Homotopy) -> None:
     """The fixed start's columns of the multi-arc Jacobian come from the STM
-    (``start_columns``, used by the projection's ``vary_start``): they agree with a
+    (``start_states``, used by the projection's ``vary_start``): they agree with a
     central difference in ``x0``, and the unknowns' columns are unchanged."""
     gen, samples = generate(smooth, 40, seed=1)
     e = next(s for s in samples if s.arcs)
     shoot, v = gen.shooting_of(e)
-    _, j0, _ = shoot._evaluate(v, jac=True)
-    monkeypatch.setattr(shoot, "start_columns", (0, 1, 2), raising=False)
-    try:
-        res, jac, _ = shoot._evaluate(v, jac=True)
-    finally:
-        shoot.start_columns = ()
+    _, j0 = shoot.residual_jacobian(v)
+    here = shoot.linearize(v, start_states=(0, 1, 2))
+    res, jac = here.residual, here.jacobian
     n = shoot.n_unknowns
-    assert jac is not None
     assert jac.shape == (len(res), n + 3) and np.array_equal(jac[:, :n], j0)
     x0 = shoot.x0.copy()
     for j, i in enumerate((0, 1, 2)):
@@ -367,7 +363,6 @@ def test_the_jacobian_carries_exact_start_columns(monkeypatch: pytest.MonkeyPatc
         # The residual carries the integrator's noise (about 1e-8), which the difference
         # divides by 2h; its truncation is O(h^2). The tolerance is the exact-Jacobian
         # test's below.
-        assert jac is not None
         assert np.allclose(jac[:, n + j], (out[0] - out[1]) / (2 * h), rtol=1e-3, atol=2e-4)
 
 
@@ -380,7 +375,7 @@ def test_multiple_shooting_has_an_exact_jacobian_and_the_same_answer(smooth: Hom
     pol.nodes, pol.continuation = 3, False
     shoot = pol._shooting(e.x0, e.xf, e.arcs)
     v = pol.carried(shoot, e, e.x0, e.xf)
-    assert shoot.n_nodes == 2 * (len(e.arcs) + 1) and len(v) == shoot.n_unknowns
+    assert shoot.layout.n_nodes == 2 * (len(e.arcs) + 1) and len(v) == shoot.n_unknowns
     assert np.max(np.abs(shoot.residual(v))) < 1e-7        # nodes on the trajectory: no defects
     w = v + 1e-6 * np.random.default_rng(0).normal(size=len(v)) * np.abs(v).clip(1e-3)
     _res, jac = shoot.residual_jacobian(w)
@@ -454,7 +449,7 @@ def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth: H
     assert isinstance(r, HomotopySuccess), r.message
     values = [arc_values(a) for a in r.shooting.unpack_arcs(r.solution.v)]
     assert values[0][0] < 1e-6
-    kx, p = smooth.exact_kernels, smooth.exact_params()
+    kx, p = smooth.family.exact_kernels, smooth.family.exact_params(np.array(params(start, end)))
     shoot = MultiArcShooting(kx, p, [("start", "a_max"), ("exit", "a_max"), ("boundary", "a_min")])
     shoot.tangent_junctions = True
     v = shoot.pack_arcs(r.solution.v[:shoot.n_base], [(0.0, values[0][1], np.zeros(1)), values[1]])

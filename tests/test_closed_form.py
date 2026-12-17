@@ -126,7 +126,8 @@ def test_a_solve_is_the_same_with_closed_free_arcs(kernel_cache: "Path") -> None
                 r = h.solve([1.0, 0.3, 1.0, 2.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
         finally:
             MultiArcShooting.closed_free_default = before
-        assert isinstance(r, HomotopySuccess) and (r.shooting._chains is not None) == on
+        assert isinstance(r, HomotopySuccess) and isinstance(r.shooting, MultiArcShooting)
+        assert (r.shooting.chains is not None) == on
         out.append((float(r.solution.tf), r.arcs))
     assert out[0][1] == out[1][1]
     assert abs(out[0][0] - out[1][0]) < 1e-10

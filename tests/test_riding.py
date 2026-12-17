@@ -267,7 +267,7 @@ def test_minimum_time_through_run_time_arcs(kernel_cache: "Path", taus: tuple[fl
     # The same answers as the symbolic route: the benchmark's times, seeded with no draws.
     with pytest.warns(UserWarning, match="not unique"):
         h = Homotopy(examples.two_link_arm_min_time(), cache_dir=kernel_cache, outline_above=0)
-    assert h.kr.system.riding is not None
+    assert h.family.kr.system.riding is not None
     r = h.solve([1, 1, 1, 1, 1.5, 1.0, 1.0, *taus], ([-3] * 6, [3] * 6), (1.0, 20.0))
     assert isinstance(r, HomotopySuccess) and r.tries == 0
     assert r.solution.tf == pytest.approx(t_f, abs=2e-6)

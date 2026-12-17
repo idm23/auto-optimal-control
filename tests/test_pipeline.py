@@ -1,35 +1,29 @@
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import NoReturn
 
 import numpy as np
 from numpy.typing import NDArray
 
-from auto_optimal_control.homotopy import Homotopy
 from auto_optimal_control.route.contexts import STEP_FAILED_SIZE, RouteState, StepContext
-from auto_optimal_control.route.diagnostics import Diagnostics
 from auto_optimal_control.route.pipeline import Pipeline, default_pipelines, is_on
+from auto_optimal_control.route.rules import RULES
+from auto_optimal_control.route.solve import Solve
 from auto_optimal_control.shooting import MultiArcShooting, ShootingSolution, SingleShooting
+from tests.route_stubs import stub_solver
 
 
-def _h(**switches: bool) -> Homotopy:
-    """The little of a Homotopy that the step's rules read: every rule's switch off but
-    those named, with nothing compiled."""
-    from auto_optimal_control.route.rules import RULES
-    h = Homotopy.__new__(Homotopy)
+def _h(**switches: bool) -> Solve:
+    """A solve with every rule's switch off but those named, and nothing compiled."""
+    h = stub_solver()
     for r in RULES:
         name = r.switch.partition("=")[0]
-        if not name.startswith("MultiArcShooting.") and r.switch != "always":
-            setattr(h, name, False)
-    h.portfolio = []
-    h.contraction_target = 0.25
-    h.verbose = False
-    h.diagnostics = Diagnostics()
-    for k, v in switches.items():
-        setattr(h, k, v)
-    return h
+        if "." not in name and r.switch != "always":
+            setattr(h.settings, name, False)
+    return h.with_settings(replace(h.settings, portfolio=[], contraction_target=0.25, **switches))
 
 
-def _ctx(h: Homotopy, located: float | None = None) -> StepContext:
+def _ctx(h: Solve, located: float | None = None) -> StepContext:
     """A step's context with no route behind it: the rules tested here read only the
     step's numbers, and the route's own fields are never reached."""
     v0 = np.array([1.0, 2.0])
@@ -65,7 +59,7 @@ def test_the_predictor_composes_its_rules_best_first() -> None:
     quad = [g for got in p.collect(_ctx(on)) for g in got]
     assert len(quad) == 3 and np.allclose(quad[0], [1.1, 2.2])   # exact on a line
     quadratic = next(r for r in p.rules if r.name == "R48")
-    assert not is_on(quadratic, off) and is_on(quadratic, on)
+    assert not is_on(quadratic, off.settings) and is_on(quadratic, on.settings)
 
 
 def test_a_failed_step_takes_the_first_rule_that_answers() -> None:

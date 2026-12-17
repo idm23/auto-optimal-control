@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
+from auto_optimal_control.route import arc_values, event_margins, handovers, junctions, tangents
 from auto_optimal_control.route.contexts import (
     PREDICT,
     STEP_ACCEPTED_CAP,
@@ -80,8 +81,8 @@ def exact_tangent_at(
         if s_ == s and np.array_equal(v_, v):
             return t_
     le0, off0, le1, off1 = ctx.leg
-    t = ctx.homotopy._exact_tangent(sh, v, le1 - le0,
-                                    np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
+    t = tangents.exact_tangent(ctx.solver, sh, v, le1 - le0,
+                               np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
     mem.append((s, np.array(v, dtype=float), t))
     del mem[:-3]
     return t
@@ -92,7 +93,7 @@ def exact_margins(
     tangent: NDArray[np.float64] | None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
     """The margins at the solution ``v`` of ``sh`` and their exact rates along the leg
-    (Lemmas WS and OF, the envelope theorem: :meth:`Homotopy._margin_rates`), or None.
+    (Lemmas WS and OF, the envelope theorem: :func:`event_margins.margin_rates`), or None.
 
     Parameters
     ----------
@@ -113,11 +114,11 @@ def exact_margins(
     from auto_optimal_control.route.constants import FAILURES
     if tangent is None or ctx.leg is None:
         return None
-    h = ctx.homotopy
+    solver = ctx.solver
     le0, off0, le1, off1 = ctx.leg
     try:
-        return h._margin_rates(sh, v, h._arcs_of(sh, v)[0], tangent, le1 - le0,
-                               np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
+        return event_margins.margin_rates(solver, sh, v, arc_values.arcs_of(sh, v)[0], tangent, le1 - le0,
+                                          np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
     except FAILURES:                    # an evaluation that fails predicts nothing
         return None
 
@@ -132,13 +133,13 @@ class ExactTangentPredictor:
 
     def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         """The guess from the exact tangents at the last solutions."""
-        h = ctx.homotopy
+        solver = ctx.solver
         if ctx.leg is None or ctx.sh0 is None or not ctx.f > ctx.frac:
             return None
         t1 = exact_tangent_at(ctx, ctx.frac, ctx.sh0, ctx.v0)
         if t1 is None:
             return None
-        h.diagnostics.fired("R95")
+        solver.diagnostics.fired("R95")
         s1, v1, f = ctx.frac, np.asarray(ctx.v0, dtype=float), ctx.f
         prev = ctx.prev
         if prev is not None and prev[2] == ctx.arcs and s1 > prev[0]:
@@ -170,7 +171,8 @@ class TangentPredictor:
 
     def act(self, ctx: StepContext) -> list[NDArray[np.float64]] | None:
         """The guess along the tangent, after a change of structure."""
-        prev, h = ctx.prev, ctx.homotopy
+        solver = ctx.solver
+        prev = ctx.prev
         if ctx.memory.pred_order is not None:
             return None                    # R95's exact tangent is there
         if prev is not None and prev[2] == ctx.arcs and ctx.frac > prev[0]:
@@ -182,11 +184,11 @@ class TangentPredictor:
         if not isinstance(sh0, MultiArcShooting):
             return None
         le0, off0, le1, off1 = ctx.leg
-        tangent = h._exact_tangent(sh0, np.asarray(v0, dtype=float), le1 - le0,
-                                   np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
+        tangent = tangents.exact_tangent(solver, sh0, np.asarray(v0, dtype=float), le1 - le0,
+                                         np.asarray(off1, dtype=float) - np.asarray(off0, dtype=float))
         if tangent is None:
             return None
-        h.diagnostics.fired("R93")
+        solver.diagnostics.fired("R93")
         return [v0 + (ctx.f - ctx.frac) * tangent]
 
 
@@ -211,7 +213,7 @@ class LocatedBirth:
         """The step to the birth that was located."""
         if ctx.located is None:
             return None
-        ctx.homotopy._detail(f"    birth located at {ctx.located:.2f} of the step")
+        ctx.solver.log.detail(f"    birth located at {ctx.located:.2f} of the step")
         ctx.memory.natural = ctx.f - ctx.frac       # R65: the step before the cut
         return (ctx.f - ctx.frac) * ctx.located
 
@@ -227,9 +229,9 @@ class ContractionCut:
         tf = ctx.theta_far
         if tf is None or tf[0] is None or not np.isfinite(tf[0]):
             return None
-        h = ctx.homotopy
+        solver = ctx.solver
         return (ctx.f - ctx.frac) * float(np.clip(
-            (h.contraction_target / tf[0]) ** (1.0 / tf[1]), 0.1, 0.5))
+            (solver.settings.contraction_target / tf[0]) ** (1.0 / tf[1]), 0.1, 0.5))
 
 
 class Halve:
@@ -239,7 +241,7 @@ class Halve:
 
     def act(self, ctx: StepContext) -> float | None:
         """Half the step that failed."""
-        if getattr(ctx.homotopy, "step_memory", False):
+        if ctx.solver.settings.step_memory:
             ctx.memory.fail_ds, ctx.memory.since_fail = ctx.f - ctx.frac, 0
         return ctx.ds * 0.5
 
@@ -271,9 +273,10 @@ class Grow:
 
     def act(self, ctx: StepContext) -> float | None:
         """The step after a success: half as long again, unless a rule holds it back."""
-        h, mem = ctx.homotopy, ctx.memory
+        solver = ctx.solver
+        mem = ctx.memory
         nxt = ctx.ds * 1.5
-        if getattr(h, "step_memory", False):
+        if solver.settings.step_memory:
             if ctx.changed:
                 mem.fail_ds = None
             elif mem.fail_ds is not None:
@@ -284,10 +287,10 @@ class Grow:
                     mem.fail_ds = None
         td = ctx.theta_done
         if not ctx.changed and td is not None and td[0] is not None and ctx.steered:
-            h.diagnostics.fired("R37")
+            solver.diagnostics.fired("R37")
             th, order = td[0], td[1]
             nxt = (ctx.f - ctx.frac) * float(np.clip(
-                (h.contraction_target / max(th, 1e-12)) ** (1.0 / order), 0.5, 2.0))
+                (solver.settings.contraction_target / max(th, 1e-12)) ** (1.0 / order), 0.5, 2.0))
         return min(nxt, 0.25)
 
 
@@ -301,20 +304,21 @@ class BirthAhead:
     instead of overshot. A wrong prediction fails as an uncapped step would.
 
     With R95's exact tangent the margin's rate is exact too (the envelope theorem with
-    Lemmas WS and OF: :meth:`Homotopy._margin_rates`), at the step's own solution, in
+    Lemmas WS and OF: :func:`event_margins.margin_rates`), at the step's own solution, in
     place of the secant; it needs no earlier step of the structure."""
 
     name, hook, fires = "R64", STEP_ACCEPTED_CAP, True
 
     def act(self, ctx: StepContext) -> float | None:
         """The step that ends just past the predicted birth of a limit."""
-        h, mem, st = ctx.homotopy, ctx.memory, ctx.state
-        scale = getattr(h, "_route_scale", None)
+        solver = ctx.solver
+        mem, st = ctx.memory, ctx.state
+        scale = solver.memory.route_scale
         if st is None or scale is None:
             return None
         sh, v = st.shoot, st.v
-        arcs = tuple(h._arcs_of(sh, v)[0])
-        if getattr(h, "exact_tangents", False) and ctx.leg is not None:
+        arcs = tuple(arc_values.arcs_of(sh, v)[0])
+        if solver.settings.exact_tangents and ctx.leg is not None:
             vv = np.asarray(v, dtype=float)
             got = exact_margins(ctx, sh, vv, exact_tangent_at(ctx, ctx.f, sh, vv))
             if got is not None:
@@ -323,9 +327,9 @@ class BirthAhead:
                     ok = np.isfinite(m) & np.isfinite(slope) & (m < 0) & (slope > 0)
                     if not ok.any():
                         return None
-                    cap = float(np.min(-m[ok] / slope[ok] + 0.2 * h.locate_tol / slope[ok]))
+                    cap = float(np.min(-m[ok] / slope[ok] + 0.2 * solver.settings.locate_tol / slope[ok]))
                 return cap if cap < ctx.ds else None
-        m = h._margins(sh, v, arcs) / scale
+        m = event_margins.margins(solver, sh, v, arcs) / scale
         last = mem.margins
         mem.margins = (ctx.f, m, arcs)
         if last is None or ctx.changed or last[2] != arcs:
@@ -339,14 +343,14 @@ class BirthAhead:
             ok = np.isfinite(m) & np.isfinite(m0) & (m < 0) & (slope > 0)
             if not ok.any():
                 return None
-            cap = float(np.min(-m[ok] / slope[ok] + 0.2 * h.locate_tol / slope[ok]))
+            cap = float(np.min(-m[ok] / slope[ok] + 0.2 * solver.settings.locate_tol / slope[ok]))
         return cap if cap < ctx.ds else None
 
 
 class DegeneratePoints:
     """Rule R101: two junctions that the exact tangent brings together within the next
     step are decided at their meeting, from the first-order conditions there
-    (:meth:`Homotopy._degenerate_point`): the swapped order where its gap opens, else one
+    (:func:`handovers.degenerate_point`): the swapped order where its gap opens, else one
     instant (tied). The step ends just past the meeting. A meeting is decided once."""
 
     name, hook, fires = "R101", STEP_ACCEPTED_CAP, False    # counted where it decides
@@ -354,13 +358,14 @@ class DegeneratePoints:
     def act(self, ctx: StepContext) -> float | None:
         """The step to the point where two junctions meet, if it is within reach."""
         from auto_optimal_control.route.constants import FAILURES
-        h, st = ctx.homotopy, ctx.state
+        solver = ctx.solver
+        st = ctx.state
         if st is None or ctx.leg is None or not ctx.ds > 0:
             return None
         tol = 1e-8 * max(1.0, float(np.abs(np.asarray(st.v, dtype=float)).max()))
         try:
-            got = h._degenerate_point(st.shoot, np.asarray(st.v, dtype=float), ctx.f,
-                                      ctx.leg, ctx.ds, tol)
+            got = handovers.degenerate_point(solver, st.shoot, np.asarray(st.v, dtype=float), ctx.f,
+                                             ctx.leg, ctx.ds, tol)
         except FAILURES:
             return None
         if got is None:
@@ -389,7 +394,8 @@ class EventsAhead:
     def act(self, ctx: StepContext) -> float | None:
         """The step to just past the first event the exact tangent predicts."""
         from auto_optimal_control.arcs.multi_arc import MultiArcShooting
-        h, st = ctx.homotopy, ctx.state
+        solver = ctx.solver
+        st = ctx.state
         if st is None or ctx.leg is None or not ctx.ds > 0:
             return None
         sh, v, s = st.shoot, np.asarray(st.v, dtype=float), ctx.f
@@ -402,18 +408,18 @@ class EventsAhead:
             times = np.array([sh.t0, *sh.event_times(v), sh.unpack(v)[3]])
             moved = np.array([sh.t0, *sh.event_times(v + t), sh.unpack(v + t)[3]])
             gap, rate = np.diff(times), np.diff(moved) - np.diff(times)
-            near = h._coincide() * duration
+            near = junctions.coincide(solver) * duration
             for g_, r_ in zip(gap, rate, strict=True):
                 if g_ > near and r_ < 0:
                     caps.append(g_ / -r_ + 1e-6 * duration / -r_)
-        scale = getattr(h, "_route_scale", None)
-        if scale is not None and getattr(h, "events_ahead_births", False):
+        scale = solver.memory.route_scale
+        if scale is not None and solver.settings.events_ahead_births:
             got = exact_margins(ctx, sh, v, t)
             if got is not None:
                 m0, slope = got[0] / scale, got[1] / scale
                 with np.errstate(invalid="ignore", divide="ignore"):
                     ok = np.isfinite(m0) & np.isfinite(slope) & (m0 < 0) & (slope > 0)
-                    caps.extend((-m0[ok] + 0.2 * h.locate_tol) / slope[ok])
+                    caps.extend((-m0[ok] + 0.2 * solver.settings.locate_tol) / slope[ok])
         if not caps:
             return None
         cap = float(min(caps))

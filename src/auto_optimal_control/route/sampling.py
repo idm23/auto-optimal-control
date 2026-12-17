@@ -1,6 +1,5 @@
 """A solution of the route sampled: its limits along each segment, violations and densities."""
 
-from collections.abc import Mapping
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
@@ -8,22 +7,26 @@ import numpy as np
 from numpy.typing import NDArray
 
 from auto_optimal_control.arcs.multi_arc import MultiArcShooting
-from auto_optimal_control.arcs.records import ArcTrajectory
-from auto_optimal_control.arcs.segments import sample_segment
+from auto_optimal_control.arcs.records import ArcTrajectory, KernelsAt, Segment
+from auto_optimal_control.arcs.segments import free_arc, sample_segment
 from auto_optimal_control.arcs.single import SingleShooting
+from auto_optimal_control.route import arc_values
 
 if TYPE_CHECKING:
-    from auto_optimal_control.homotopy import Homotopy
+    from auto_optimal_control.arcs.records import Tolerances
+    from auto_optimal_control.route.solver import Configured, Limits
 
 
 def free_samples(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int = 801,
+    solver: "Configured", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int = 801,
 ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
     """``[(t, g, active)]`` sampled on every segment of ``shoot`` at ``v``:
     free arcs (``active`` empty) and boundary arcs (the limits ridden).
 
     Parameters
     ----------
+    solver : Configured
+        The problem, its settings and its tolerances.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -41,29 +44,29 @@ def free_samples(
     if not isinstance(shoot, MultiArcShooting):
         x0, lam0, _, tf = shoot.unpack(v)
         z0 = np.concatenate([x0, lam0])
-        chains = shoot._closed_chains()
+        chains = shoot.closed_chains()
         if chains is not None:
             # R23 (Lemma T): the free arc's closed form at the samples.
             t = np.linspace(shoot.t0, tf, n_points)
             z, _ = chains.sample(shoot.t0, z0, t, shoot.params)
             return [(t, k.constraint_batch(t, z, shoot.params), ())]
         tr = k.trajectory(shoot.t0, z0, tf, shoot.params,
-                          n_points=n_points, constraint_events=False, rtol=self.options.rtol,
-                          atol=self.options.atol)
+                          n_points=n_points, constraint_events=False, rtol=solver.options.rtol,
+                          atol=solver.options.atol)
         return [(tr.t, tr.g, ())]
-    if getattr(self, "one_sampling", False):
+    if solver.settings.one_sampling:
         # The trajectory that R25's densities sample (memoized), split where the arc
         # changes: one integration of the solution serves both checks.
-        return self._samples_of(shoot.trajectory(v, n_points))
-    key = shoot.memo_key(v, n_points, (self.options.rtol, self.options.atol))
+        return samples_of(shoot.trajectory(v, n_points))
+    key = shoot.memo_key(v, n_points, (solver.options.rtol, solver.options.atol))
     return list(shoot.memoized("free_samples", key,
-                               lambda: self._sample_segments(shoot, v, n_points)))
+                               lambda: sample_segments(solver.options, shoot, v, n_points)))
 
 
 def samples_of(
     tr: ArcTrajectory,
 ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
-    """``_free_samples`` from a trajectory: its runs of one arc, each with the limits
+    """``sampling.free_samples`` from a trajectory: its runs of one arc, each with the limits
     it rides (none on a free arc).
 
     Parameters
@@ -86,12 +89,14 @@ def samples_of(
 
 
 def sample_segments(
-    self: "Homotopy", shoot: MultiArcShooting, v: NDArray[np.float64], n_points: int,
+    tolerances: "Tolerances", shoot: MultiArcShooting, v: NDArray[np.float64], n_points: int,
 ) -> list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]:
-    """``_free_samples`` for a multi-arc structure, without reuse.
+    """``sampling.free_samples`` for a multi-arc structure, without reuse.
 
     Parameters
     ----------
+    tolerances : Tolerances
+        Tolerances of the integration.
     shoot : MultiArcShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -104,19 +109,18 @@ def sample_segments(
     list[tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]]]
         The times, the limits' values and the limits ridden, per segment.
     """
-    _, _, segs = shoot._evaluate(np.asarray(v, dtype=float), jac=False)
-    span = segs[-1][3] - shoot.t0
+    segs = shoot.evaluate(v).segments
+    span = segs[-1].t_end - shoot.t0
     out = []
-    for kind, aid, ta, tb, za, flags, _ in segs:
-        sample = self._segment_sample(shoot, kind, aid, ta, tb, za, flags,
-                                      max(int(n_points * (tb - ta) / span), 3))
+    for seg in segs:
+        sample = segment_sample(tolerances, shoot, seg, max(int(n_points * (seg.t_end - seg.t_start) / span), 3))
         if sample is not None:
             out.append(sample)
     return out
 
 
 def densities(
-    self: "Homotopy", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int=801,
+    limits: "Limits", shoot: MultiArcShooting | SingleShooting, v: NDArray[np.float64], n_points: int=801,
 ) -> list[tuple[int, NDArray[np.float64], NDArray[np.float64], float, float]]:
     """Per order-1 boundary arc, its measure's density along it:
     ``[(c, t, eta, rise, mu_max)]``, with ``eta = -dmu/dt`` at the samples ``t`` on
@@ -126,6 +130,8 @@ def densities(
 
     Parameters
     ----------
+    limits : Limits
+        The names and orders of the path constraints.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -141,11 +147,11 @@ def densities(
     if not isinstance(shoot, MultiArcShooting):
         return []
     k, p = shoot.kernels, shoot.params
-    arcs, values = self._arcs_of(shoot, v)
+    arcs, values = arc_values.arcs_of(shoot, v)
     tr = shoot.trajectory(v, n_points)
     out = []
     for (kind, c), val in zip(arcs, values, strict=True):
-        if kind != "boundary" or self.kr.CONSTRAINT_ORDERS[c] != 1:
+        if kind != "boundary" or limits.CONSTRAINT_ORDERS[c] != 1:
             continue
         on = np.flatnonzero(tr.active[:, c] & (tr.t >= val[0]) & (tr.t <= val[1]))
         if len(on) < 3:
@@ -175,28 +181,19 @@ def densities(
 
 
 def segment_sample(
-    self: "Homotopy", shoot: MultiArcShooting, kind: str | None, aid: int | None, ta: float, tb: float,
-    za: NDArray[np.float64], flags: Mapping[int, int] | None, m: int,
+    tolerances: "Tolerances", at: KernelsAt, seg: Segment, m: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]] | None:
     """``(t, g, active)`` at ``m`` points of one segment of a multi-arc evaluation (None
-    for a singular arc), as :meth:`_sample_segments` samples it.
+    for a singular arc), as :func:`sample_segments` samples it.
 
     Parameters
     ----------
-    shoot : MultiArcShooting
-        The shooting problem.
-    kind : str | None
-        Kind of the segment's arc, ``None`` if free.
-    aid : int | None
-        The arc's id.
-    ta : float
-        Start time.
-    tb : float
-        End time.
-    za : NDArray[np.float64]
-        States and costates at the start.
-    flags : Mapping[int, int] | None
-        The bound each held control is at.
+    tolerances : Tolerances
+        Tolerances of the integration.
+    at : KernelsAt
+        The kernels and the parameters.
+    seg : Segment
+        The segment.
     m : int
         Number of samples.
 
@@ -205,25 +202,25 @@ def segment_sample(
     tuple[NDArray[np.float64], NDArray[np.float64], tuple[int, ...]] | None
         The times, the limits' values and the limits ridden; or ``None``.
     """
-    k = shoot.kernels
+    k, (kind, aid, ta, tb, za, held, _) = at.kernels, seg
     if kind is None:
-        tr = k.trajectory(ta, za, tb, shoot.params, n_points=m, constraint_events=False,
-                          arc=shoot._free_arc(ta, za, flags or {}), frozen=sorted(flags or {}),
-                          rtol=self.options.rtol, atol=self.options.atol)
+        tr = k.trajectory(ta, za, tb, at.params, n_points=m, constraint_events=False,
+                          arc=free_arc(at, ta, za, held or {}), frozen=sorted(held or {}),
+                          rtol=tolerances.rtol, atol=tolerances.atol)
         return tr.t, tr.g, ()
     if kind == "boundary":
         assert aid is not None, "a boundary segment names its limit"
-        ts, zs = sample_segment(k.BoundaryDynamics(aid, shoot.params), ta, tb, za, m,
-                                method="DOP853", rtol=self.options.rtol,
-                                atol=self.options.atol)
-        g = np.array([k.constraint(ti, zi, shoot.params)
+        ts, zs = sample_segment(k.BoundaryDynamics(aid, at.params), ta, tb, za, m,
+                                method="DOP853", rtol=tolerances.rtol,
+                                atol=tolerances.atol)
+        g = np.array([k.constraint(ti, zi, at.params)
                       for ti, zi in zip(ts, zs, strict=True)]).reshape(len(ts), -1)
         return ts, g, tuple(k.arc_constraints(aid))
     return None
 
 
 def free_violations(
-    self: "Homotopy",
+    solver: "Configured",
     shoot: MultiArcShooting | SingleShooting,
     v: NDArray[np.float64],
     scale: NDArray[np.float64],
@@ -234,6 +231,8 @@ def free_violations(
 
     Parameters
     ----------
+    solver : Configured
+        The problem, its settings and its tolerances.
     shoot : MultiArcShooting | SingleShooting
         The shooting problem.
     v : NDArray[np.float64]
@@ -249,8 +248,8 @@ def free_violations(
         The limit, the start, the end and the peak of each violation.
     """
     out = []
-    for t, g, active in self._free_samples(shoot, v):
-        for c in range(self.nc):
+    for t, g, active in free_samples(solver, shoot, v):
+        for c in range(solver.family.nc):
             if c in active:
                 continue
             # Above rounding at tangential junctions.

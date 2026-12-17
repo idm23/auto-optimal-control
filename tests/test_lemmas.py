@@ -8,8 +8,10 @@ import pytest
 from numpy.typing import NDArray
 
 from auto_optimal_control import examples
+from auto_optimal_control.arcs.segments import Front, propagate_segment
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
+from auto_optimal_control.route import exact_solves
 from auto_optimal_control.shooting import MultiArcShooting
 from auto_optimal_control.symbolic.lemmas import LemmaFailures, LimitObjects, check
 
@@ -25,7 +27,7 @@ def axis(kernel_cache: "Path") -> "tuple[Homotopy, HomotopySuccess]":
         warnings.simplefilter("ignore")
         h = Homotopy(examples.jerk_limited_move(), cache_dir=kernel_cache, policy=SecondaryCost(),
                      outline_above=0)
-    h.check_lemmas = True
+    h.settings.check_lemmas = True
     r = h.solve([1.0, 0.3, 1.0, 2.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
     assert isinstance(r, HomotopySuccess), r.message
     return h, r
@@ -62,7 +64,7 @@ def test_the_oracles_catch_a_wrong_jump(axis: "tuple[Homotopy, HomotopySuccess]"
     _, r = axis
     sh, v = r.shooting, r.solution.v.copy()
     assert isinstance(sh, MultiArcShooting)
-    sl = sh._arc_slices[0]
+    sl = sh.layout.slices[0]
     v[sl.stop - 1] *= 1.2
     bad = check(sh, v)
     assert bad.j + bad.e + bad.h > 0
@@ -75,7 +77,7 @@ def drift(kernel_cache: "Path") -> Homotopy:
         warnings.simplefilter("ignore")
         h = Homotopy(examples.drift_limited_axis(), cache_dir=kernel_cache, policy=SecondaryCost(),
                      outline_above=0)
-    h.check_lemmas = True
+    h.settings.check_lemmas = True
     return h
 
 
@@ -107,16 +109,16 @@ def test_the_flow_through_an_arc_is_smooth_through_zero_width(drift: Homotopy) -
     sh = r.shooting
     assert isinstance(sh, MultiArcShooting) and sh.backward_segments
     assert isinstance(r, HomotopySuccess)
-    _, _, segs = sh._evaluate(np.asarray(r.solution.v), jac=False)
-    _, c, t_in, _, z_in, _, _ = next(sg for sg in segs if sg[0] == "boundary")
+    ride = next(sg for sg in sh.evaluate(r.solution.v).segments if sg.kind == "boundary")
+    t_in = ride.t_start
     t1 = t_in + 0.05
-    zero, unchained = np.zeros(1), np.empty((0, 0))          # no Jacobian: D is not chained
+    zero = np.zeros(1)
+    start = Front(t_in, zero, ride.z_start, np.empty((0, 0)))          # no Jacobian: D is not chained
 
     def through(w: float) -> NDArray[np.float64]:
-        ride, _ = sh._segment("boundary", c, t_in, zero, z_in, unchained, t_in + w, zero, False)
-        free, _ = sh._segment(None, None, t_in + w, zero, ride.z, unchained, t1, zero, False,
-                              flags={})
-        return free.z
+        _, left_at = propagate_segment(sh, "boundary", ride.arc, start, t_in + w, zero)
+        _, end = propagate_segment(sh, None, None, left_at, t1, zero)
+        return end.z
 
     h = 1e-5
     zs = {k: through(k * h) for k in (-2, -1, 1, 2)}
@@ -129,15 +131,16 @@ def test_the_flow_through_an_arc_is_smooth_through_zero_width(drift: Homotopy) -
 
 def test_an_answer_out_of_order_is_rejected(drift: Homotopy) -> None:
     """An answer whose junctions are out of order is rejected."""
-    r = drift.solve([1.0, 0.5, 0.5, 2.0], ([-1.0] * 3, [1.0] * 3), (0.5, 40.0))
+    at = drift.at([1.0, 0.5, 0.5, 2.0])
+    r = drift.solve(at.params, ([-1.0] * 3, [1.0] * 3), (0.5, 40.0))
     assert isinstance(r, HomotopySuccess), r.message
     sh, sol = r.shooting, r.solution
     assert isinstance(sh, MultiArcShooting)
     assert sol is not None
-    assert drift._verdict(sh, sol) is None
+    assert exact_solves.verdict(at, sh, sol) is None
     assert sh.in_order(sol.v)
     bad = sol.__class__(**{**sol.__dict__, "v": sol.v.copy()})
-    sl = sh._arc_slices[0]
+    sl = sh.layout.slices[0]
     assert bad is not None
     bad.v[sl.start + 1] = bad.v[sl.start] - 1e-3
-    assert drift._verdict(sh, bad) == "junctions out of order"
+    assert exact_solves.verdict(at, sh, bad) == "junctions out of order"
