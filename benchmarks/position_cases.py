@@ -50,19 +50,50 @@ FRACTION, FLOOR = 0.01, 1e-3       # an overshoot binds above 1% of the move and
 
 
 def bases() -> list[str]:
-    """The census cases whose answers may overshoot, in the census's order."""
+    """The census cases whose answers may overshoot, in the census's order.
+
+    Returns
+    -------
+    list[str]
+        The names.
+    """
     return ([f"goal{i}@{p}" for i in range(10) for p in (90, 80, 70)]
             + [f"rest{i}" for i in range(15)] + list(arm_census.RATE_CASES))
 
 
 def pct_of(base: str) -> int:
+    """How much of the overshoot a case's position limits leave, in percent.
+
+    Parameters
+    ----------
+    base : str
+        The case's name.
+
+    Returns
+    -------
+    int
+        The percentage.
+    """
     if "@" in base:
         return int(base.split("@")[1])
     return REST_PCTS[int(base.lstrip("vrest")) % 3]
 
 
 def limits(q: NDArray[np.float64], pct: int) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]:
-    """``(q_min, q_max, binding)`` from a sampled answer ``q`` (samples x joints)."""
+    """``(q_min, q_max, binding)`` from a sampled answer ``q`` (samples x joints).
+
+    Parameters
+    ----------
+    q : NDArray[np.float64]
+        The joint angles of the answer without limits, a row per sample.
+    pct : int
+        How much of the overshoot is left, in percent.
+
+    Returns
+    -------
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]
+        The lower limits, the upper limits and which joints they bind.
+    """
     lo, hi = np.minimum(q[0], q[-1]), np.maximum(q[0], q[-1])
     move = hi - lo
     over_hi, over_lo = q.max(axis=0) - hi, lo - q.min(axis=0)
@@ -74,6 +105,13 @@ def limits(q: NDArray[np.float64], pct: int) -> tuple[NDArray[np.float64], NDArr
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    """Write the position cases.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+    """
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(Path(__file__).with_name("position_cases.json")))

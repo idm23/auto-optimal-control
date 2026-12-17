@@ -33,6 +33,7 @@ def _jacobi_oscillator(free_end: bool) -> OptimalControlProblem:
 
 @pytest.fixture(scope="module", params=[False, True], ids=["fixed_end", "free_end"])
 def oscillator(request: "FixtureRequest", kernel_cache: "Path") -> "tuple[bool, Kernels]":
+    """Kernels of the Jacobi oscillator, and which of its two forms they are of."""
     return request.param, build_kernels(derive(_jacobi_oscillator(request.param)),
                                         cache_dir=kernel_cache)
 
@@ -41,6 +42,7 @@ def oscillator(request: "FixtureRequest", kernel_cache: "Path") -> "tuple[bool, 
 def test_conjugate_times_are_the_multiples_of_pi(
     oscillator: "tuple[bool, Kernels]", times: float, expected: int,
 ) -> None:
+    """The oscillator's conjugate times are the multiples of pi."""
     free_end, k = oscillator
     sh = SingleShooting(k, [times])
     sol = sh.solve(sh.pack([0.0], [0.0] * k.N_MULTIPLIERS))
@@ -55,6 +57,7 @@ def test_conjugate_times_are_the_multiples_of_pi(
 
 
 def test_conjugate_times_say_what_they_do_not_cover(kernel_cache: "Path") -> None:
+    """A problem the conjugate-time test does not cover is refused with a reason."""
     k = build_kernels(derive(examples.double_integrator_min_time()), cache_dir=kernel_cache)
     sh = SingleShooting(k, [1.0, 1.0, 0.0])          # u_max, x(0), v(0)
     rep = conjugate_times(sh, np.ones(sh.n_unknowns))

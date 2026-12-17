@@ -17,13 +17,15 @@ import pytest
 import sympy as sp
 from numpy.typing import NDArray
 
-from auto_optimal_control.embedding import EndpointIndex, ExtremalSet, Polisher, PolishSuccess
+from auto_optimal_control.arcs.records import arc_values
+from auto_optimal_control.embedding import EndpointIndex, ExtremalSet
 from auto_optimal_control.examples import jerk_limited_min_time
 from auto_optimal_control.generation import ExtremalGenerator, GeneratorOptions, RejectedError
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.policy import SecondaryCost
+from auto_optimal_control.polishing import Polisher, PolishSuccess
 from auto_optimal_control.problem import Box, OptimalControlProblem, PathConstraint
-from auto_optimal_control.shooting import MultiArcShooting, arc_values
+from auto_optimal_control.shooting import MultiArcShooting
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -46,16 +48,19 @@ def axis_between() -> OptimalControlProblem:
 
 
 def params(x0: NDArray[np.float64], xf: NDArray[np.float64]) -> list[float]:
+    """The parameter vector for the ends ``x0`` and ``xf``, with unit limits."""
     return [*x0, *xf, 1.0, 1.0]
 
 
 @pytest.fixture(scope="module")
 def bang(tmp_path_factory: "TempPathFactory") -> Homotopy:
+    """The axis in minimum time, solved as stated."""
     return Homotopy(axis_between(), cache_dir=tmp_path_factory.mktemp("k"), policy="as_stated")
 
 
 @pytest.fixture(scope="module")
 def smooth(tmp_path_factory: "TempPathFactory") -> Homotopy:
+    """The axis in minimum time with a secondary cost."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return Homotopy(axis_between(), cache_dir=tmp_path_factory.mktemp("k"),
@@ -78,12 +83,14 @@ def generate(
 
 @pytest.fixture(scope="module")
 def bang_set(bang: Homotopy) -> "tuple[ExtremalGenerator, list[Extremal]]":
+    """Generated bang-bang extremals, from rest and from moving starts."""
     gen, rest = generate(bang, 80)
     _, moving = generate(bang, 80, seed=1, moving=True)
     return gen, rest + moving
 
 
 def assert_valid(samples: "Sequence[Extremal]") -> None:
+    """Assert that each extremal meets every first-order condition."""
     for e in samples:
         assert e.junction_residual < 1e-9
         assert e.checks is not None
@@ -96,6 +103,7 @@ def assert_valid(samples: "Sequence[Extremal]") -> None:
 def test_generated_extremals_with_corner_entries_meet_every_condition(
     bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]",
 ) -> None:
+    """Extremals that enter their arcs at a corner meet every condition."""
     gen, samples = bang_set
     assert not gen.regular
     assert len(samples) >= 120
@@ -106,6 +114,7 @@ def test_generated_extremals_with_corner_entries_meet_every_condition(
 
 
 def test_generated_extremals_with_tangential_entries_meet_every_condition(smooth: Homotopy) -> None:
+    """Extremals that enter their arcs tangentially meet every condition."""
     gen, samples = generate(smooth, 40, seed=1)
     assert gen.regular
     assert_valid(samples)
@@ -113,11 +122,11 @@ def test_generated_extremals_with_tangential_entries_meet_every_condition(smooth
     entered = 0
     for e in samples:
         shoot, v = gen.shooting_of(e)
-        _, _, segs = shoot._evaluate(v, jac=False)
+        segs = shoot.evaluate(v).segments
         for (_kind, c), (t_in, _, pi) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
             # dg/dt = 0 at the end of the free arc before the entry: the arrival is tangential.
-            before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            rate = np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]
+            before = next(sg for sg in segs if sg.kind is None and abs(sg.t_end - t_in) < 1e-12)
+            rate = np.atleast_1d(k.constraint_rate(t_in, before.flow.z, p))[c]
             assert abs(rate) < 1e-7
             assert pi >= -1e-12
             entered += 1
@@ -127,6 +136,7 @@ def test_generated_extremals_with_tangential_entries_meet_every_condition(smooth
 def test_a_generated_extremal_solves_its_own_boundary_value_problem(
     bang: Homotopy, bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]",
 ) -> None:
+    """A generated extremal is a root of the shooting problem between its ends."""
     _gen, samples = bang_set
     pol = Polisher(bang, params)
     for e in [s for s in samples if s.arcs][:4]:
@@ -139,6 +149,7 @@ def test_a_generated_extremal_solves_its_own_boundary_value_problem(
 def test_an_arc_open_at_the_end_has_an_exact_jacobian(
     bang: Homotopy, bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]",
 ) -> None:
+    """The Jacobian is exact for an arc still held at the final time."""
     gen, samples = bang_set
     open_end = [e for e in samples if e.arcs and e.arcs[-1][0] == "enter"]
     if not open_end:
@@ -161,6 +172,7 @@ def test_an_arc_open_at_the_end_has_an_exact_jacobian(
 def test_rest_to_rest_from_the_embedding_matches_the_s_curve(
     bang: Homotopy, bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]", d: float,
 ) -> None:
+    """A rest-to-rest query of the embedding gives the closed-form S-curve."""
     gen, samples = bang_set
     data = ExtremalSet.from_extremals(samples)
     index = EndpointIndex(data, invariant=[0])
@@ -176,6 +188,7 @@ def test_rest_to_rest_from_the_embedding_matches_the_s_curve(
 def test_the_structure_at_a_query_is_voted_by_its_neighbours(
     bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]",
 ) -> None:
+    """The neighbours of a query rank the structures, and mostly name the right one."""
     _, samples = bang_set
     data = ExtremalSet.from_extremals(samples)
     held, rest = data.extremal(0), ExtremalSet.from_extremals(samples[1:])
@@ -196,6 +209,7 @@ def test_the_structure_at_a_query_is_voted_by_its_neighbours(
 def test_a_set_of_extremals_saves_and_loads(
     bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]", tmp_path: "Path",
 ) -> None:
+    """A set of extremals is the same after saving and loading."""
     _, samples = bang_set
     data = ExtremalSet.from_extremals(samples)
     data.save(tmp_path / "set.npz")
@@ -207,8 +221,9 @@ def test_a_set_of_extremals_saves_and_loads(
 
 
 def test_an_arc_left_open_needs_open_end(bang: Homotopy) -> None:
-    bang.params = np.array(params(np.zeros(3), np.array([4.0, 0, 0])))
-    kx, px = bang.exact_kernels, bang.exact_params()
+    """An arc that is never left is refused without ``open_end``."""
+    kx = bang.family.exact_kernels
+    px = bang.family.exact_params(np.array(params(np.zeros(3), np.array([4.0, 0, 0]))))
     with pytest.raises(ValueError, match="never left"):
         MultiArcShooting(kx, px, [("enter", 0)])
     shoot = MultiArcShooting(kx, px, [("enter", 0)], open_end=True)
@@ -216,6 +231,7 @@ def test_an_arc_left_open_needs_open_end(bang: Homotopy) -> None:
 
 
 def test_learned_proposals_train() -> None:
+    """The flow learns a distribution well enough to propose from it."""
     torch = pytest.importorskip("torch")
     from auto_optimal_control import learn
 
@@ -235,6 +251,7 @@ def test_learned_proposals_train() -> None:
 
 
 def test_anchored_extremals_start_on_an_exact_entry(smooth: Homotopy) -> None:
+    """An anchored extremal passes its anchor with an exact entry."""
     gen = ExtremalGenerator.from_homotopy(smooth, params(np.zeros(3), np.zeros(3)))
     k, p = gen.kernels, gen.params
     rng = np.random.default_rng(2)
@@ -250,16 +267,17 @@ def test_anchored_extremals_start_on_an_exact_entry(smooth: Homotopy) -> None:
     assert len(anchored) >= 10
     for e, name in anchored:
         shoot, v = gen.shooting_of(e)
-        _, _, segs = shoot._evaluate(v, jac=False)
+        segs = shoot.evaluate(v).segments
         c = k.CONSTRAINT_NAMES.index(name)
         entries = [(cc, val[0]) for (kind, cc), val in zip([a for a in e.arcs if a[0] == "enter"], e.values,
                                                            strict=True)]
         t_in = next(t for cc, t in entries if cc == c)
-        before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-        assert abs(np.atleast_1d(k.constraint_rate(t_in, before[-1].z, p))[c]) < 1e-7
+        before = next(sg for sg in segs if sg.kind is None and abs(sg.t_end - t_in) < 1e-12)
+        assert abs(np.atleast_1d(k.constraint_rate(t_in, before.flow.z, p))[c]) < 1e-7
 
 
 def test_a_constructed_anchor_is_a_peak_of_the_limit(smooth: Homotopy) -> None:
+    """A constructed anchor is where the limit's function peaks."""
     # Drawn costates saturate the free jerk, and half the draws would bend the wrong
     # way; the anchor is built so the free motion meets the limit from inside.
     gen = ExtremalGenerator.from_homotopy(smooth, params(np.zeros(3), np.zeros(3)))
@@ -275,6 +293,7 @@ def test_a_constructed_anchor_is_a_peak_of_the_limit(smooth: Homotopy) -> None:
 
 
 def test_an_integration_past_its_evaluation_budget_rejects_the_draw(smooth: Homotopy) -> None:
+    """A draw whose integration runs past its budget is rejected."""
     # A stiff or stalled integration must end the draw, not run on.
     gen = ExtremalGenerator.from_homotopy(smooth, params(np.zeros(3), np.zeros(3)))
     gen.max_nfev = 5
@@ -294,10 +313,10 @@ def test_the_entry_rows_have_exact_jacobians(smooth: Homotopy) -> None:
     checked = 0
     for e in samples:
         shoot, v = gen.shooting_of(e)
-        _, _, segs = shoot._evaluate(v, jac=False)
+        segs = shoot.evaluate(v).segments
         for (_kind, c), (t_in, _, _) in zip([a for a in e.arcs if a[0] == "enter"], e.values, strict=True):
-            before = next(sg for sg in segs if sg[0] is None and abs(sg[3] - t_in) < 1e-12)
-            z = np.asarray(before[-1].z, dtype=float)
+            before = next(sg for sg in segs if sg.kind is None and abs(sg.t_end - t_in) < 1e-12)
+            z = np.asarray(before.flow.z, dtype=float)
             # Off the junction a little, where every row is smooth.
             z = z + 1e-3 * np.random.default_rng(checked).normal(size=len(z)) * np.abs(z).clip(1e-2)
             for gap in (False, True):
@@ -320,21 +339,17 @@ def test_the_entry_rows_have_exact_jacobians(smooth: Homotopy) -> None:
     assert checked >= 3
 
 
-def test_the_jacobian_carries_exact_start_columns(monkeypatch: pytest.MonkeyPatch, smooth: Homotopy) -> None:
+def test_the_jacobian_carries_exact_start_columns(smooth: Homotopy) -> None:
     """The fixed start's columns of the multi-arc Jacobian come from the STM
-    (``start_columns``, used by the projection's ``vary_start``): they agree with a
+    (``start_states``, used by the projection's ``vary_start``): they agree with a
     central difference in ``x0``, and the unknowns' columns are unchanged."""
     gen, samples = generate(smooth, 40, seed=1)
     e = next(s for s in samples if s.arcs)
     shoot, v = gen.shooting_of(e)
-    _, j0, _ = shoot._evaluate(v, jac=True)
-    monkeypatch.setattr(shoot, "start_columns", (0, 1, 2), raising=False)
-    try:
-        res, jac, _ = shoot._evaluate(v, jac=True)
-    finally:
-        shoot.start_columns = ()
+    _, j0 = shoot.residual_jacobian(v)
+    here = shoot.linearize(v, start_states=(0, 1, 2))
+    res, jac = here.residual, here.jacobian
     n = shoot.n_unknowns
-    assert jac is not None
     assert jac.shape == (len(res), n + 3) and np.array_equal(jac[:, :n], j0)
     x0 = shoot.x0.copy()
     for j, i in enumerate((0, 1, 2)):
@@ -348,11 +363,11 @@ def test_the_jacobian_carries_exact_start_columns(monkeypatch: pytest.MonkeyPatc
         # The residual carries the integrator's noise (about 1e-8), which the difference
         # divides by 2h; its truncation is O(h^2). The tolerance is the exact-Jacobian
         # test's below.
-        assert jac is not None
         assert np.allclose(jac[:, n + j], (out[0] - out[1]) / (2 * h), rtol=1e-3, atol=2e-4)
 
 
 def test_multiple_shooting_has_an_exact_jacobian_and_the_same_answer(smooth: Homotopy) -> None:
+    """Multiple shooting has an exact Jacobian and gives single shooting's answer."""
     _gen, samples = generate(smooth, 40, seed=1)
     e = max((s for s in samples if s.arcs and s.arcs[-1][0] == "exit"),
             key=lambda s: min(b - a for a, b, _ in s.values))
@@ -360,7 +375,7 @@ def test_multiple_shooting_has_an_exact_jacobian_and_the_same_answer(smooth: Hom
     pol.nodes, pol.continuation = 3, False
     shoot = pol._shooting(e.x0, e.xf, e.arcs)
     v = pol.carried(shoot, e, e.x0, e.xf)
-    assert shoot.n_nodes == 2 * (len(e.arcs) + 1) and len(v) == shoot.n_unknowns
+    assert shoot.layout.n_nodes == 2 * (len(e.arcs) + 1) and len(v) == shoot.n_unknowns
     assert np.max(np.abs(shoot.residual(v))) < 1e-7        # nodes on the trajectory: no defects
     w = v + 1e-6 * np.random.default_rng(0).normal(size=len(v)) * np.abs(v).clip(1e-3)
     _res, jac = shoot.residual_jacobian(w)
@@ -382,6 +397,7 @@ def test_multiple_shooting_has_an_exact_jacobian_and_the_same_answer(smooth: Hom
 def test_an_answer_can_join_the_set_it_came_from(
     bang: Homotopy, bang_set: "tuple[ExtremalGenerator, Sequence[Extremal]]",
 ) -> None:
+    """A solved query can be added to the set that proposed it."""
     _, samples = bang_set
     e = next(s for s in samples if s.arcs and s.arcs[-1][0] == "exit")
     pol = Polisher(bang, params)
@@ -394,6 +410,7 @@ def test_an_answer_can_join_the_set_it_came_from(
 
 
 def test_an_anchored_extremal_can_be_made_to_start_at_rest(smooth: Homotopy) -> None:
+    """An anchored extremal can be moved to a start at rest."""
     gen = ExtremalGenerator.from_homotopy(smooth, params(np.zeros(3), np.zeros(3)))
     rng = np.random.default_rng(3)
     kept = []
@@ -409,6 +426,7 @@ def test_an_anchored_extremal_can_be_made_to_start_at_rest(smooth: Homotopy) -> 
 
 
 def test_the_quasimetric_obeys_the_triangle_inequality_untrained() -> None:
+    """The quasimetric obeys the triangle inequality before any training."""
     torch = pytest.importorskip("torch")
     from auto_optimal_control import learn
 
@@ -423,6 +441,7 @@ def test_the_quasimetric_obeys_the_triangle_inequality_untrained() -> None:
 
 
 def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth: Homotopy) -> None:
+    """An arc held from the start agrees with one after a vanishing free stretch."""
     # On a_max at t0, a free stretch of 2e-9 s before the arc is the old way to say it.
     start = np.array([0.0, 0.0, 1.0])
     end = np.array([3.0, 0.0, 0.0])
@@ -430,7 +449,7 @@ def test_an_arc_ridden_from_the_start_matches_a_vanishing_free_stretch(smooth: H
     assert isinstance(r, HomotopySuccess), r.message
     values = [arc_values(a) for a in r.shooting.unpack_arcs(r.solution.v)]
     assert values[0][0] < 1e-6
-    kx, p = smooth.exact_kernels, smooth.exact_params()
+    kx, p = smooth.family.exact_kernels, smooth.family.exact_params(np.array(params(start, end)))
     shoot = MultiArcShooting(kx, p, [("start", "a_max"), ("exit", "a_max"), ("boundary", "a_min")])
     shoot.tangent_junctions = True
     v = shoot.pack_arcs(r.solution.v[:shoot.n_base], [(0.0, values[0][1], np.zeros(1)), values[1]])

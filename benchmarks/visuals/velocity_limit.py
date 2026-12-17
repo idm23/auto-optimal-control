@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from literature.results import cached_kernels
 from matplotlib.artist import Artist
 from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection
@@ -29,10 +30,11 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from matplotlib.text import Text
 from numpy.typing import NDArray
-from problems import _kernels, examples
 
+from auto_optimal_control import examples
+from auto_optimal_control.arcs.records import arc_values
 from auto_optimal_control.build import running_cost
-from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, arc_values, parameter_continuation
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, parameter_continuation
 from visuals.common import (
     BLUE,
     GRID,
@@ -101,7 +103,21 @@ def _unbounded(t: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.
 
 
 def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
-    k = _kernels(examples.velocity_limited_move(bounded=True), cache_dir)
+    """Run the solve stages and keep what the animation needs.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    verbose : bool, default True
+        Log the stages.
+
+    Returns
+    -------
+    Recorded
+        The recording.
+    """
+    k = cached_kernels(examples.velocity_limited_move(bounded=True), cache_dir)
     tt = np.linspace(0, 1, N_T)
     out: Recorded = {"t": tt}
     v = SingleShooting(k, [V, 1.0, UMAX]).solve([12.0, 6.0, 0, 0]).v
@@ -196,6 +212,26 @@ class _Scene:
 def animate(
     data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
 ) -> Path:
+    """Render the recording.
+
+    Parameters
+    ----------
+    data : Recorded
+        What :func:`record` kept.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int, default 30
+        Frames per second.
+    dpi : int, default 100
+        Dots per inch.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+
+    Returns
+    -------
+    Path
+        Where it was written.
+    """
     import matplotlib.pyplot as plt
 
     style()

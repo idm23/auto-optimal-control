@@ -22,14 +22,14 @@ Keep ``workers * 3`` within the machine's *physical* cores: on hyperthreads two
 processes share a core, every case runs at about half speed, and cases near their
 wall-clock budget fail (homebox-node-1 has 8 cores: use ``--workers 2``).
 
-``--cap`` is the wall-clock budget of a whole case (``Homotopy.solve_seconds``: the
+``--cap`` is the wall-clock budget of a whole case (``Settings.solve_seconds``: the
 reversed problem and the parallel routes included), and a case over it counts as a
 failure; the census page uses ``--cap 60``. ``--solves`` caps the route's path solves
-(``Homotopy.max_path_solves``), a budget
+(``Settings.max_path_solves``), a budget
 that does not depend on the machine or its load. ``--set`` sets a Homotopy attribute
 (``--set offset_start=staggered --set width_steps=True``); ``--set
 MultiArcShooting.rate_junctions_default=False`` sets a class default; ``--rule
-R2=on`` turns a rule of ``auto_optimal_control.rules`` on or off. ``--export`` writes each case's
+R2=on`` turns a rule of ``auto_optimal_control.route.rules`` on or off. ``--export`` writes each case's
 motion for the animated census page (``docs/census.md``), with a manifest of every
 case in the directory, so new cases show up on the page by themselves. The summary
 at the end adds the counters up over all cases.
@@ -53,10 +53,11 @@ import numpy as np
 import sympy as sp
 from numpy.typing import NDArray
 
-from auto_optimal_control import examples, rules, shooting
-from auto_optimal_control.diagnostics import COUNTERS, Diagnostics
+from auto_optimal_control import examples, shooting
 from auto_optimal_control.homotopy import Homotopy, HomotopyResult, HomotopySuccess
 from auto_optimal_control.robot import GRAVITY, SIX_JOINT_LINKS, joint_torques
+from auto_optimal_control.route import rules
+from auto_optimal_control.route.diagnostics import COUNTERS, Diagnostics
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # importable from anywhere
 from census_export import ArmRow, Torques, export_case, write_manifest
@@ -139,7 +140,13 @@ def _cache(args: argparse.Namespace) -> Path | None:
 
 
 def arm() -> Homotopy:
-    """The arm of the census's own cases (after :func:`setup`)."""
+    """The arm of the census's own cases (after :func:`setup`).
+
+    Returns
+    -------
+    Homotopy
+        The solver.
+    """
     if CENSUS.arm is None:
         raise RuntimeError("arm_census.setup() first")
     return CENSUS.arm
@@ -147,13 +154,13 @@ def arm() -> Homotopy:
 
 def _configure(h: Homotopy, args: argparse.Namespace) -> None:
     """Apply the run's budget, ``--set`` and ``--rule`` to a Homotopy."""
-    h.active_set_seconds = args.seconds
-    h.solve_seconds = getattr(args, "cap", None)
+    h.settings.active_set_seconds = args.seconds
+    h.settings.solve_seconds = getattr(args, "cap", None)
     if args.solves:
-        h.max_path_solves = args.solves
-        h.active_set_seconds = float("inf")
-    h.snapshot_dir = args.snapshots
-    h.parallel_routes = args.parallel_routes
+        h.settings.max_path_solves = args.solves
+        h.settings.active_set_seconds = float("inf")
+    h.settings.snapshot_dir = args.snapshots
+    h.settings.parallel_routes = args.parallel_routes
     for item in args.set or []:
         name, value = item.split("=", 1)
         with contextlib.suppress(ValueError, SyntaxError):
@@ -161,22 +168,39 @@ def _configure(h: Homotopy, args: argparse.Namespace) -> None:
         if name.startswith("MultiArcShooting."):
             setattr(shooting.MultiArcShooting, name.split(".", 1)[1], value)
         else:
-            setattr(h, name, value)
+            setattr(h.settings, name, value)
     if getattr(args, "census_rules", False):
-        rules.apply(h)                 # rules.CENSUS_RULES, the page's configuration
+        rules.apply(h.settings)                 # rules.CENSUS_RULES, the page's configuration
     for item in args.rule or []:
         name, state = item.split("=", 1)
-        rules.set_rule(h, name, state.lower() in ("on", "1", "true"))
+        rules.set_rule(h.settings, name, state.lower() in ("on", "1", "true"))
 
 
 def rates_homotopy() -> Homotopy:
-    """The arm with joint rate limits (built on first use, configured as :func:`arm` is)."""
+    """The arm with joint rate limits (built on first use, configured as :func:`arm` is).
+
+    Returns
+    -------
+    Homotopy
+        The solver.
+    """
     return _arm_with("rates", rate_limits=True)
 
 
 def positions_homotopy(rates: bool = False) -> Homotopy:
     """The arm with joint position limits, and rate limits too with ``rates`` (built on
-    first use, configured as :func:`arm` is)."""
+    first use, configured as :func:`arm` is).
+
+    Parameters
+    ----------
+    rates : bool, default False
+        Add the rate limits too.
+
+    Returns
+    -------
+    Homotopy
+        The solver.
+    """
     if rates:
         return _arm_with("positions_rates", rate_limits=True, position_limits=True)
     return _arm_with("positions", position_limits=True)
@@ -194,7 +218,18 @@ def _arm_with(key: str, *, rate_limits: bool = False, position_limits: bool = Fa
 
 
 def obstacle_homotopy(kind: str) -> Homotopy:
-    """The arm with one obstacle of ``kind`` (built on first use, configured as :func:`arm` is)."""
+    """The arm with one obstacle of ``kind`` (built on first use, configured as :func:`arm` is).
+
+    Parameters
+    ----------
+    kind : str
+        ``"sphere"`` or ``"box"``.
+
+    Returns
+    -------
+    Homotopy
+        The solver.
+    """
     key = f"obstacle_{kind}"
     if key not in CENSUS.arms:
         args = _args()
@@ -205,7 +240,18 @@ def obstacle_homotopy(kind: str) -> Homotopy:
 
 
 def homotopy_for(name: str) -> Homotopy:
-    """The Homotopy that solves census case ``name``."""
+    """The Homotopy that solves census case ``name``.
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    Homotopy
+        The solver.
+    """
     if name in OBSTACLE_CASES:
         return obstacle_homotopy(OBSTACLE_CASES[name]["obstacle"])
     if name in POSITION_CASES:
@@ -225,14 +271,20 @@ def _torques() -> Torques:
 
 
 def setup(args: argparse.Namespace) -> None:
-    """Configure the census from its arguments and build its arm."""
+    """Configure the census from its arguments and build its arm.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed arguments.
+    """
     CENSUS.args = args
     CENSUS.export = getattr(args, "export", None)
     warnings.simplefilter("ignore")
     CENSUS.torques_of = _torques()
     h = CENSUS.arm = Homotopy(examples.six_joint_arm_min_time(), cache_dir=_cache(args))
     _configure(h, args)
-    logger.info('%s %s', "rules on:", ", ".join(n for n, on in rules.enabled(h).items() if on))
+    logger.info('%s %s', "rules on:", ", ".join(n for n, on in rules.enabled(h.settings).items() if on))
 
 
 # The free-torque solves' peaks, per goal: params() reads them from here once computed.
@@ -240,6 +292,18 @@ _FREE_TORQUES: dict[int, tuple[NDArray[np.float64], NDArray[np.float64]]] = {}
 
 
 def params(name: str) -> list[float]:
+    """The parameter vector of a case.
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    list[float]
+        The values.
+    """
     if name in OBSTACLE_CASES:
         return list(OBSTACLE_CASES[name]["params"])
     if name in POSITION_CASES:
@@ -267,13 +331,24 @@ def params(name: str) -> list[float]:
 
 
 def run(name: str) -> ArmRow:
-    """Solve case ``name``: its census row (a case that raises is a failed row)."""
+    """Solve case ``name``: its census row (a case that raises is a failed row).
+
+    Parameters
+    ----------
+    name : str
+        The case's name.
+
+    Returns
+    -------
+    ArmRow
+        The row.
+    """
     p: list[float] | None = None
     r: HomotopyResult | None = None
     try:
         p = params(name)
         h = homotopy_for(name)
-        h.snapshot_tag = name
+        h.settings.snapshot_tag = name
         t0 = time.time()
         r = h.solve(p, BOX, TS)
         solution = r.solution if isinstance(r, HomotopySuccess) else None
@@ -308,6 +383,13 @@ def run(name: str) -> ArmRow:
 
 
 def summary(rows: Sequence[ArmRow]) -> None:
+    """Log how many cases solved, and how fast.
+
+    Parameters
+    ----------
+    rows : Sequence[ArmRow]
+        The census's rows.
+    """
     ok = [r for r in rows if r["exact"]]
     secs = sorted(r["sec"] for r in ok)
     logger.info(f"solved {len(ok)} of {len(rows)}; under 60 s: {sum(s < 60 for s in secs)}; "
@@ -330,6 +412,13 @@ def summary(rows: Sequence[ArmRow]) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    """Run the census from the command line.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+    """
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")

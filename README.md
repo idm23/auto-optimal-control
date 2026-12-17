@@ -540,7 +540,7 @@ Two things make that possible, and both are automatic. A path constraint longer 
 [hybrid-variational-compiler](https://github.com/idm23/hybrid-variational-compiler)), a
 straight-line program with shared steps and automatic differentiation, instead of being differentiated as a
 SymPy tree: the first torque is 97084 operations written out, and all six are 923
-steps. And its boundary arcs are **solved at run time** (`riding.py`): one kernel solves
+steps. And its boundary arcs are **solved at run time** (`kernels/riding.py`): one kernel solves
 the linear conditions for whichever limits are ridden, instead of one symbolic
 kernel per set. There are 728 sets. With joint rate limits as well
 (`six_joint_arm_min_time(rate_limits=True)`) there are 94,424: every set of up to six
@@ -738,6 +738,27 @@ planar low-thrust transfer, the Bryson–Denham problem (an order-2 state
 limit), a velocity-limited move (an order-1 limit), a minimum-time run with
 a speed limit, a singular regulator and Goddard's rocket (singular arcs).
 
+## Layout
+
+The modules at the top of `src/auto_optimal_control` are the ones to read and to import
+from; each folder holds the parts of one of them.
+
+| Read first | What it does | Its parts |
+|---|---|---|
+| `problem.py` | states a problem | |
+| `pontryagin.py` | derives the necessary conditions | `symbolic/`: control laws, boundary arcs, expression tools, certificates, lemmas |
+| `build.py`, `codegen.py` | print, compile and load the kernels | `kernels/`: one module per group of C functions; `kernels/wrapper/`: the Cython side |
+| `shooting.py` | solves one known structure | `arcs/`: unknowns, junctions, residual and Jacobian, root finding |
+| `homotopy.py` | finds the structure from a costate distribution | `route/`: the stages of the search and its rules (`route/rules.py` lists them) |
+| `generation.py`, `embedding.py` | generate extremals and look answers up among them | `backward/`: anchors, growth, projection |
+| `learn.py` | learned proposals | `learned/`: the flow, the quasimetric, the joint embedding |
+| `policy.py`, `averaged.py`, `conjugate.py`, `polishing.py` | non-unique problems, averaged transfers, second-order tests, polishing | |
+| `numeric.py`, `direct.py` | a NumPy reference and a direct method, for comparison | |
+| `examples.py`, `arm_examples.py`, `orbits.py`, `robot.py` | problems ready to solve, and how the larger ones are built | |
+
+No code file is longer than 600 lines and every public function has a docstring, in NumPy's
+format; CI checks both.
+
 ## Tests
 
 `uv run pytest` (about a minute; it compiles every example from scratch) checks the following; `uv run pytest --runslow` (about 13 min) adds the benchmarks, the animations and the slower automatic solves:
@@ -797,18 +818,23 @@ a speed limit, a singular regulator and Goddard's rocket (singular arcs).
   - Goddard: a singular arc, and with `q ≤ 10` a boundary arc joined to a
     singular arc.
   - The jerk-limited S-curve in its four regimes, against the closed form.
+
+  An order-3 limit comes back flagged as inexact.
 - **`test_simultaneous.py`:** limits ridden at once on the two-link arm: the
   pairs derived, the pair kernels (both torque rates zero, the multiplier
   gradient against differences), structure validation, and the automatic
   solve of overlapping and nested arcs, checked by an independent
   simulation; with loose limits, the minimum-jerk quintic.
-- **`test_robot.py`:** tapes against SymPy (values, forward, reverse and second
-  derivatives), `Outlined` under substitution; the torques against the power
-  balance of an energy computed from the frames alone; arcs solved at run time
-  against the symbolic ones on the two-link arm, and on six joints against finite
-  differences and the rule that ridden limits stop changing.
-
-  An order-3 limit comes back flagged as inexact.
+- **`test_tape.py`:** tapes against SymPy (values, forward, reverse and second
+  derivatives), `Outlined` under substitution.
+- **`test_robot.py`:** the torques against the power balance of an energy computed
+  from the frames alone.
+- **`test_riding.py`, `test_arm_kernels.py`:** arcs solved at run time against the
+  symbolic ones on the two-link arm, and on six joints against finite differences and
+  the rule that ridden limits stop changing.
+- **`test_route_choices.py`, `test_route_events.py`, `test_structure_changes.py`:** the
+  search's decisions one at a time: which structure to try, where a step ends, when an
+  arc is born, split or retired.
 
 ## Benchmarks against the literature
 
@@ -997,7 +1023,7 @@ keeps a one-line summary at the bottom. The rendered videos are in
   the horizon are switches, not singular arcs; limits closer than 2% are
   joined); the active-set route changes the structure where a free arc
   violates a limit by more than 1e-6 of that limit's range along the
-  unconstrained solution, and stops after `Homotopy.active_set_seconds`
+  unconstrained solution, and stops after `Settings.active_set_seconds`
   (60 s). Both only accept structures that pass the necessary-condition
   checks. A structure it cannot read, or that needs arcs shorter than
   that, is reported with `exact = False`. It returns one extremal: the

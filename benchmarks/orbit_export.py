@@ -20,8 +20,8 @@ import numpy as np
 from analytical_astro_prop import EARTH, CanonicalUnits
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.diagnostics import DiagnosticsRecord, Json
 from auto_optimal_control.homotopy import HomotopyResult, HomotopySuccess
+from auto_optimal_control.route.diagnostics import DiagnosticsRecord, Json
 
 #: A census case (``orbit_census.case``): its family, J2, objective, thrust ``T`` and
 #: exhaust speed ``c``, parameters, the start and target orbits ``(a, e, i)``, the final
@@ -76,8 +76,18 @@ def _describe(name: str) -> dict[str, str | int]:
 def frames(
     z: NDArray[np.float64],
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """The equinoctial frame and the radial / transverse / normal frame at each row of
-    ``z = (p, f, g, h, k, L, ...)``: ``(f_hat, g_hat, w_hat, i_r, i_t)``, each ``(N, 3)``."""
+    """The equinoctial frame and the radial and transverse directions at each sample.
+
+    Parameters
+    ----------
+    z : NDArray[np.float64]
+        Equinoctial elements, a row per sample.
+
+    Returns
+    -------
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
+        The unit vectors ``f_hat``, ``g_hat``, ``w_hat``, ``i_r`` and ``i_t``, a row per sample.
+    """
     h, k, ell = z[:, 3], z[:, 4], z[:, 5]
     s2 = 1 + h ** 2 + k ** 2
     fh = np.stack([(1 + h ** 2 - k ** 2), 2 * h * k, -2 * k], 1) / s2[:, None]
@@ -88,21 +98,54 @@ def frames(
 
 
 def positions(z: NDArray[np.float64]) -> NDArray[np.float64]:
-    """The position at each row of ``z`` (in units of ``p``)."""
+    """The position at each row of ``z`` (in units of ``p``).
+
+    Parameters
+    ----------
+    z : NDArray[np.float64]
+        Equinoctial elements, a row per sample.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        The positions, a row per sample.
+    """
     p, f, g, ell = z[:, 0], z[:, 1], z[:, 2], z[:, 5]
     _, _, _, ir, _ = frames(z)
     return (p / (1 + f * np.cos(ell) + g * np.sin(ell)))[:, None] * ir
 
 
 def keplerian(z: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """``a, e, i`` at each row of ``z``."""
+    """``a, e, i`` at each row of ``z``.
+
+    Parameters
+    ----------
+    z : NDArray[np.float64]
+        Equinoctial elements, a row per sample.
+
+    Returns
+    -------
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
+        ``a``, ``e`` and ``i``.
+    """
     p, f, g, h, k = z[:, 0], z[:, 1], z[:, 2], z[:, 3], z[:, 4]
     e = np.hypot(f, g)
     return p / (1 - e ** 2), e, 2 * np.arctan(np.hypot(h, k))
 
 
 def orbit_curve(elements5: NDArray[np.float64]) -> NDArray[np.float64]:
-    """The closed orbit of ``(p, f, g, h, k)``, as ``N_ORBIT`` points."""
+    """The closed orbit of ``(p, f, g, h, k)``, as ``N_ORBIT`` points.
+
+    Parameters
+    ----------
+    elements5 : NDArray[np.float64]
+        The elements ``p, f, g, h, k``.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        The points, a row each.
+    """
     ell = np.linspace(0, 2 * np.pi, N_ORBIT + 1)
     z = np.column_stack([np.tile(np.asarray(elements5, dtype=float), (len(ell), 1)), ell])
     return positions(z)
@@ -111,11 +154,21 @@ def orbit_curve(elements5: NDArray[np.float64]) -> NDArray[np.float64]:
 def export_case(
     out_dir: str | Path, name: str, case: OrbitCase, row: CensusRow, result: HomotopyResult | None = None,
 ) -> None:
-    """Write ``<out_dir>/<name>.json``.
+    """Write a case's data for the census page, ``<out_dir>/<name>.json``.
 
-    ``case`` is the census case (:func:`orbit_census.case`): its ``family``, ``j2``,
-    ``objective``, thrust ``T``, ``params``, and the start and target orbits ``a, e, i``;
-    ``row`` the census row; ``result`` the solve result when exact."""
+    Parameters
+    ----------
+    out_dir : str | Path
+        Where the file is written.
+    name : str
+        The case's name.
+    case : OrbitCase
+        The census case.
+    row : CensusRow
+        The census row.
+    result : HomotopyResult | None, default None
+        The solve's result, when exact.
+    """
     p = np.asarray(case["params"], dtype=float)
     x0, xf = p[3:9], p[9:14]
     # The family is the case's, J2 or not (``jraise3`` is a ``raise`` case).
@@ -170,7 +223,18 @@ def export_case(
 
 
 def write_manifest(out_dir: str | Path) -> int:
-    """List every case file in ``out_dir`` in ``manifest.json``; returns how many."""
+    """List every case file in ``out_dir`` in ``manifest.json``; returns how many.
+
+    Parameters
+    ----------
+    out_dir : str | Path
+        The directory.
+
+    Returns
+    -------
+    int
+        The number of files.
+    """
     out = Path(out_dir)
     cases: list[dict[str, Json]] = []
     for f in sorted(out.glob("*.json")):

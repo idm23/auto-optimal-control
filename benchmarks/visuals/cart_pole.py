@@ -28,13 +28,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from literature.classics import CART_POLE_PARAMS, cart_pole_problem
+from literature.results import cached_kernels
 from matplotlib.artist import Artist
 from matplotlib.collections import LineCollection, PathCollection
 from matplotlib.colors import to_rgb
 from matplotlib.lines import Line2D
 from matplotlib.text import Text
 from numpy.typing import NDArray
-from problems import CART_POLE_PARAMS, _kernels, cart_pole_problem
 
 from auto_optimal_control.build import Kernels, running_cost
 from auto_optimal_control.shooting import ShootingError, ShootingSolution, SingleShooting
@@ -100,7 +101,7 @@ Iterate = tuple[NDArray[np.float64], NDArray[np.float64], float, float]
 
 def _direct_iterates(p: Sequence[float], n: int = 40) -> tuple[NDArray[np.float64], list[Iterate]]:
     """Kelly's direct method with every SLSQP iterate: (t, [(X, U, J, defect)])."""
-    from problems import _cart_pole_plant
+    from literature.classics import cart_pole_plant
     from scipy.optimize import minimize
 
     duration, umax, d = p[6], p[4], p[5]
@@ -113,10 +114,10 @@ def _direct_iterates(p: Sequence[float], n: int = 40) -> tuple[NDArray[np.float6
         xs, us = split(w)
         out: list[NDArray[np.float64]] = []
         for i in range(n):
-            fk, fk1 = _cart_pole_plant(xs[i], us[i], p), _cart_pole_plant(xs[i + 1], us[i + 1], p)
+            fk, fk1 = cart_pole_plant(xs[i], us[i], p), cart_pole_plant(xs[i + 1], us[i + 1], p)
             um = 0.5 * (us[i] + us[i + 1])
             xm = 0.5 * (xs[i] + xs[i + 1]) + h / 8 * (fk - fk1)
-            out.append(xs[i + 1] - xs[i] - h / 6 * (fk + 4 * _cart_pole_plant(xm, um, p) + fk1))
+            out.append(xs[i + 1] - xs[i] - h / 6 * (fk + 4 * cart_pole_plant(xm, um, p) + fk1))
         out += [xs[0], xs[-1] - [d, np.pi, 0, 0]]
         return np.concatenate(out)
 
@@ -157,13 +158,30 @@ def _sample(
 
 
 def record(cache_dir: Path | None = None, seed: int = 0, n_random: int = 400, verbose: bool = True) -> Recorded:
-    """Run the three solve stages and keep what the animation needs."""
+    """Run the three solve stages and keep what the animation needs.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    seed : int, default 0
+        Seed of the random draws.
+    n_random : int, default 400
+        Number of random draws.
+    verbose : bool, default True
+        Log the stages.
+
+    Returns
+    -------
+    Recorded
+        The recording.
+    """
     def say(msg: str) -> None:
         if verbose:
             logger.info(msg)
 
     start = time.perf_counter()
-    k = _kernels(cart_pole_problem(), cache_dir)
+    k = cached_kernels(cart_pole_problem(), cache_dir)
     p = np.array(CART_POLE_PARAMS)
     out: Recorded = {"params": p}
 
@@ -317,9 +335,25 @@ class _Scene:
 def animate(
     data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
 ) -> Path:
-    """Render ``data`` from :func:`record` to ``path`` (.mp4 needs ffmpeg; .gif needs Pillow).
+    """Render the recording.
 
-    With ``stills_dir``, also save the last frame of each stage as a PNG.
+    Parameters
+    ----------
+    data : Recorded
+        What :func:`record` kept.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int, default 30
+        Frames per second.
+    dpi : int, default 100
+        Dots per inch.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+
+    Returns
+    -------
+    Path
+        Where it was written.
     """
     import matplotlib.pyplot as plt
 

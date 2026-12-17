@@ -22,11 +22,13 @@ DEGENERATE = {"two_link_arm_min_time", "two_axes_min_time"}
 
 @pytest.mark.parametrize("name", list(examples.all_examples()))
 def test_only_the_degenerate_examples_are_flagged(name: str) -> None:
+    """The analysis flags the degenerate examples and no others."""
     a = analyze(examples.all_examples()[name])
     assert a.degenerate == (name in DEGENERATE), str(a)
 
 
 def test_two_axes_are_separable_and_both_slack() -> None:
+    """Two axes separate, and either may be the one with time to spare."""
     a = analyze(examples.two_axes_min_time())
     assert a.degenerate and a.separable and a.pure_minimum_time
     assert [c.controls for c in a.controlled] == [(sp.Symbol("j1", real=True),),
@@ -35,6 +37,7 @@ def test_two_axes_are_separable_and_both_slack() -> None:
 
 
 def test_torque_limits_link_the_arm_joints_but_do_not_remove_the_freedom() -> None:
+    """The arm's torque limits link its joints, and the motion is still not unique."""
     a = analyze(examples.two_link_arm_min_time())
     assert a.degenerate and not a.separable
     assert set(a.linked_by) == {"tau1_max", "tau1_min", "tau2_max", "tau2_min"}
@@ -42,6 +45,7 @@ def test_torque_limits_link_the_arm_joints_but_do_not_remove_the_freedom() -> No
 
 
 def test_one_axis_in_minimum_time_is_fine() -> None:
+    """One axis in minimum time is not degenerate."""
     a = analyze(examples.jerk_limited_move())
     assert not a.degenerate and len(a.controlled) == 1 and a.time_priced
 
@@ -61,6 +65,7 @@ def _axes(
 
 
 def test_rules() -> None:
+    """The analysis tells degenerate problems from those that only look it."""
     # Coupled through the dynamics: one component, so minimum time is fine.
     assert not analyze(_axes(lambda u1, u2, x1, x2: 1, coupled=True)).degenerate
     # Each axis priced: unique.
@@ -74,6 +79,7 @@ def test_rules() -> None:
 
 
 def test_unbounded_linear_control_is_flagged() -> None:
+    """An unbounded control that enters linearly is flagged."""
     t, x, v, u = sp.symbols("t x v u", real=True)
     p = OptimalControlProblem(time=t, states=[x, v], controls=[u], dynamics=[v, u],
                               running_cost=1, initial_state=[0, 0], final_state={x: 1, v: 0})
@@ -87,6 +93,7 @@ def test_unbounded_linear_control_is_flagged() -> None:
 
 
 def test_secondary_cost_scales_each_control_by_its_bound() -> None:
+    """The secondary cost measures each control against its bound."""
     p = examples.two_link_arm_min_time()
     q = SecondaryCost(0.01).apply(p, analyze(p))
     j1, j2 = p.controls
@@ -95,6 +102,7 @@ def test_secondary_cost_scales_each_control_by_its_bound() -> None:
 
 
 def test_resolve() -> None:
+    """Each policy's name gives its policy, and an unknown one is refused."""
     a = analyze(examples.two_axes_min_time())
     assert isinstance(resolve("auto", a), SecondaryCost)
     assert resolve("as_stated", a) is None
@@ -107,6 +115,7 @@ def test_resolve() -> None:
 
 
 def test_lexicographic_stages_split_the_axes() -> None:
+    """The lexicographic stages give each axis a problem of its own."""
     p = examples.two_axes_min_time()
     parts, final = Lexicographic(0.05).stages(p, analyze(p))
     assert [idx for _, idx in parts] == [[0, 1, 2], [3, 4, 5]]
@@ -120,6 +129,7 @@ def test_lexicographic_stages_split_the_axes() -> None:
 
 
 def test_homotopy_warns_when_it_applies_the_default() -> None:
+    """A solve that applies the default policy says so in a warning."""
     with pytest.warns(UserWarning, match="Applied the default policy"):
         h = Homotopy(examples.two_axes_min_time())
     assert isinstance(h.policy, SecondaryCost) and h.problem is not h.stated
@@ -138,6 +148,7 @@ T1 = (32 * 10.0) ** (1 / 3)        # axis 1 alone: (32 D1 / J)^(1/3)
 
 @pytest.mark.slow
 def test_two_axes_secondary_cost_approaches_the_minimum_time() -> None:
+    """The final time approaches the minimum as the secondary cost's weight falls."""
     h = Homotopy(examples.two_axes_min_time(), policy=SecondaryCost(1e-3))
     r = h.solve([1.0, 10.0, 2.0], ([-3] * 6, [3] * 6), (2.0, 20.0))
     assert isinstance(r, HomotopySuccess) and "secondary cost" in r.policy
@@ -146,6 +157,7 @@ def test_two_axes_secondary_cost_approaches_the_minimum_time() -> None:
 
 @pytest.mark.slow
 def test_two_axes_lexicographic_is_bang_bang_then_quintic() -> None:
+    """The slow axis moves bang-bang, and the other along a quintic in the same time."""
     h = Homotopy(examples.two_axes_min_time(), policy=Lexicographic(0.01))
     r = h.solve([1.0, 10.0, 2.0], ([-3] * 6, [3] * 6), (2.0, 20.0))
     assert isinstance(r, HomotopySuccess) and len(r.stages) == 2
@@ -209,6 +221,7 @@ ARM = [1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0]     # m1, m2, l1, l2, q1f, q2f, j_max
                                        ((2.2, 2.0), ("tau1_max", "tau1_min")),
                                        ((1.5, 0.4), ("tau2_max", "tau1_min", "tau2_min"))])
 def test_two_link_arm_in_minimum_time(tau: tuple[float, float], arcs: Sequence[str], kernel_cache: "Path") -> None:
+    """The two-link arm in minimum time is solved under the default policy."""
     h = Homotopy(examples.two_link_arm_min_time(), cache_dir=kernel_cache)
     r = h.solve(ARM + list(tau), ([-3] * 6, [3] * 6), (1.0, 20.0))
     assert isinstance(r, HomotopySuccess) and "secondary cost" in r.policy

@@ -53,9 +53,9 @@ if TYPE_CHECKING:
     from hybrid_variational_compiler.graph import Graph
     from numpy.random import Generator
 
+    from auto_optimal_control.arcs.records import Sampler
     from auto_optimal_control.homotopy import Costates, FinalTime, Homotopy, HomotopyResult, SolveOptions
     from auto_optimal_control.orbit_forces import ForcePerturbation
-    from auto_optimal_control.shooting import Sampler
 
 MEAN_ELEMENTS = ("p", "f", "g", "h", "k", "lam")
 _S = "_average_s"                       # the quadrature's input: the offset in eccentric longitude
@@ -65,23 +65,70 @@ _TRUE = "_true_longitude"               # a point's true longitude, for its mean
 
 
 def true_longitude(k: sp.Symbol, f: sp.Symbol, g: sp.Symbol) -> sp.Expr:
-    """The true longitude ``L`` at the eccentric longitude ``K`` (SymPy)."""
+    """The true longitude ``L`` at the eccentric longitude ``K`` (SymPy).
+
+    Parameters
+    ----------
+    k : sp.Symbol
+        Eccentric longitude ``K``.
+    f : sp.Symbol
+        The element ``f``.
+    g : sp.Symbol
+        The element ``g``.
+
+    Returns
+    -------
+    sp.Expr
+        The true longitude.
+    """
     es, ec = f * sp.sin(k) - g * sp.cos(k), f * sp.cos(k) + g * sp.sin(k)
     return k + 2 * sp.atan(es / (1 + sp.sqrt(1 - f ** 2 - g ** 2) - ec))
 
 
 def mean_from_true(f: float, g: float, ell: float) -> np.float64:
-    """The mean longitude at the true longitude ``L`` (NumPy)."""
+    """The mean longitude at the true longitude ``L`` (NumPy).
+
+    Parameters
+    ----------
+    f : float
+        The element ``f``.
+    g : float
+        The element ``g``.
+    ell : float
+        True longitude ``L``.
+
+    Returns
+    -------
+    np.float64
+        The mean longitude.
+    """
     es, ec = f * np.sin(ell) - g * np.cos(ell), f * np.cos(ell) + g * np.sin(ell)
     k = ell - 2 * np.arctan(es / (1 + np.sqrt(1 - f * f - g * g) + ec))
     return k - f * np.sin(k) + g * np.cos(k)
 
 
 def mean_longitude_partials(k: sp.Symbol, f: sp.Symbol, g: sp.Symbol) -> tuple[sp.Expr, sp.Expr, sp.Expr]:
-    """``(dlam/dL, dlam/df, dlam/dg)`` at fixed true longitude, in terms of the eccentric
-    longitude ``K`` (SymPy): ``lam = K - f sin K + g cos K`` with ``K(f, g, L)``, and
+    """Partial derivatives of the mean longitude at fixed true longitude, in SymPy.
+
+    ``(dlam/dL, dlam/df, dlam/dg)`` in terms of the eccentric longitude ``K``:
+    ``lam = K - f sin K + g cos K`` with ``K(f, g, L)``, and
     ``dL/dK = sqrt(1 - f^2 - g^2) / D``, ``D = 1 - f cos K - g sin K`` (the note's
-    Lemma A2)."""
+    Lemma A2).
+
+    Parameters
+    ----------
+    k : sp.Symbol
+        Eccentric longitude ``K``.
+    f : sp.Symbol
+        The element ``f``.
+    g : sp.Symbol
+        The element ``g``.
+
+    Returns
+    -------
+    tuple[sp.Expr, sp.Expr, sp.Expr]
+        The derivatives by ``L``, ``f`` and ``g``.
+    """
     d = 1 - f * sp.cos(k) - g * sp.sin(k)
     ell = true_longitude(k, f, g)
     d_l_d_k = sp.sqrt(1 - f ** 2 - g ** 2) / d
@@ -194,6 +241,34 @@ def averaged_transfer(
     matrix at each node, times its weight, stands in the dynamics as
     :class:`~hybrid_variational_compiler.symbolic.Outlined` atoms, so the Hamiltonian
     is linear in each node's thrust.
+
+    Parameters
+    ----------
+    objective : str, default 'time'
+        ``"time"`` or ``"fuel"``.
+    zonal_degree : int, default 2
+        Highest zonal harmonic, as a parameter each (1: a point mass).
+    free_node : bool, default False
+        Leave the target's node free: only its inclination is fixed.
+    perturbation : ForcePerturbation | None, default None
+        Other forces (:func:`~auto_optimal_control.orbit_forces.perturbation`).
+    nodes : int, default 16
+        Points per revolution in the average.
+    start : str, default 'osculating'
+        ``"osculating"``: the initial elements stand for the mean ones; ``"mean"``: they are osculating, and their mean
+        is taken.
+    name : str | None, default None
+        Name of the problem (default: from the options).
+
+    Returns
+    -------
+    OptimalControlProblem
+        The averaged problem.
+
+    Raises
+    ------
+    ValueError
+        For an unknown ``objective`` or ``start``.
     """
     if objective not in ("time", "fuel"):
         raise ValueError(f"objective is 'time' or 'fuel', not {objective!r}")
@@ -296,7 +371,34 @@ def mean_elements(
     antiderivative. With the problem's own zonal terms and ``perturbation`` as in
     :func:`averaged_transfer`; ``zonal`` maps degrees ``n`` to expressions to use for the
     ``J_n`` in place of their symbols. Without a perturbation the steps go on ``graph`` if
-    given (a problem's kernels take one graph)."""
+    given (a problem's kernels take one graph).
+
+    Parameters
+    ----------
+    elements : tuple[sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol, sp.Symbol]
+        The osculating elements ``p, f, g, h, k, L``.
+    time : int | sp.Symbol
+        The time.
+    m : int | sp.Symbol, default 1
+        Mass, in units of the initial mass.
+    zonal_degree : int, default 2
+        Highest zonal harmonic.
+    perturbation : ForcePerturbation | None, default None
+        Other forces.
+    w : int | sp.Symbol, default 1
+        Weight of the perturbation.
+    nodes : int, default 24
+        Points of the quadrature over the revolution.
+    zonal : Mapping[int, sp.Symbol] | None, default None
+        Symbols to use for the harmonics, by degree (default: ``J_n``).
+    graph : Graph | None, default None
+        The graph to build on, when there is no perturbation to bring one.
+
+    Returns
+    -------
+    list[sp.Expr]
+        The mean ``p, f, g, h, k``.
+    """
     return _mean_elements(_NodeRates(zonal_degree, perturbation, graph), elements, time, m, w, nodes, zonal)
 
 
@@ -361,7 +463,25 @@ def warm_start(
     problem's own smoothing): its initial costates (the mean longitude's for the true
     longitude's) and its final time. The first draw is the averaged answer itself; later ones scale
     each component by ``1 + spread * N(0, 1)``. Returns ``(costates, final_time)`` for
-    :meth:`~auto_optimal_control.homotopy.Homotopy.solve`."""
+    :meth:`~auto_optimal_control.homotopy.Homotopy.solve`.
+
+    Parameters
+    ----------
+    result : HomotopyResult
+        The averaged transfer's result.
+    spread : float, default 0.0
+        Relative spread of the draws after the first.
+
+    Returns
+    -------
+    tuple[Sampler, Sampler]
+        The samplers of the costates and of the final time, for :meth:`~auto_optimal_control.homotopy.Homotopy.solve`.
+
+    Raises
+    ------
+    ValueError
+        If the averaged result reached no solution.
+    """
     from auto_optimal_control.homotopy import reached
     solution = reached(result)
     if solution is None:
@@ -396,7 +516,30 @@ def through_average(
     :func:`~auto_optimal_control.orbits.low_thrust_transfer` with the same arguments) from
     the averaged answer (:func:`warm_start`). ``params`` serve both. When the averaged
     solve gives nothing, the exact one draws from the distributions as usual. Returns
-    ``(exact result, averaged result)``."""
+    ``(exact result, averaged result)``.
+
+    Parameters
+    ----------
+    exact : Homotopy
+        The solver of the osculating transfer.
+    averaged : Homotopy
+        The solver of the averaged transfer.
+    params : ArrayLike
+        Parameter values, for both.
+    costates : Costates
+        Distribution of the averaged solve's initial costates.
+    final_time : FinalTime | None, default None
+        Distribution of its final time, when that is free.
+    spread : float, default 0.02
+        Relative spread of the exact solve's draws about the averaged answer.
+    **options : Unpack[SolveOptions]
+        Options of both solves (:class:`~auto_optimal_control.route.results.SolveOptions`).
+
+    Returns
+    -------
+    tuple[HomotopyResult, HomotopyResult]
+        The exact result and the averaged one.
+    """
     first = averaged.solve(params, costates, final_time, **options)
     from auto_optimal_control.homotopy import reached
     if reached(first) is not None:

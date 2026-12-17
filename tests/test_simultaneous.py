@@ -13,10 +13,10 @@ from scipy.integrate import solve_ivp
 from scipy.interpolate import interp1d
 
 from auto_optimal_control import examples
-from auto_optimal_control.expressions import substitute
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.shooting import MultiArcShooting
+from auto_optimal_control.symbolic.expressions import substitute
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -27,10 +27,12 @@ P = list(examples.TWO_LINK_ARM_PARAMS)
 
 @pytest.fixture(scope="module")
 def arm(kernel_cache: "Path") -> Homotopy:
+    """The two-link arm with torque limits."""
     return Homotopy(examples.two_link_arm(), cache_dir=kernel_cache)
 
 
 def test_sets_pair_the_joints_and_skip_exclusive_bounds() -> None:
+    """Limits are held together in pairs of joints, never both sides of one."""
     pmp = derive(examples.two_link_arm())
     names = [c.name for c in pmp.path_constraints]
     pairs = {tuple(names[i] for i in idx) for idx, _ in pmp.boundary_sets}
@@ -42,14 +44,15 @@ def test_sets_pair_the_joints_and_skip_exclusive_bounds() -> None:
 
 
 def test_run_time_sets_reach_as_many_limits_as_controls() -> None:
+    """At run time as many limits can be held as there are controls."""
     # Rate and torque limits on six joints: twelve roots of two limits each. An optimal
     # motion can ride a limit per control at once (vgoal0@80 rides a torque and three
     # rates), so every size up to six is derived.
     from math import comb
 
-    from auto_optimal_control.pontryagin import _sets_at_run_time
+    from auto_optimal_control.symbolic.boundary_arcs import sets_at_run_time
     root_of = tuple(k for k in range(12) for _ in range(2))
-    sets = _sets_at_run_time(root_of, 6, None)
+    sets = sets_at_run_time(root_of, 6, None)
     assert len(sets) == sum(comb(12, k) * 2 ** k for k in range(2, 7)) == 94424
     assert max(len(s) for s, _ in sets) == 6
     assert all(len({root_of[c] for c in s}) == len(s) for s, _ in sets)
@@ -57,7 +60,7 @@ def test_run_time_sets_reach_as_many_limits_as_controls() -> None:
 
 def test_set_control_rides_both_limits(arm: Homotopy) -> None:
     """At the set's control both torques are stationary: g1' = g2' = 0."""
-    k = arm.kr
+    k = arm.family.kr
     pmp = k.system
     sid = k.boundary_set(["tau1_max", "tau2_max"])
     assert k.arc_constraints(sid) == (0, 2)
@@ -80,7 +83,8 @@ def test_set_control_rides_both_limits(arm: Homotopy) -> None:
 
 
 def test_structure_entries_are_checked(arm: Homotopy) -> None:
-    k = arm.kr
+    """A structure that enters or leaves a limit out of turn is refused."""
+    k = arm.family.kr
     p = np.concatenate([P, [17.0, 6.5], np.zeros(4), np.zeros(4)])   # + rho, offsets
     with pytest.raises(ValueError, match="entered twice"):
         MultiArcShooting(k, p, [("enter", "tau1_max"), ("enter", "tau1_max")])
@@ -118,6 +122,7 @@ def _independent(
 def test_arm_rides_both_joints_limits(
     arm: Homotopy, limits: tuple[float, float], events: tuple[str, str, str, str, str, str],
 ) -> None:
+    """The arm holds both joints' torque limits at once."""
     r = arm.solve(P + list(limits), ([-200] * 6, [200] * 6))
     assert isinstance(r, HomotopySuccess), r.message
     assert tuple(f"{a} {b}" for a, b in r.arcs) == events

@@ -83,7 +83,7 @@ where $E_B$ holds the unit rows of the held jerks and $\sigma_S$ the signs.
 | C6 | Time reversal maps the problem to itself (Lemma F) | exact for the dynamics and cost; for Newton-Euler torques, by construction |
 | C7 | Cyclic states: in no dynamics, cost or limit (Lemma G) | exact: free symbols |
 
-All seven are computed by `auto_optimal_control.certificates.certify`. On the
+All seven are computed by `auto_optimal_control.symbolic.certificates.certify`. On the
 six-joint arm this takes about a second.
 
 ## Lemmas proved here
@@ -481,7 +481,7 @@ and $\mu = 0$ at the exit. Lemma J holds at every junction, but the row is
 well posed only where it is needed: at the corner of Lemma K, where the
 riding control has every control that moves $\dot g$ at a bound. R7 now
 uses it there and keeps $\mu = 0$ (or $H$ continuity) elsewhere
-(`MultiArcShooting._rate_row_here`). The lesson for rule-making: a necessary
+(`junctions.rate_row_here`). The lesson for rule-making: a necessary
 condition can be the right equation and still the wrong row, because a
 row's usefulness to Newton is its gradient, which the lemma says nothing
 about.
@@ -501,7 +501,7 @@ $$\mu(t_{\rm out}^-)\, a_k = 0 \;\Rightarrow\; \mu(t_{\rm out}) = 0,
 whatever the other controls are clipped to. Both rows have simple roots. So
 under C2, $H$ continuity is never needed at order-1 junctions: the rows are
 $\mu = 0$ (exit) and $\mu = \pi$ or $\dot g = 0$ (entry) off the corner, and
-the rate rows at the corner (`MultiArcShooting._multiplier_row_here`).
+the rate rows at the corner (`junctions.multiplier_row_here`).
 
 ### Rule R8 (exits are pulled in to the edge of the holdable set)
 
@@ -678,7 +678,7 @@ $[\Phi(v; s),\ w - w_{\rm target}] = 0$ for $(v, s)$. Try
 $w_{\rm target} = 1.5\,w$ (a birth) and then $0.5\,w$ (a death). The
 Jacobian's $s$ column is a finite difference. The result is accepted as a
 step only if $s$ moves forward, and it goes through `settle` and the usual
-checks (`Homotopy.width_steps`).
+checks (`Settings.width_steps`).
 
 *Why it is sound:* by Lemma E the branch is smooth in $w$, where it is not
 in $s$, so the augmented Newton iteration is regular near the event. The rule
@@ -700,7 +700,7 @@ is smooth in $w$, so a secant in $w$ is the predictor to use.
 *Rule:* a segment whose end time comes before its start is integrated
 backward, not refused (`MultiArcShooting.backward_segments`). Answers whose
 junctions are out of order are rejected ("junctions out of order"). Along
-the route, `_retire` turns such a solution into a structure again: it
+the route, `structures.retire` turns such a solution into a structure again: it
 removes an arc of negative width, or re-sorts crossed events.
 
 *Effectiveness:* step 1 of Lemma E. The shooting map is a composition of
@@ -750,7 +750,7 @@ arcs of one limit cannot be ordered, so every later step failed ("entered
 twice without an exit"), and the route stalled and backed out.
 
 *Rule:* boundary arcs of one limit that touch or overlap are merged into one
-arc, whose entry jump is the sum of theirs (`Homotopy._merge_touching`).
+arc, whose entry jump is the sum of theirs (`structures.merge_touching`).
 
 *Why it is sound:* by construction. Their union is the set of times on the
 limit, and $\mu = \int d\eta$ adds over the pieces.
@@ -802,7 +802,7 @@ the 157 steps that converged in the census, they converge again 157, 157 and
 
 *Tried:* bring a peak on the edge in as an order-1 touch point, with rows
 $g = 0$ and $\dot g = 0$ (that is, $-$margin $= 0$) and a jump $\nu \ge 0$
-(rule R12, `Homotopy.corner_touches`, with `MultiArcShooting.order1_touches`).
+(rule R12, `Settings.corner_touches`, with `MultiArcShooting.order1_touches`).
 
 *Lemma L.* If the free control is at the corner on an interval after a touch
 at $t_c$, the jump $\lambda^+ = \lambda^- - \nu \nabla g$ does not change the
@@ -871,7 +871,7 @@ of the edge, where the exact one does not exist (Lemma B fails there).
 *Rule:* when the active-set route fails, try the next route of a portfolio:
 another draw of the offsets, then sequential births, then (Rule R24) these
 three routes again, started at ten times the secondary weight
-(`Homotopy.portfolio`).
+(`Settings.portfolio`).
 Every route may use all the time left, and a route that sets no new low of
 its offsets for `stall_seconds` (60 s) yields to the next.
 
@@ -939,7 +939,7 @@ Each is followed by a halved step.
 *Rule:* after such a step, take the next step at the fraction
 $\theta = (\text{target} - P_0)/(P_1 - P_0)$ of the failed one, clipped to
 $[0.05, 0.9]$, with the target $2 \times 10^{-4}$ of the limit's scale, and
-the smallest $\theta$ over the limits that overshot (`Homotopy.locate_births`).
+the smallest $\theta$ over the limits that overshot (`Settings.locate_births`).
 
 *Why it is sound:* only the step length changes. The step is solved, settled
 and judged like any other.
@@ -957,7 +957,7 @@ and steps in all from about 26,500 to 17,400.
 $w^2$ linearly in $s$ through the last two consistent points. Lemma E makes
 $w^2$ a $C^1$ function of $s$ with a nonzero slope at a death. If the
 predicted death $s^*$ falls inside the failed step, solve the structure
-without the arc just past $s^*$ (`Homotopy.locate_deaths`).
+without the arc just past $s^*$ (`Settings.locate_deaths`).
 
 *Result: neutral, off by default.* With R16 on as well, 36 of 45 solve
 against 37. R17 fired 144 times. It lost goal 9 at 70%, a case that already
@@ -987,7 +987,7 @@ its birth.
 - MINPACK, from the census's own seed, finds the answer only now and then.
   When it does, the arc at 0.631 has zero width and a jump of
   $2.7 \times 10^{-6}$.
-- `_retire` then drops it as a dead order-1 arc. The violation returns, and
+- `structures.retire` then drops it as a dead order-1 arc. The violation returns, and
   the route cycles.
 - The direct transcription (comparison only) shows the contact as an atom of
   the multiplier, as it does in rest 1 and rest 4.
@@ -1007,7 +1007,7 @@ and 5 barely move $g$ ($a_k = 0.015$ and $-0.005$). So the contact is nearly
 degenerate: the touch's rate after the jump is $1.2 \times 10^{-4}$, not 0.
 It stands for an arc too short to solve as one.
 
-*Rule:* `Homotopy.collapsed_touches`.
+*Rule:* `Settings.collapsed_touches`.
 
 - An order-1 arc that collapses to zero width with a positive jump becomes
   a touch point carrying that jump, as arcs of higher order already do.
@@ -1055,7 +1055,7 @@ violations). It is rejected because an order-1 multiplier rises (Lemma H).
 exact solution's arc where it rises (R5's split). Solve the split on the route
 at the end of the offsets, and settle it there. A violation the split causes
 is brought in as after any structure change: there is no step to shorten.
-Then solve exactly again, at most two levels deep (`Homotopy.exact_splits`).
+Then solve exactly again, at most two levels deep (`Settings.exact_splits`).
 
 *Why it is sound:* every structure it produces is solved and judged by the
 same exact checks.
@@ -1157,7 +1157,7 @@ has slope $9 \times 10^4$ in $\lambda_a$. Tracing every chord call showed:
 
 *Rule:* the secondary weight is a runtime parameter of the kernels
 (`w_secondary`, after the problem's own parameters). With
-`Homotopy.weight_start = k`, the active-set route:
+`Settings.weight_start = k`, the active-set route:
 1. carries the unconstrained solution from $w$ to $k w$ by Newton steps in
    $\log w$;
 2. brings the limits in there;
@@ -1236,7 +1236,7 @@ rejected at the end ("mu negative", "mu rises"). In the census below, R5
 fired 597 times.
 
 *Rule:* on each step's own solution, before any repair, compute the density
-$\eta = -\dot\mu$ of every order-1 arc (`Homotopy._densities`). Act when both
+$\eta = -\dot\mu$ of every order-1 arc (`sampling.densities`). Act when both
 of these hold:
 - on some arc, $\eta < 0$ at its minimum $t^*$, and the continuous part of
   $\mu$ rises by more than $10^{-3} \max(1, |\mu|)$ along it;
@@ -1245,7 +1245,7 @@ of these hold:
 
 Then the event is inside the step. Take the next step at the fraction
 $\theta = (\eta_0 - 0.1\, \eta_1) / (\eta_0 - \eta_1)$ of it, clipped to
-$[0.05, 0.9]$ (`Homotopy.locate_splits`). Here $\eta_0$ and $\eta_1$ are
+$[0.05, 0.9]$ (`Settings.locate_splits`). Here $\eta_0$ and $\eta_1$ are
 $\eta(t^*)$ at the two ends, so $\theta$ is just past the zero, where R5's
 split is small. The continuous part of the rise leaves out a jump of $\mu$
 between two samples at one time (another limit's junction), which is not the
@@ -1295,7 +1295,7 @@ the failure is a birth just beside an exit:
 excess above $10^{-3}$ of the limit's scale (R16), or a rise of $\mu$ above
 $10^{-3}$ (R25). A smaller one is repaired where the step landed. The event
 follower of `route_family.md` locates every event. The threshold is now a
-parameter, `Homotopy.locate_tol`, with R16's target at a fifth of it.
+parameter, `Settings.locate_tol`, with R16's target at a fifth of it.
 
 *Result* (six routes, slow cases): no threshold is better on every case.
 
@@ -1324,7 +1324,7 @@ was (Rule R26).
 same way:
 - a step brings in a small violation of a limit just past the exit of that
   limit's arc (0.004 of $T$ away on goal 4);
-- `_activate` treats any violation within $0.05\,T$ of an arc of its limit
+- `births.activate` treats any violation within $0.05\,T$ of an arc of its limit
   as part of that arc, and widens the arc over it;
 - the widened arc covers a stretch where the limit was strictly below its
   level, and its density is negative there: $\mu$ falls below 0 and rises
@@ -1335,7 +1335,7 @@ same way:
 *Rule:* a violation near an arc of its limit is born as a new arc
 (Lemma E, event E1) when the limit is strictly below its level somewhere in
 the free time between them: below $-10^{-6}$ of the limit's reach on the
-free stretches (`Homotopy.separate_births`). Only when the limit stays at
+free stretches (`Settings.separate_births`). Only when the limit stays at
 its level between them does the arc widen over the violation, or do two
 arcs merge across it.
 
@@ -1400,9 +1400,9 @@ window, slightly widened.
   $[0.37734, 0.38009]$ (seed $[0.37732, 0.38005]$). There $g < 0$, and the
   rise of $\mu$ falls from $1.8\times 10^{-4}$ to $10^{-12}$.
 
-*Rule R27* (`Homotopy.split_normal_form`): when R5 fires, offer first the
+*Rule R27* (`Settings.split_normal_form`): when R5 fires, offer first the
 gap of the moment conditions, with $D$ from the rate coefficients
-(`Homotopy._split_weights`). Then come R5's own seeds.
+(`rises.split_weights`). Then come R5's own seeds.
 
 *First version, tried:* a quadratic fit about the density's minimum. It
 fits a held-set window as a spike and sends the split astray. Goal 2 at 70%
@@ -1450,12 +1450,12 @@ solves to an exit at 0.34525, before the saturation at 0.3458, with no rise
 and no violation. Started exactly at the saturation, it converges back to
 the rising solution.
 
-*Rule R28* (`Homotopy.split_must_resolve`, from V4): a split R5 or R27
+*Rule R28* (`Settings.split_must_resolve`, from V4): a split R5 or R27
 offers is taken only if the limit's multiplier no longer rises (to the final
 check's tolerance) and no piece or gap of it has zero width. Otherwise the
 next option is tried.
 
-*Rule R29* (`Homotopy.exit_before_saturation`, from Lemma U): when the rise
+*Rule R29* (`Settings.exit_before_saturation`, from Lemma U): when the rise
 starts within three samples of the limit's own control (the largest
 $|a_k|$) joining the held set, it offers first the piece leaving 2% before
 that moment. If the rise ends inside the arc, the gap runs to the rise's
@@ -1506,7 +1506,7 @@ The answer, found by the portfolio, has `tau2_min` leaving at 0.2306,
 before `tau6_min` enters. In it `tau1_min`, `tau2_min` and `tau3_min` all
 carry multipliers below $3 \times 10^{-4}$, so their signs flip easily.
 
-*Rule R30* (`Homotopy.watch_order`, from V1: acceptance is the monitors,
+*Rule R30* (`Settings.watch_order`, from V1: acceptance is the monitors,
 and order is one of them). `settle` does not accept a solution whose
 junctions are out of the structure's order:
 - **A crossing of more than `locate_tol` of $T$** in one step: the step is
@@ -1521,7 +1521,7 @@ With R30, goal 3 at 80% and at 90% solve in 9 s, and goal 5 at 80% in 141 s.
 swapped back and forth hundreds of times. The cause was one step earlier:
 - At the birth of `tau3_min` beside `tau2_min`'s exit, `tau2_min`'s $\pi$
   went from $+5.5 \times 10^{-5}$ to $-5.4 \times 10^{-4}$.
-- `_retire` removes arcs whose width reaches zero, not those whose
+- `structures.retire` removes arcs whose width reaches zero, not those whose
   multiplier does, so the arc stayed. Its $\pi$ fell to
   $-2.4 \times 10^{-2}$.
 
@@ -1531,7 +1531,7 @@ The riding control is then the free one, so the extremal also solves the
 structure without the arc. Past that point keeping the arc violates H. So
 the event is a death by multiplier (E2″).
 
-*Rule R31* (`Homotopy.retire_negative`, from Lemma H′): `_retire` removes
+*Rule R31* (`Settings.retire_negative`, from Lemma H′): `structures.retire` removes
 an order-1 arc whose $\pi < -10^{-7}$.
 
 *Result: mixed, off by default.*
@@ -1583,13 +1583,13 @@ monitor the route did not see:
     after the first.
 
 *Rule R21* (exact splits, tried before with R5's split, no gain then). With
-R27 on, `_split_rising` offers Lemma E3's gap first. Goal 8 at 70% then
+R27 on, `splits.split_rising` offers Lemma E3's gap first. Goal 8 at 70% then
 solves on the forward route in 21 s.
 
-*Rule R32* (`Homotopy.exact_births`, from Lemma E and V1). When the exact
+*Rule R32* (`Settings.exact_births`, from Lemma E and V1). When the exact
 solution is rejected for a violation off its arcs:
 - The violation is found at the exact check's threshold.
-- It is brought in as the route brings in any violation (`_activate`:
+- It is brought in as the route brings in any violation (`births.activate`:
   birth, widening, R26).
 - Each option goes to the exact solve directly, with order-1 touches as
   R20's short arcs.
@@ -1653,13 +1653,13 @@ whose monitors are all non-negative:
 The answer has the same exchange near the end: `tau2_min` leaves at 0.218,
 just before `tau3_min` enters at 0.220.
 
-*Rule R33* (`Homotopy.relative_rise`). R5 splits the arc whose rise is
+*Rule R33* (`Settings.relative_rise`). R5 splits the arc whose rise is
 largest relative to the arc's largest $|\mu|$. Scaling a limit's function
 $g_c \to k g_c$ scales $\mu_c \to \mu_c / k$ and changes nothing else. So
 only a scale-free measure can compare rises on different limits. It is an
 order of trial; acceptance is unchanged.
 
-*Rule R34* (`Homotopy.wide_gaps`, a seed). From that state, a `tau2_min`
+*Rule R34* (`Settings.wide_gaps`, a seed). From that state, a `tau2_min`
 split solves or fails by the first piece's seed, at the same gap:
 
 | gap (window $w$ widened on each side by) | first piece's $\pi$: R5's $\pi - \mu_{\rm lo}$ | first piece's $\pi$: unchanged |
@@ -1716,7 +1716,7 @@ maximum of $g$: $g(t^*) = 0$, $\dot g(t^*) = 0$, and with the continuous control
 jerk-cost policy $\ddot g(t^*) \le 0$. A touch with $\ddot g > 0$ has become an arc, as
 in Bryson–Denham at $\ell = 1/6$ (Bonnans & Hermant 2008: a touch becomes an arc).
 
-`_activate` offered the violation three structures, in order:
+`births.activate` offered the violation three structures, in order:
 
 | structure | result |
 |---|---|
@@ -1728,7 +1728,7 @@ The route took the second: an arc in disguise, its violation below the route's
 threshold. The short arc solves from every width tried ($2 \times 10^{-4}$ to
 $2 \times 10^{-2}$ of $T$) with the jump on its entry; seeds without the jump do not.
 
-*Rule R35* (`Homotopy.touch_curvature`). The curvature at each order-2 touch is the
+*Rule R35* (`Settings.touch_curvature`). The curvature at each order-2 touch is the
 slope of $\dot g$ (exact at each state: at order 2 the control does not enter it)
 within $0.002\,T$ of the touch. A touch whose curvature is positive (above $10^{-3}$
 of $\max|\dot g|/T$) becomes a short arc about it, inside its neighbours' events
@@ -1757,7 +1757,7 @@ exactly the stretch where `tau5_max` is ridden with it. The direct transcription
 intervals, for comparison only) has `w2_min` and `w5_max` held only briefly, before
 `tau5_max` enters, and `w3_min` in three pieces.
 
-*Rule R36* (`Homotopy.order2_rise`). Acceptance checks the rise at order 2 as at order
+*Rule R36* (`Settings.order2_rise`). Acceptance checks the rise at order 2 as at order
 1, and R5 splits an order-2 arc where its multiplier rises (R33 picks the arc). The
 second piece enters with $(-\dot\mu, \mu)$ at its entry, the jump that continues the
 arc's costate there, and also with $(0, \mu)$ and $(\pi_1, \mu)$. Each piece is also
@@ -1817,9 +1817,9 @@ The reorders are coincident events, which Lemma D's genericity does not cover:
   of this kind (likely a forced exit, Lemma K) needs one junction for the two events,
   which the shooting does not have.
 
-*Rule R38* (`Homotopy.coincident_junctions`). Junctions of different limits that cross by
+*Rule R38* (`Settings.coincident_junctions`). Junctions of different limits that cross by
 less than `coincide_tol` ($10^{-8}$) of $T$ are coincident, in either order: R30 does not
-reorder them, `_retire` does not re-sort them, and acceptance takes them. Below the
+reorder them, `structures.retire` does not re-sort them, and acceptance takes them. Below the
 junction times' own resolution the two orders give the same motion. R35's short arc no
 longer takes its width from events coincident with the touch, which had made it zero
 (rest 8: R35 then fired 140 times, each arc retired back to a touch).
@@ -1840,7 +1840,7 @@ entries of `tau5_min` and `w3_max` swap by about $7 \times 10^{-5}$ of $T$. The 
 mechanism is Lemma K's forced exit: past the instant, the two cannot be held together
 (the edge of the holdable set), so the leaving limit's multiplier need not reach zero.
 
-*Rule R39* (`Homotopy.handover_ties`). The two events are one junction. The earlier
+*Rule R39* (`Settings.handover_ties`). The two events are one junction. The earlier
 event's own row (rate, multiplier or $H$ continuity, never a tangency row) gives way to
 a tie, $t_{\rm next} - t = 10^{-12}\,T$: a hair apart, so the segment between them has
 positive width and integrates as any other. The unknowns are unchanged. A tie is made
@@ -1888,7 +1888,7 @@ floating-point effects, each independent of the limits and their lemmas:
   the violation check after every converged step raised. Rest 14 lost 424 converged
   steps this way. A segment narrower than its samples is now sampled at its two ends
   (`shooting.sample_segment`), and at zero width it is its one point.
-- **Ordering junctions closer than the integration resolves.** Acceptance and `_retire`
+- **Ordering junctions closer than the integration resolves.** Acceptance and `structures.retire`
   require the junctions in the structure's order. Without R38 the slack was zero, so a
   crossing of one ulp rejected an exact solution that passed every other check (rest
   14: residual $1.3 \times 10^{-13}$, violation $2 \times 10^{-14}$, no $\mu$ negative
@@ -1898,7 +1898,7 @@ floating-point effects, each independent of the limits and their lemmas:
   tolerance is now never less than the route's `rtol` ($10^{-12}$), with R38's
   `coincide_tol` above it when R38 is on.
 - **A segment of zero width.** Touches seeded at the same sample, the peak at $T/2$,
-  have equal times, and `_segment` refused any segment that was not strictly
+  have equal times, and `propagate_segment` refused any segment that was not strictly
   increasing. The seed then never propagated (residual $7 \times 10^{6}$ for every
   step). The flow over no time is the identity, and its derivatives in the end times
   are $\mp F$ there, the limit of the positive widths. The residual is therefore
@@ -1930,7 +1930,7 @@ the secant predictor and $p = 1$ from the last solution. So $\Theta \approx c\,h
 step that gives a target contraction $\Theta^*$ is $h\,(\Theta^*/\Theta)^{1/p}$ (Deuflhard's
 adaptive pathfollowing, sec. 5.1).
 
-*Rule R37* (`Homotopy.contraction_steps`). The chord solve reports $\Theta$. Above
+*Rule R37* (`Settings.contraction_steps`). The chord solve reports $\Theta$. Above
 $\Theta = 1/2$ the step is too long for Newton: the solve ends after one Jacobian and one
 residual, no fallback solver is run, and the step is cut to $h\,(1/4\,/\,\Theta)^{1/p}$,
 clipped to $[0.1h, 0.5h]$. After a success that kept its structure, the next step is
@@ -1991,7 +1991,7 @@ $1.3 \times 10^{-7}$. Both crossings are well above the integration's resolution
 are real. Below the route's own tolerance, the path structure was in order. The exact
 problem, without the regularization, moves the junctions far enough to pass each other.
 
-*Rule R41* (`Homotopy.exact_reorders`). When an exact solution converges with junctions
+*Rule R41* (`Settings.exact_reorders`). When an exact solution converges with junctions
 crossed past the coincidence tolerance, the structure with the events in the order of
 their times is solved from it, at most twice. Lemma E5 says two limits' junctions cross
 transversally, so the swapped order is the structure beyond the crossing. The swapped
@@ -2077,7 +2077,7 @@ $+8.0 \times 10^{-1}$, and $-4.8$ and $+9.4$. By X these are folds: on the side 
 is heading to, neither order solves near the junction, and the solution curve turns back
 in the route's parameter.
 
-*Rule R44* (`Homotopy.fold_turns`). It follows the curve by arclength:
+*Rule R44* (`Settings.fold_turns`). It follows the curve by arclength:
 1. At a fold, confirmed by the hypotheses checked at the point and $\alpha\beta < 0$, the
    route takes the other order's branch at the last accepted point, seeded along that
    branch's tangent.
@@ -2163,7 +2163,7 @@ An order-2 arc that shrinks does not vanish: its width is linear in the route's 
 bounds the second jump by the density times the width. Without a rule, the route steps
 past the death with the arc's structure, which still solves there with a negative width.
 The touch is then guessed at the midpoint of a negative-width arc, and that guess is poor.
-*Rule R50* (`Homotopy.order2_deaths`) compares a step's solution with its base. If an
+*Rule R50* (`Settings.order2_deaths`) compares a step's solution with its base. If an
 order-2 arc's width has crossed zero, the death is at the secant's zero; the solution
 interpolated there is turned into the touch, which is solved a quarter of the way further
 on and judged by the usual settle. On goal 3 at 70% at a hundred times the weight, the
@@ -2176,7 +2176,7 @@ R25 locates a split by the secant on the density $\eta(t^*)$ at the time where i
 negative, which assumes $\eta(t^*)$ continuous in the route's parameter. That holds away
 from the values where a held-set change sweeps through $t^*$. There, by Lemma P, $\eta$
 jumps (Lemma V2′). If the jump is at the step's base, no shorter step reaches a zero, and
-R25's locations shorten the step forever. *Rule R54* (`Homotopy.density_jumps`) compares
+R25's locations shorten the step forever. *Rule R54* (`Settings.density_jumps`) compares
 a location with the last one at the same limit and time. Under continuity the end value
 is about a tenth of the last; if it is not smaller by half, the jump is at the base, and
 R5 splits from there.
@@ -2224,7 +2224,7 @@ held-set events change?
   because the residual's norm did not halve. By Lemma AC (1), the residual can grow
   by up to $\kappa(J)\,\Theta$, and L2's Jacobians have $\kappa$ of $10^3$ to $10^4$.
 
-*Rule R55* (`Homotopy.natural_monotonicity`). The chord accepts a step when the
+*Rule R55* (`Settings.natural_monotonicity`). The chord accepts a step when the
 simplified correction $\|J^{-1}R(v + \Delta v)\|$ is below half of $\|\Delta v\|$
 (Deuflhard's natural monotonicity test), instead of when the residual halves. Its
 backtracking uses the restricted test $\|J^{-1}R(v + \lambda\Delta v)\| \le
@@ -2316,7 +2316,7 @@ The settle's checks read the accepted solution at samples. R25's densities used 
 integration of it (the trajectory), and the violations off the arcs a second one at nearly
 the same points. Under cProfile these re-integrations were about a fifth of goal 3 at 80%'s
 time. The violations now read the trajectory's samples, split where the arc changes
-(`Homotopy.one_sampling`, on by default). The points differ only on segments narrower than
+(`Settings.one_sampling`, on by default). The points differ only on segments narrower than
 three samples. Lemma V1's update records what such samples can resolve.
 
 *Goal 3 at 80%* ($k = 100$, alone): 43.5 s to 38.5 s.
@@ -2394,7 +2394,7 @@ like, not how Newton or the route gets there. So each rule now states:
 | Effectiveness | a lemma about the solver's own problem (regularity, convergence from the seed, a predictor's error), or "heuristic" |
 | Prediction | the failure class it should reduce (`Diagnostics`), written down before the run |
 
-The rules as they stand, in `auto_optimal_control.rules`:
+The rules as they stand, in `auto_optimal_control.route.rules`:
 
 | Rule | Hook | Lemmas | Effectiveness | Targets | Measured | Default |
 |---|---|---|---|---|---|---|
@@ -2415,9 +2415,9 @@ geometry need a lemma about the route.
 
 *The tools.* `HomotopyResult.diagnostics` counts failed evaluations by class,
 steps by outcome, rejections by check and rules fired.
-`Homotopy.snapshot_dir` saves failed steps, and `diagnostics.replay` reruns
+`Settings.snapshot_dir` saves failed steps, and `diagnostics.replay` reruns
 one in seconds. `lemmas.check` runs the oracles for Lemmas H, I, J and E on a
-solution, and `Homotopy.check_lemmas` runs them on every path step.
+solution, and `Settings.check_lemmas` runs them on every path step.
 `lemmas.LimitObjects` gives the lemmas' quantities ($a$, $d$, the margin,
 $\alpha$, the free rate) from the kernels and the expressions of C1 and C2.
 
@@ -2485,7 +2485,7 @@ five to ten residuals, and every path solve started with a fresh one. On goal 9 
 (one route, 159 Jacobians): 93 at the starts of solves, 34 after a backtrack, 21 after a
 step accepted with $\Theta > 1/4$ (AC (3)), 8 others.
 
-*Rule R61* (`Homotopy.carry_jacobian`). A path solve of the structure last solved starts
+*Rule R61* (`Settings.carry_jacobian`). A path solve of the structure last solved starts
 its chord from that solve's last Jacobian, with its residual alone. Lemma AC (4) bounds
 the chord's contraction by $\omega\|v - \tilde v\| + \tilde\omega\,\mathrm{d}s$, small along
 a path, and the chord's own tests refresh the Jacobian when it is not: a step accepted
@@ -2516,7 +2516,7 @@ large a correction the backtracking's monotonicity test passes points it should 
 each followed by a fresh Jacobian. On three cases (goal 9 at 70%, vgoal 1 at 80%,
 vgoal 3 at 80%) no solve that succeeded had a first contraction above 4.5.
 
-*Rule R63* (`Homotopy.hopeless_newton`). A path solve whose first Newton step, with a
+*Rule R63* (`Settings.hopeless_newton`). A path solve whose first Newton step, with a
 fresh Jacobian, contracts by more than 12 ends there. By Lemma AC (5), the chord's
 dampings ($1/2$ to $1/16$) are admissible under the affine-covariant model only for
 $\Theta \le 12$. R56 (tried earlier) stopped at $\Theta > 1$ or 2 and shortened the step
@@ -2537,7 +2537,7 @@ route took 338 steps, and 57 were rejected with "violation too large": the step 
 a new limit's birth by more than the settle's window (`locate_tol`), so R16 located the
 birth after the fact and the step was retried shorter. The route then stalled.
 
-*Rule R64* (`Homotopy.births_ahead`, the hook "step accepted: cap"). After two accepted
+*Rule R64* (`Settings.births_ahead`, the hook "step accepted: cap"). After two accepted
 steps of one structure, each limit outside the structure has a margin (its largest $g$,
 in its scale). Where a margin is negative and rising, the secant's zero predicts the birth
 (Lemma V6), and the next step is capped to end there plus R16's target ($0.2$ of
@@ -2558,7 +2558,7 @@ release.
 for the event's sake. The next steps then grew by 1.5 from it: on vgoal 3 at 80%, from
 $5 \times 10^{-4}$ back to $10^{-2}$ took eight accepted steps, several times per route.
 
-*Rule R65* (`Homotopy.resume_steps`). The accepted step after such a cut is at least half
+*Rule R65* (`Settings.resume_steps`). The accepted step after such a cut is at least half
 the step planned before the cut. Lemma S: the cut measured where the event is, and the
 steps before it measured Newton's radius; a step too long for the young arc (Lemma E's
 square-root growth) fails and is halved as any other. On one route each it is mixed:
@@ -2580,7 +2580,7 @@ $1.30$ while the residual stayed near $10^{-8}$. Off the arc, the next evaluatio
 the riding domain. On vrest 12's fourth route, 2,787 of the 3,853 structures read had
 one. On vrest 5's first route, 2,415 of 3,702 had one, there a `w` touch (order 2).
 
-*Rule R66* (`Homotopy.absorb_touches`, the hook "structure", with R11). A touch of a
+*Rule R66* (`Settings.absorb_touches`, the hook "structure", with R11). A touch of a
 limit on an arc of that limit (its closure) joins the arc, its jump carried to the entry:
 $\pi_1 \mathrel{+}= \nu$, and at order 2 $\pi_2 \mathrel{+}= \nu (t_c - t_{\rm in})$. At
 twelve solutions of each route, the residual without the touch matched the touch's to
@@ -2624,7 +2624,7 @@ still in it. In the two-arc chart, the Jacobian is singular in the gap's positio
 to first order, in its width. The two smallest singular values were $10^{-24}$ and
 $7 \times 10^{-13}$ of the largest, against $2 \times 10^{-8}$ for an ordinary solve.
 
-*Rule R28* (`Homotopy.split_must_resolve`, unchanged since it was tried). A split is
+*Rule R28* (`Settings.split_must_resolve`, unchanged since it was tried). A split is
 taken only if the limit's multiplier no longer rises and no piece or gap has zero
 width. Otherwise the settle tries the next option, or keeps the unsplit solution. With
 it, the route splits once, to a gap that stays open, and solves in 19.2 s against
@@ -2705,7 +2705,7 @@ solves has to be judged against it.
 cores, each runs at about 0.56 of its own speed (Observation O4), and on most cases one
 of the first four routes wins.
 
-*Rule R72* (`Homotopy.staged_routes`, from O4 and O7). The first four routes start at
+*Rule R72* (`Settings.staged_routes`, from O4 and O7). The first four routes start at
 once. The other three start after 6 s, or as soon as one of the four ends. Observation
 O7's simulation, built from each route's own time on every case, chose this among
 widths 2 to 5 and delays 2 to 10 s.
@@ -2737,7 +2737,7 @@ with the predictor's error.
 *What it was.* The route integrated its path problems to the exact problem's
 tolerance, $10^{-12}$, while it solves them only to a residual of $10^{-6}$.
 
-*Rule R74* (`Homotopy.path_rtol`, Lemma TB). The route integrates to
+*Rule R74* (`Settings.path_rtol`, Lemma TB). The route integrates to
 $\mathrm{rtol} = \mathrm{atol} = 10^{-10}$. The exact solve and its acceptance keep
 $10^{-12}$.
 
@@ -2755,11 +2755,11 @@ R74 joins the release.
 ### A route's accepted answer, taken as it is
 
 *What it was.* With parallel routes, the first route to return an exact answer had
-already accepted it, with `_exact_jump`'s checks in its own process. The parent then
+already accepted it, with `exact_solves.exact_jump`'s checks in its own process. The parent then
 solved it again from the route's vector and checked it again. That took 0.08–0.29 s per
 case, and the parent polled the routes every 50 ms.
 
-*Change* (`Homotopy.trust_routes`, on by default; engineering, no new rule). The route
+*Change* (`Settings.trust_routes`, on by default; engineering, no new rule). The route
 sends its objective, its accepted solution and its junction setting. The parent rebuilds
 the exact shooting around the solution without solving again, and polls every 10 ms.
 
@@ -2795,7 +2795,7 @@ needs about $10^{-6}$ (Lemma DT, measured by injecting errors).
   events.
 - Lower-order integrators (RK45, RK23) need more steps, and so cost more.
 
-*Rule R75* (`Homotopy.tangent_rtol`, FNI 0.5.0's `fni_integrate_hybrid_tangent`). The
+*Rule R75* (`Settings.tangent_rtol`, FNI 0.5.0's `fni_integrate_hybrid_tangent`). The
 arc's state is integrated alone (bit for bit the same), and the STM comes from FNI's
 decoupled tangent propagator:
 - one piece of Butcher's sixth-order method per accepted step, with the riding
@@ -3004,7 +3004,7 @@ and pvgoal 5 at 70% (5.70 s against 3.31 s). Each is the first case its Homotopy
 rate limits, position limits, and both. The goal cases' Homotopy had already solved a
 free problem in `params`, outside the timer. Profiled on core, that first solve spends
 0.86 s on R23's closed-form certificate (`closed_form.certify`, SymPy) and 0.6 s on the
-ends' functions (`_limits_broken_at_the_ends`, SymPy `free_symbols` on the torques). Both
+ends' functions (`seeding.limits_broken_at_the_ends`, SymPy `free_symbols` on the torques). Both
 depend on the problem alone, and both were cached after the first solve.
 
 *Change* (engineering, no new rule). `Homotopy` builds both when it is constructed, with
@@ -3101,7 +3101,7 @@ fallback is a large share of the time (each route alone, on core):
 Each call takes 80 to 240 evaluations: its Broyden updates of a stiff shooting map are
 poor, and it rarely asks for the exact Jacobian.
 
-*Rule R90* (`Homotopy.path_newton`, Lemma AC). Before MINPACK, Newton's method runs from
+*Rule R90* (`Settings.path_newton`, Lemma AC). Before MINPACK, Newton's method runs from
 the same guess, with a fresh Jacobian at every accepted iterate and a backtracking line
 search on $\|R\|$, Armijo's test, evaluated on the residual alone
 (`MultiArcShooting.solve_line_newton`). If it does not reach the path's tolerance in 12
@@ -3139,7 +3139,7 @@ violation of `w4_min` lies on a segment that runs backwards between two crossed 
 *Rule R89* (tried, not kept; `Homotopy.dead_arcs_first`). When a step's solution has
 junctions out of order, or a boundary arc narrower than $10^{-6} T$, the violation
 monitor passes. The dead-arc monitor then sorts the events and retires the arc
-(`_retire`) before any violation is judged. The argument is V1's: the monitors judge a
+(`structures.retire`) before any violation is judged. The argument is V1's: the monitors judge a
 motion, and junctions out of order are none.
 
 *Census on node-1, the 117 cases without obstacles, against the same tree without it:*
@@ -3162,7 +3162,7 @@ most 5% of the horizon (`READY_RAMPS`). On a minimum-fuel orbit raise (Observati
 that waits for $\varepsilon \approx 10^{-7}$, where a continuation step costs 10 to 75 s,
 and on one case the ramps never fall that far: the switching function grazes zero.
 
-*Rule R91* (`Homotopy.early_candidates`, Lemma FX). Candidates are read once the ramps
+*Rule R91* (`Settings.early_candidates`, Lemma FX). Candidates are read once the ramps
 take at most 30% of the horizon (`READY_EARLY`). A candidate with no special arcs is the
 exact single shooting, whose switches are the zeros of $S$ located as events, so what it
 converges to is an extremal however early it is tried; the verdict checks the others as

@@ -33,8 +33,8 @@ import numpy as np
 import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 
-from auto_optimal_control.expressions import substitute
 from auto_optimal_control.problem import Box, UnitVector
+from auto_optimal_control.symbolic.expressions import substitute
 
 if TYPE_CHECKING:
     from casadi import MX
@@ -89,8 +89,20 @@ class DirectSolution:
     control_bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
 
     def arcs(self, tol: float = 1e-6) -> dict[str, list[tuple[float, float]]]:
-        """``{name: [(t_start, t_end), ...]}``: runs of nodes where each limit is active
-        (``g >= -tol``, relative to the largest ``|g|``)."""
+        """The runs of nodes on which each limit is active.
+
+        A limit is active where ``g >= -tol``, relative to its largest ``|g|``.
+
+        Parameters
+        ----------
+        tol : float, default 1e-06
+            Relative tolerance.
+
+        Returns
+        -------
+        dict[str, list[tuple[float, float]]]
+            The runs ``(t_start, t_end)`` by the limit's name.
+        """
         out = {}
         for c, name in enumerate(self.names):
             g = self.path_values[:, c]
@@ -99,8 +111,23 @@ class DirectSolution:
         return out
 
     def held(self, tol: float = 1e-6) -> dict[int, list[tuple[float, float, int]]]:
-        """``{control index: [(t_start, t_end, sign), ...]}``: runs of intervals where each
-        control sits at a bound."""
+        """The runs of intervals on which each control sits at a bound.
+
+        Parameters
+        ----------
+        tol : float, default 1e-06
+            Tolerance on the distance from the bound.
+
+        Returns
+        -------
+        dict[int, list[tuple[float, float, int]]]
+            The runs ``(t_start, t_end, sign)`` by the control's index.
+
+        Raises
+        ------
+        ValueError
+            If the solution does not carry its control bounds.
+        """
         if self.control_bounds is None:
             raise ValueError("a solution without its control bounds has no held runs")
         lo, hi = self.control_bounds
@@ -153,6 +180,41 @@ def solve(
     half-width of each control's box (the census's secondary cost has this form).
     ``scale_limits`` divides each path limit by a number (a scale of its own), to
     help IPOPT when limits differ by orders of magnitude.
+
+    Parameters
+    ----------
+    problem : OptimalControlProblem
+        The problem to transcribe.
+    params : ArrayLike
+        Its parameter values.
+    intervals : int, default 100
+        Number of shooting intervals.
+    substeps : int, default 2
+        Runge-Kutta steps per interval.
+    tf_guess : float, default 1.0
+        First guess of a free final time.
+    tf_bounds : tuple[float, float], default (0.001, 1000.0)
+        Bounds on a free final time.
+    guess : tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]] | None, default None
+        Arrays ``(t, x, u)`` to start from.
+    regularize : float, default 0.0
+        Weight of the quadratic control cost added.
+    scale_limits : ArrayLike | None, default None
+        A scale per path limit, which it is divided by.
+    options : Mapping[str, float | int | str] | None, default None
+        IPOPT options.
+    verbose : bool, default False
+        Let IPOPT print.
+
+    Returns
+    -------
+    DirectSolution
+        The discretized solution.
+
+    Raises
+    ------
+    NotImplementedError
+        For a problem with :class:`~auto_optimal_control.problem.UnitVector` controls.
     """
     ca = _casadi()
     p = problem

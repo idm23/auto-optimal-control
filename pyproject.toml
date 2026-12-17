@@ -62,7 +62,7 @@ viz = ["matplotlib>=3.8", "pillow>=10", "scipy>=1.13"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-auto_optimal_control = ["wrapper_template.pyx", "chains_template.pyx"]
+auto_optimal_control = ["kernels/wrapper/*.pyx", "kernels/chains_template.pyx"]
 
 # Co-developing with a local checkout of fast-numerical-integration: see
 # "Developing against a local fast-numerical-integration" in the README.
@@ -70,6 +70,7 @@ auto_optimal_control = ["wrapper_template.pyx", "chains_template.pyx"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "--import-mode=importlib"
 markers = ["slow: literature benchmarks (run with --runslow)"]
 
@@ -93,10 +94,15 @@ select = [
     "RUF",     # ruff's own checks
     "ANN",     # every function annotated, never with Any
     "PLW0603", # no global statement (nonlocal is checked in CI: ruff has no rule for it)
+    "D102", "D103", # every public method and function has a docstring
+    "D405", "D406", "D407", "D409", "D410", "D411", "D412", "D414", "D419", # numpy sections, well formed
 ]
 # The figures' captions are typeset: a minus sign, an en dash, Greek letters and a
 # multiplication sign there are meant.
 allowed-confusables = ["−", "–", "×", "ρ", "ν"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
 
 [tool.ruff.lint.per-file-ignores]
 # The lecture notebooks print their results: a cell's printed output is what the reader

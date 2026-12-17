@@ -23,21 +23,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from literature.results import cached_kernels
+from literature.state_limits import bryson_denham_exact
 from matplotlib.artist import Artist
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from numpy.typing import NDArray
-from problems import _kernels, bryson_denham_exact, examples
 
+from auto_optimal_control import examples
+from auto_optimal_control.arcs.records import arc_values
 from auto_optimal_control.build import running_cost
-from auto_optimal_control.shooting import (
-    MultiArcShooting,
-    SingleShooting,
-    SolveOptions,
-    arc_values,
-    parameter_continuation,
-)
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, SolveOptions, parameter_continuation
 from visuals.common import (
     BLUE,
     GRID,
@@ -83,7 +80,21 @@ PROBLEM = Problem(
 )
 
 def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
-    k = _kernels(examples.bryson_denham(), cache_dir)
+    """Run the solve stages and keep what the animation needs.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    verbose : bool, default True
+        Log the stages.
+
+    Returns
+    -------
+    Recorded
+        The recording.
+    """
+    k = cached_kernels(examples.bryson_denham(), cache_dir)
     out: Recorded = {}
     for name, ell, rmax, tol, seed_exp in CASES:
         v = SingleShooting(k, [ell, 1.0]).solve([0, 2.0, 0, 0]).v
@@ -194,6 +205,26 @@ class _Scene:
 def animate(
     data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
 ) -> Path:
+    """Render the recording.
+
+    Parameters
+    ----------
+    data : Recorded
+        What :func:`record` kept.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int, default 30
+        Frames per second.
+    dpi : int, default 100
+        Dots per inch.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+
+    Returns
+    -------
+    Path
+        Where it was written.
+    """
     import matplotlib.pyplot as plt
 
     style()

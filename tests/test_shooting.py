@@ -11,8 +11,10 @@ import sympy as sp
 from numpy.typing import ArrayLike, NDArray
 from scipy.linalg import expm
 
+from auto_optimal_control.arcs.junctions import control_matrix
+from auto_optimal_control.arcs.newton import solve_chord
 from auto_optimal_control.build import build_kernels
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import OptimalControlProblem
 from auto_optimal_control.shooting import (
@@ -20,8 +22,8 @@ from auto_optimal_control.shooting import (
     ShootingError,
     ShootingSolution,
     SingleShooting,
+    SolveScope,
     continuation,
-    solve_chord,
 )
 
 if TYPE_CHECKING:
@@ -37,6 +39,7 @@ MIN_TIME = [2.0, 1.0, 0.0]             # u_max, x(0), v(0)
 
 
 def fd_jacobian(shoot: SingleShooting, v: NDArray[np.float64], h: float = 1e-6) -> NDArray[np.float64]:
+    """The shooting residual's Jacobian by central differences."""
     cols = []
     for i in range(len(v)):
         e = np.zeros(len(v))
@@ -69,6 +72,7 @@ def kinked_start(kernel_cache: "Path") -> "Kernels":
 
 
 def test_layout_min_time(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """The unknowns are packed and unpacked in their order."""
     k = compiled["min_time"][2]
     shoot = SingleShooting(k, MIN_TIME)
     assert shoot.n_unknowns == 2 + 2 + 1           # lam0, nu, tf
@@ -88,6 +92,7 @@ def test_layout_min_time(compiled: "Mapping[str, tuple[PontryaginSystem, Numeric
 def test_min_time_solve_matches_closed_form(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """The solved minimum time matches its closed form."""
     k = compiled["min_time"][2]
     shoot = SingleShooting(k, MIN_TIME)
     umax, a = MIN_TIME[0], MIN_TIME[1]
@@ -180,6 +185,7 @@ def test_chord_and_newton_stop_where_the_start_cannot_be_propagated(
 
 
 def test_zermelo_solve(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Zermelo's problem is solved from a rough guess."""
     k = compiled["zermelo"][2]
     p = [1.0, 1.0, 1.0, 0.5]
     shoot = SingleShooting(k, p)
@@ -201,7 +207,7 @@ def test_trajectory_integrates_with_the_shootings_options(
     sol = SingleShooting(k, p).solve(SingleShooting(k, p).pack([-0.7, -0.7], [-0.7, -0.7], tf=1.0))
     loose = SingleShooting(k, p, rtol=1e-4, atol=1e-4)
     x0, lam0, _, tf = loose.unpack(sol.v)
-    own = expect_success(loose._propagate(np.concatenate([x0, lam0]), tf, stm=False)).z
+    own = expect_success(loose.propagate(np.concatenate([x0, lam0]), tf, stm=False)).z
     np.testing.assert_allclose(loose.trajectory(sol.v, n_points=5).z[-1], own, rtol=0, atol=1e-13)
     # The loose tolerances matter here, so the check above could fail; an explicit
     # argument still wins.
@@ -212,18 +218,18 @@ def test_trajectory_integrates_with_the_shootings_options(
 def test_past_the_deadline_every_propagation_fails_and_a_solve_stops(
     monkeypatch: pytest.MonkeyPatch, compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
-    """SingleShooting.deadline (set by Homotopy.solve from solve_seconds) fails every
+    """SolveScope.deadline (set by Homotopy.solve from solve_seconds) fails every
     propagation once passed, so a root-find stops instead of carrying a solve past its
     cap; before it, nothing changes."""
     k = compiled["zermelo"][2]
     p = [1.0, 1.0, 1.0, 0.5]
     shoot = SingleShooting(k, p)
     guess = shoot.pack([-0.7, -0.7], [-0.7, -0.7], tf=1.0)
-    saved = SingleShooting.deadline
+    saved = SolveScope.deadline
     try:
-        monkeypatch.setattr(SingleShooting, "deadline", time.perf_counter() + 3600)
+        monkeypatch.setattr(SolveScope, "deadline", time.perf_counter() + 3600)
         assert shoot.solve(guess).success
-        monkeypatch.setattr(SingleShooting, "deadline", 0.0)
+        monkeypatch.setattr(SolveScope, "deadline", 0.0)
         with pytest.raises(ShootingError) as err:
             shoot.residual(guess)
         assert err.value.failure == "deadline"
@@ -231,10 +237,11 @@ def test_past_the_deadline_every_propagation_fails_and_a_solve_stops(
         sol = late.solve(guess)
         assert not sol.success and late.failures.get("deadline", 0) > 0
     finally:
-        SingleShooting.deadline = saved
+        SolveScope.deadline = saved
 
 
 def test_free_initial_state(free_start: "Kernels") -> None:
+    """A free initial state is solved for, with an exact Jacobian."""
     shoot = SingleShooting(free_start, [1.0])
     assert shoot.n_free == 1 and shoot.n_unknowns == 1 + 1 + 1     # x0, lam0, nu
     v = shoot.pack([0.3], [0.1], x0_free=[0.5])
@@ -252,6 +259,7 @@ def test_free_initial_state(free_start: "Kernels") -> None:
 
 
 def test_failed_propagation(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """A propagation that cannot run raises in the residual, and fails the solve."""
     k = compiled["min_time"][2]
     shoot = SingleShooting(k, MIN_TIME)
     with pytest.raises(ShootingError, match="not after"):
@@ -262,6 +270,7 @@ def test_failed_propagation(compiled: "Mapping[str, tuple[PontryaginSystem, Nume
 
 
 def test_multistart_and_continuation(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Random starts find the closed-form answer, and a continuation follows it."""
     k = compiled["soft_terminal"][2]                # params T, w, a
     duration, a = 1.0, 2.0
 
@@ -310,23 +319,23 @@ class _Scripted:
     def residual(self, v: ArrayLike) -> NDArray[np.float64]:
         return self.fun(np.asarray(v, dtype=float))
 
-    def _try(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    def try_evaluation(self, v: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         self.calls["jac"] += 1
         return self.fun(v), self.jac(v)
 
-    def _safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
+    def safe_residual(self, v: NDArray[np.float64]) -> NDArray[np.float64]:
         self.calls["res"] += 1
         return self.fun(v)
 
-    def _failed(self, exc: Exception) -> None:
+    def count_failure(self, exc: Exception) -> None:
         raise AssertionError(f"a scripted residual does not fail: {exc}")
 
-    def _chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
+    def chord_result(self, v: NDArray[np.float64], err: float, nfev: int, tol: float = 0.0) -> ShootingSolution:
         return ShootingSolution(v=v, x0=v, lam0=np.zeros(1), nu=np.zeros(0), t0=0.0, tf=1.0,
                                 residual_norm=err, success=err < tol, nfev=nfev)
 
-    def _failed_start(self, v: NDArray[np.float64], nfev: int) -> ShootingSolution:
-        return self._chord_result(v, float("inf"), nfev)
+    def failed_start(self, v: NDArray[np.float64], nfev: int) -> ShootingSolution:
+        return self.chord_result(v, float("inf"), nfev)
 
 
 def test_chord_contraction_reads_the_distance_to_the_root() -> None:
@@ -361,7 +370,7 @@ def test_a_segment_of_rounding_width_samples_without_raising() -> None:
     """Two junctions at one instant leave a segment one float wide (or of zero width):
     linspace repeats a time there, which an integrator refuses. The segment is then its
     ends, or its one point."""
-    from auto_optimal_control.shooting import sample_segment
+    from auto_optimal_control.arcs.segments import sample_segment
 
     def decay(t: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
         return -y
@@ -377,6 +386,7 @@ def test_a_segment_of_rounding_width_samples_without_raising() -> None:
 
 
 def test_rule_r55_accepts_a_step_that_contracts_newton_but_not_the_residual() -> None:
+    """Rule R55 accepts a step that contracts Newton's step though not the residual."""
     # Lemma AC: on R = D G(v) with G(x) = (x0 + x1^2, x1) and D = diag(1e3, 1), Newton's
     # first step from (0, 0.01) contracts its correction a hundredfold, but the residual
     # stays at 0.1: the residual test backtracks where the natural one goes on.
@@ -401,7 +411,7 @@ def _stm_fails_below(
     """Make ``k.propagate`` stop with STEP_TOO_SMALL whenever the state transition
     matrix is asked for at a tolerance tighter than ``floor`` (as past a shadow's edge,
     Lemma SE); returns the STM tolerances asked for, in order."""
-    from auto_optimal_control.kernel_types import FreePropagationFailure, PropagationFailureReason
+    from auto_optimal_control.kernels.kernel_types import FreePropagationFailure, PropagationFailureReason
 
     real = cast("Callable[..., object]", k.propagate)     # called with what it was given
     asked: list[float | None] = []
@@ -428,6 +438,7 @@ def _stm_fails_below(
 def test_rule_r105_takes_the_jacobian_again_at_a_looser_tolerance(
     kinked_start: "Kernels", monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Rule R105 takes the Jacobian again at a looser tolerance."""
     # Lemma SE: a matrix that cannot be integrated to 1e-12 is taken at 1e-9; the residual
     # is untouched, and the Jacobian is the exact one to that tolerance.
     shoot = SingleShooting(kinked_start, [1.0])
@@ -447,6 +458,7 @@ def test_rule_r105_takes_the_jacobian_again_at_a_looser_tolerance(
 def test_rule_r105_stops_after_its_loosest_tolerance(
     kinked_start: "Kernels", monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Rule R105 gives up after its loosest tolerance."""
     shoot = SingleShooting(kinked_start, [1.0])
     v = shoot.pack([0.3], [0.1], x0_free=[0.5])
     asked = _stm_fails_below(kinked_start, monkeypatch, 1e-6)
@@ -463,6 +475,7 @@ def test_rule_r105_stops_after_its_loosest_tolerance(
 def test_rule_r105_leaves_a_problem_without_kinks_alone(
     free_start: "Kernels", monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Rule R105 does nothing for a problem without kinks."""
     # Lemma SE is about the problem's own guards; elsewhere a failed matrix stays a failure.
     shoot = SingleShooting(free_start, [1.0])
     v = shoot.pack([0.3], [0.1], x0_free=[0.5])
@@ -470,3 +483,27 @@ def test_rule_r105_leaves_a_problem_without_kinks_alone(
     with pytest.raises(ShootingError, match="status -1"):
         shoot.residual_jacobian(v)
     assert asked == [None]
+
+
+@dataclass(frozen=True)
+class At:
+    """Kernels at values of the parameters, and nothing else: all the junction rows ask for."""
+
+    kernels: "Kernels"
+    params: NDArray[np.float64]
+
+
+def test_the_control_matrix_follows_the_parameters(
+    compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
+) -> None:
+    """A problem's constant ``df/du`` may depend on its parameters (a boat's speed): each
+    value of them has its own matrix, though the kernels are the same."""
+    _, _, kernels = compiled["zermelo"]
+    params = np.ones(kernels.N_PARAMS)
+    matrices = []
+    for speed in (1.0, 2.0):
+        params[kernels.param_names.index("V")] = speed
+        found = control_matrix(At(kernels, params.copy()))
+        assert found is not None
+        matrices.append(found)
+    np.testing.assert_array_equal(matrices[1], 2.0 * matrices[0])

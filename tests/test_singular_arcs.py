@@ -18,11 +18,12 @@ import sympy as sp
 from numpy.typing import NDArray
 
 from auto_optimal_control import examples
-from auto_optimal_control.expressions import substitute
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.arcs.records import arc_values
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.problem import Box, OptimalControlProblem
-from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, arc_values, parameter_continuation
+from auto_optimal_control.shooting import MultiArcShooting, SingleShooting, parameter_continuation
+from auto_optimal_control.symbolic.expressions import substitute
 
 if TYPE_CHECKING:
     from auto_optimal_control.build import Kernels
@@ -36,22 +37,26 @@ GODDARD = list(examples.GODDARD_PARAMS)
 def fd_jacobian(
     f: Callable[[NDArray[np.float64]], NDArray[np.float64]], v: NDArray[np.float64], h: float = 1e-7,
 ) -> NDArray[np.float64]:
+    """The Jacobian of ``f`` by central differences."""
     return np.array([(f(v + h * e) - f(v - h * e)) / (2 * h) for e in np.eye(len(v))]).T
 
 
 @pytest.fixture(scope="module")
 def reg(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
+    """Kernels of the singular regulator."""
     return compiled["singular_regulator"][2]
 
 
 @pytest.fixture(scope="module")
 def god(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
+    """Kernels of Goddard's rocket."""
     return compiled["goddard"][2]
 
 
 # -- derivation ---------------------------------------------------------------
 
 def test_regulator_singular_arc() -> None:
+    """The regulator's singular control is derived."""
     s = derive(examples.singular_regulator(), singular=True)
     (arc,) = s.singular_arcs
     x, lam, u = s.states[0], s.costates[0], s.controls[0]
@@ -84,12 +89,14 @@ def test_goddard_singular_control_keeps_the_junction_conditions() -> None:
 
 
 def test_singular_arcs_are_opt_in() -> None:
+    """Singular arcs are derived only when asked for."""
     s = derive(examples.singular_regulator())
     assert s.singular_arcs == (None,)
     assert "singular=True" in s.singular_unsupported[0]
 
 
 def test_order_two_is_unsupported() -> None:
+    """A singular arc of order 2 is reported as unsupported."""
     # Minimum-time double integrator: S = lam_v, S' = -lam_x, S'' = 0.
     s = derive(examples.double_integrator_min_time(), singular=True)
     assert s.singular_arcs == (None,)
@@ -97,12 +104,14 @@ def test_order_two_is_unsupported() -> None:
 
 
 def test_unit_vector_is_unsupported() -> None:
+    """A unit-vector control is reported as unsupported."""
     s = derive(examples.planar_low_thrust_fuel(), singular=True)
     assert s.singular_arcs == (None,)
     assert "unit-vector" in s.singular_unsupported[0]
 
 
 def test_other_bounded_controls_are_unsupported() -> None:
+    """A singular arc beside other bounded controls is reported as unsupported."""
     t, x, y, u, w = sp.symbols("t x y u w", real=True)
     prob = OptimalControlProblem(
         time=t, states=[x, y], controls=[u, w], dynamics=[u, w], running_cost=x ** 2 + w ** 2,
@@ -115,6 +124,7 @@ def test_other_bounded_controls_are_unsupported() -> None:
 # -- kernels ------------------------------------------------------------------
 
 def test_goddard_singular_kernels(god: "Kernels") -> None:
+    """The rocket's singular kernels match finite differences."""
     rng = np.random.default_rng(2)
     z = np.array([1.01, 0.1, 0.8, -1.0, -0.3, -0.5]) + rng.normal(0, 0.05, 6)
     f = god.singular_rhs(0, 0.0, z, GODDARD)
@@ -134,6 +144,7 @@ def test_goddard_singular_kernels(god: "Kernels") -> None:
 
 
 def test_frozen_propagation(reg: "Kernels") -> None:
+    """A frozen control keeps its bound though the law would switch."""
     # From x = 1 with lam = 1 (S > 0, the law picks u = -1), held at +1.
     r = expect_success(reg.propagate(0.0, [1.0, 1.0], 1.0, [4.0, 1.0], arc=[1], frozen=[0]))
     assert r.z[0] == pytest.approx(2.0, abs=1e-12)
@@ -145,6 +156,7 @@ def test_frozen_propagation(reg: "Kernels") -> None:
 def test_singular_kernels_need_derivation(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """Kernels derived without singular arcs refuse to evaluate one."""
     k = compiled["min_time"][2]
     assert k.SINGULAR_ARCS == (False,)
     with pytest.raises(ValueError, match="no singular-arc kernels"):
@@ -155,6 +167,7 @@ def test_singular_kernels_need_derivation(
 
 @pytest.mark.parametrize("duration, a", [(4.0, 1.0), (3.0, 0.5)])
 def test_regulator_exact(reg: "Kernels", duration: float, a: float) -> None:
+    """The regulator's singular arc has its closed form."""
     sh = MultiArcShooting(reg, [duration, a], [("singular", "u", "lower", "upper")])
     v = sh.pack_arcs(sh.pack([0.8 * a * a], [-0.5]), [(1.2 * a, duration - 0.7 * a)])
     _res, jac = sh.residual_jacobian(v)
@@ -178,7 +191,7 @@ def test_regulator_exact(reg: "Kernels", duration: float, a: float) -> None:
 def test_switch_jacobian(reg: "Kernels") -> None:
     """A switch time is an unknown: the Jacobian chains the jump in F through dz/dt_s."""
     sh = MultiArcShooting(reg, [4.0, 1.0], [("switch", "u"), ("singular", "u", "upper", "lower")])
-    assert sh.frozen == {0: 0}
+    assert sh.structure.frozen == {0: 0}
     v = sh.pack_arcs(sh.pack([0.5], [0.2]), [0.4, (0.9, 2.5)])
     res, jac = sh.residual_jacobian(v)
     assert len(res) == len(v) == 5
@@ -188,6 +201,7 @@ def test_switch_jacobian(reg: "Kernels") -> None:
 def test_structure_errors(
     reg: "Kernels", compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """Impossible singular structures are refused with a reason."""
     with pytest.raises(ValueError, match="before, after"):
         MultiArcShooting(reg, [4.0, 1.0], [("singular", "u")])
     with pytest.raises(ValueError, match="entered from"):
@@ -271,6 +285,7 @@ def god_q_solution(
 
 
 def test_goddard_dynamic_pressure(god_q_solution: "tuple[MultiArcShooting, ShootingSolution]") -> None:
+    """The rocket is solved with a limit on the dynamic pressure."""
     sh, sol = god_q_solution
     assert sol.success and sol.max_violation < 1e-10
     assert len(sol.v) == 9               # base 5, boundary (t_in, t_out, pi), singular exit
@@ -300,5 +315,6 @@ def test_goddard_dynamic_pressure(god_q_solution: "tuple[MultiArcShooting, Shoot
 
 
 def test_joined_needs_a_boundary_arc(god: "Kernels") -> None:
+    """A joined singular arc must follow a boundary arc."""
     with pytest.raises(ValueError, match="must follow a boundary arc"):
         MultiArcShooting(god, GODDARD, [("singular", "u", "upper", "lower", "joined")])

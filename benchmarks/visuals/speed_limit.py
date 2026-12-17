@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from literature.results import cached_kernels
 from matplotlib.artist import Artist
 from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection
@@ -32,15 +33,15 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from matplotlib.text import Text
 from numpy.typing import NDArray
-from problems import _kernels, examples
 
+from auto_optimal_control import examples
+from auto_optimal_control.arcs.records import arc_values
 from auto_optimal_control.build import Kernels
 from auto_optimal_control.shooting import (
     MultiArcShooting,
     ShootingSolution,
     SingleShooting,
     SolveOptions,
-    arc_values,
     continuation,
     parameter_continuation,
 )
@@ -82,13 +83,31 @@ class _Parts:
 def speed_limit_record(
     vmax: float, dist: float, umax: float, cache_dir: Path | None = None, eps_min: float = 1e-4,
 ) -> tuple[MultiArcShooting, list[Evaluation], ShootingSolution, _Parts, Kernels]:
-    """Smoothed min time, penalty -> exact arcs -> eps down -> bang-bang exact arcs.
+    """The speed-limited run solved in stages: smoothed, then exact arcs, then bang-bang.
 
-    Returns ``(bang-bang shooting, its solver's evaluations, its solution, eps path,
-    smoothed kernels)``: the animation draws the evaluations.
+    A penalty solution of the smoothed problem gives the arcs; the smoothing weight then
+    falls, and the bang-bang problem is solved from there.
+
+    Parameters
+    ----------
+    vmax : float
+        The speed limit ``V``.
+    dist : float
+        The distance ``D``.
+    umax : float
+        The acceleration limit.
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    eps_min : float, default 0.0001
+        The last smoothing weight.
+
+    Returns
+    -------
+    tuple[MultiArcShooting, list[Evaluation], ShootingSolution, _Parts, Kernels]
+        The bang-bang shooting, its solver's evaluations, its solution, the path in ``eps`` and the smoothed kernels.
     """
-    ks = _kernels(examples.speed_limited_min_time(smoothed=True), cache_dir)
-    kb = _kernels(examples.speed_limited_min_time(), cache_dir)
+    ks = cached_kernels(examples.speed_limited_min_time(smoothed=True), cache_dir)
+    kb = cached_kernels(examples.speed_limited_min_time(), cache_dir)
     base = [vmax, dist, umax]
     single = SingleShooting(ks, [*base, 1.0, 1.0])
     # Costates on the scale of the unconstrained run (full power for half of
@@ -172,6 +191,20 @@ def _sample(
 
 
 def record(cache_dir: Path | None = None, verbose: bool = True) -> Recorded:
+    """Run the solve stages and keep what the animation needs.
+
+    Parameters
+    ----------
+    cache_dir : Path | None, default None
+        Where compiled kernels are kept.
+    verbose : bool, default True
+        Log the stages.
+
+    Returns
+    -------
+    Recorded
+        The recording.
+    """
     bang, evaluations, sol, parts, ks = speed_limit_record(V, D, UMAX, cache_dir)
     tt = np.linspace(0, 1, N_T)
     out: Recorded = {}
@@ -281,6 +314,26 @@ class _Scene:
 def animate(
     data: Recorded, path: str | Path, fps: int = 30, dpi: int = 100, stills_dir: str | Path | None = None,
 ) -> Path:
+    """Render the recording.
+
+    Parameters
+    ----------
+    data : Recorded
+        What :func:`record` kept.
+    path : str | Path
+        Where the animation is written: ``.mp4`` needs ffmpeg, ``.gif`` Pillow.
+    fps : int, default 30
+        Frames per second.
+    dpi : int, default 100
+        Dots per inch.
+    stills_dir : str | Path | None, default None
+        Where each stage's last frame is saved as a PNG, if given.
+
+    Returns
+    -------
+    Path
+        Where it was written.
+    """
     import matplotlib.pyplot as plt
 
     style()

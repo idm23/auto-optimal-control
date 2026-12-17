@@ -10,9 +10,9 @@ from numpy.typing import NDArray
 
 from auto_optimal_control import examples
 from auto_optimal_control.build import build_kernels
-from auto_optimal_control.closed_form import IntegratorChains
 from auto_optimal_control.homotopy import Homotopy, HomotopySuccess
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.closed_form import IntegratorChains
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.policy import SecondaryCost, analyze
 from auto_optimal_control.pontryagin import derive
 from auto_optimal_control.shooting import MultiArcShooting
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="module")
 def s_curve(kernel_cache: "Path") -> "Kernels":
+    """Kernels of the jerk-limited move with a secondary cost."""
     stated = examples.jerk_limited_move()
     problem = SecondaryCost(0.01).apply(stated, analyze(stated))
     return build_kernels(derive(problem), name="s_curve_clipped", cache_dir=kernel_cache)
@@ -34,6 +35,7 @@ def s_curve(kernel_cache: "Path") -> "Kernels":
 
 @pytest.fixture(scope="module")
 def two_link(kernel_cache: "Path") -> "Kernels":
+    """Kernels of the two-link arm in minimum time, up to two limits held at once."""
     stated = examples.two_link_arm_min_time()
     problem = SecondaryCost(0.01).apply(stated, analyze(stated))
     return build_kernels(derive(problem, outline_above=0, simultaneous=2),
@@ -124,7 +126,8 @@ def test_a_solve_is_the_same_with_closed_free_arcs(kernel_cache: "Path") -> None
                 r = h.solve([1.0, 0.3, 1.0, 2.0], ([-1.0] * 3, [1.0] * 3), (0.5, 20.0))
         finally:
             MultiArcShooting.closed_free_default = before
-        assert isinstance(r, HomotopySuccess) and (r.shooting._chains is not None) == on
+        assert isinstance(r, HomotopySuccess) and isinstance(r.shooting, MultiArcShooting)
+        assert (r.shooting.chains is not None) == on
         out.append((float(r.solution.tf), r.arcs))
     assert out[0][1] == out[1][1]
     assert abs(out[0][0] - out[1][0]) < 1e-10

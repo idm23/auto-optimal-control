@@ -18,6 +18,7 @@ Override = (
 
 
 def make(**overrides: Override) -> OptimalControlProblem:
+    """A double integrator, with any field replaced."""
     kw = {"time": t, "states": [x, v], "controls": [u], "dynamics": [v, u], "running_cost": 1,
           "initial_state": [0, 0], "final_state": {x: 1, v: 0}}
     kw.update(overrides)
@@ -25,6 +26,7 @@ def make(**overrides: Override) -> OptimalControlProblem:
 
 
 def test_basic_attributes() -> None:
+    """A problem's fields are what it was given."""
     p = make(params=[k], dynamics=[v, k * u], control_sets=[Box(u, -1, 1)])
     assert p.states == (x, v) and p.controls == (u,) and p.params == (k,)
     assert p.free_final_time
@@ -34,6 +36,7 @@ def test_basic_attributes() -> None:
 
 
 def test_initial_state_forms() -> None:
+    """The initial state may be a list, with gaps, or a dict, or be left free."""
     assert make(initial_state={v: 2}).initial_state == {v: 2}
     assert make(initial_state=[None, 3]).initial_state == {v: 3}
     assert make(initial_state=None).initial_state == {}
@@ -59,11 +62,13 @@ def test_initial_state_forms() -> None:
 def test_invalid_problems(
     overrides: Mapping[str, Sequence[int | sp.Expr | Box] | Mapping[sp.Symbol, int] | sp.Symbol], match: str,
 ) -> None:
+    """Inconsistent problems are refused with a reason."""
     with pytest.raises(ValueError, match=match):
         make(**overrides)
 
 
 def test_type_errors() -> None:
+    """Fields of the wrong type are refused."""
     with pytest.raises(TypeError):
         make(time="t")
     with pytest.raises(TypeError):
@@ -75,5 +80,6 @@ def test_type_errors() -> None:
 
 
 def test_box_defaults_are_infinite() -> None:
+    """A box without bounds is unbounded."""
     b = Box(u)
     assert b.lower == -sp.oo and b.upper == sp.oo and b.controls == (u,)

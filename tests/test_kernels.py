@@ -13,10 +13,10 @@ from fast_numerical_integration.integrators import integrate, solve_ivp
 from numpy.typing import ArrayLike, NDArray
 
 from auto_optimal_control.build import build_kernels
-from auto_optimal_control.codegen import _ArcGraph
 from auto_optimal_control.examples import all_examples, double_integrator_min_energy
 from auto_optimal_control.homotopy import HomotopySuccess
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.arc_graph import ArcGraph
+from auto_optimal_control.kernels.kernel_types import expect_success
 from auto_optimal_control.pontryagin import derive
 
 if TYPE_CHECKING:
@@ -57,6 +57,7 @@ def fd(
 def test_pointwise_functions_match_numpy_reference(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]", name: str,
 ) -> None:
+    """The compiled functions match the NumPy reference at random points."""
     pmp, num, k = compiled[name]
     rng = np.random.default_rng(3)
     bc = pmp.boundary
@@ -82,6 +83,7 @@ def test_pointwise_functions_match_numpy_reference(
 def test_derivative_kernels_match_finite_differences(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]", name: str,
 ) -> None:
+    """The compiled derivatives match finite differences."""
     pmp, _, k = compiled[name]
     rng = np.random.default_rng(4)
     nsw, nm = k.N_SWITCHING, k.N_MODES
@@ -132,7 +134,7 @@ def test_arc_derivatives_are_taken_on_a_graph(
     """Every example's arc dynamics record on a graph: none falls back to SymPy's diff."""
     pmp = compiled[name][0]
     flags = sp.symbols(f"on0:{len(pmp.switching_functions) + len(pmp.path_constraints)}")
-    arc = _ArcGraph(pmp, list(flags))
+    arc = ArcGraph(pmp, list(flags))
     jac = arc.jacobian({}, "z")
     assert len(jac) == len(jac[0]) == len(pmp.z)
 
@@ -141,6 +143,7 @@ def test_arc_derivatives_are_taken_on_a_graph(
 def test_standalone_c_compiles_cleanly(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]", name: str, tmp_path: "Path",
 ) -> None:
+    """The generated C compiles on its own without warnings."""
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if cc is None:
         pytest.skip("no C compiler")
@@ -154,6 +157,7 @@ def test_standalone_c_compiles_cleanly(
 def test_cache_reuses_the_compiled_module(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]", kernel_cache: "Path",
 ) -> None:
+    """A second build loads the module from the cache."""
     pmp, _, k = compiled["min_time"]
     mtime = k.path.stat().st_mtime_ns
     start = time.perf_counter()
@@ -169,6 +173,7 @@ def test_cache_reuses_the_compiled_module(
 def test_native_dynamics_integrate_like_the_reference_and_without_the_gil(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """The compiled dynamics integrate like the reference, with the GIL released."""
     _pmp, num, k = compiled["zermelo"]
     p = [1.3, 0.8, 0.0, 0.0]
     z0 = [0.0, 0.0, -0.35, -0.68]
@@ -189,6 +194,7 @@ def test_native_dynamics_integrate_like_the_reference_and_without_the_gil(
 
 
 def test_argument_validation(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Arguments of the wrong number or size are refused with a reason."""
     _, _, k = compiled["min_time"]
     with pytest.raises(TypeError, match="params"):
         k.rhs(0.0, np.zeros(4))

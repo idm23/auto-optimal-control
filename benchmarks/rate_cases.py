@@ -45,7 +45,13 @@ REST_PCTS = (90, 80, 70)
 
 
 def names() -> list[str]:
-    """The census's cases with rate limits, in the census's order."""
+    """The census's cases with rate limits, in the census's order.
+
+    Returns
+    -------
+    list[str]
+        The names.
+    """
     return ([f"vgoal{i}@{p}" for i in range(10) for p in (90, 80, 70)]
             + [f"vrest{i}" for i in range(15)])
 
@@ -58,10 +64,23 @@ def _joint(name: str) -> int:
 
 
 def classify(shooting: MultiArcShooting | SingleShooting, v: NDArray[np.float64]) -> Orders:
-    """What a solution holds: ``{"1": [...], "2": [...], "3": [...], "together": [...]}``,
-    the order-1, order-2 and order-3 limits held or touched (order 3: touches only), and
-    the pairs ``(order-1, order-2)`` held at one instant (an arc of one over an arc or a
-    touch of the other)."""
+    """The limits a solution holds or touches, by order, and the pairs held at one instant.
+
+    A limit of order 3 is only ever touched. A pair is an order-1 limit and an order-2
+    one, an arc of one over an arc or a touch of the other.
+
+    Parameters
+    ----------
+    shooting : MultiArcShooting | SingleShooting
+        The shooting problem.
+    v : NDArray[np.float64]
+        Its solved unknowns.
+
+    Returns
+    -------
+    Orders
+        The limits' names under ``"1"``, ``"2"`` and ``"3"``, and the pairs under ``"together"``.
+    """
     if not isinstance(shooting, MultiArcShooting):           # free arcs only: nothing held
         return Orders({"1": [], "2": [], "3": [], "together": [], "same joint": False, "other joints": False})
     k = shooting.kernels
@@ -88,6 +107,13 @@ def classify(shooting: MultiArcShooting | SingleShooting, v: NDArray[np.float64]
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    """Write the rate cases.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+    """
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(Path(__file__).with_name("rate_cases.json")))

@@ -6,20 +6,22 @@ import numpy as np
 import pytest
 import sympy as sp
 
-from auto_optimal_control.expressions import substitute
 from auto_optimal_control.orbits import low_thrust_transfer
-from auto_optimal_control.pontryagin import SIMPLIFY_LIMIT_OPS, _simplified, derive
+from auto_optimal_control.pontryagin import derive
+from auto_optimal_control.symbolic.algebra import SIMPLIFY_LIMIT_OPS, simplified
+from auto_optimal_control.symbolic.expressions import substitute
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def test_simplify_is_bounded_by_the_expression_size() -> None:
+    """Expressions above a size are not simplified."""
     x = sp.Symbol("x", real=True)
-    assert _simplified(sp.sin(x) ** 2 + sp.cos(x) ** 2) == 1
+    assert simplified(sp.sin(x) ** 2 + sp.cos(x) ** 2) == 1
     big = sp.Add(*[sp.sin(x) ** 2 * sp.cos(k * x) + sp.cos(x) ** 2 * sp.cos(k * x) for k in range(1, 60)])
     assert sp.count_ops(big) > SIMPLIFY_LIMIT_OPS
-    assert _simplified(big) is big
+    assert simplified(big) is big
 
 
 def test_a_transfer_in_equinoctial_elements_derives_and_thrusts_along_minus_b() -> None:

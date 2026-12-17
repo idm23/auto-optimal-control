@@ -72,6 +72,7 @@ def _params() -> "Iterator[str | ParameterSet | None]":
 @pytest.mark.slow
 @pytest.mark.parametrize("name", list(_params()))
 def test_zoo_problem_reaches_the_catalogue_objective(name: str, kernel_cache: Path) -> None:
+    """Each problem reaches the catalogue's objective."""
     from auto_optimal_control.homotopy import Homotopy
     case = ZOO[name]()
     problem = case.problem
@@ -79,7 +80,7 @@ def test_zoo_problem_reaches_the_catalogue_objective(name: str, kernel_cache: Pa
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         h = Homotopy(problem, cache_dir=kernel_cache)
-    h.solve_seconds = h.active_set_seconds = 300.0
+    h.settings.solve_seconds = h.settings.active_set_seconds = 300.0
     tf_guess = case.tf_guess
     final = None
     if problem.free_final_time:

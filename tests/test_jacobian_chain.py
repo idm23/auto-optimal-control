@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from auto_optimal_control.kernel_types import expect_success
+from auto_optimal_control.kernels.kernel_types import expect_success
 
 if TYPE_CHECKING:
     from auto_optimal_control.build import Kernels
@@ -41,6 +41,7 @@ def residual_and_jacobian(
 def newton(
     k: "Kernels", v: NDArray[np.float64], p: Sequence[float], iters: int = 12,
 ) -> tuple[NDArray[np.float64], list[np.float64]]:
+    """Newton's last iterate and the norms of its residuals."""
     norms = []
     for _ in range(iters):
         res, d_r = residual_and_jacobian(k, v, p)
@@ -54,6 +55,7 @@ def newton(
 def test_min_time_double_integrator_converges_quadratically(
     compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]",
 ) -> None:
+    """Newton converges quadratically on the minimum-time double integrator."""
     _, _, k = compiled["min_time"]
     a, umax = 1.0, 2.0
     p = [umax, a, 0.0]
@@ -71,6 +73,7 @@ def test_min_time_double_integrator_converges_quadratically(
 
 
 def test_zermelo_converges(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Newton converges on Zermelo's problem."""
     _, _, k = compiled["zermelo"]
     p = [1.0, 1.0, 1.0, 0.5]           # V, k, target (1, 0.5)
     guess = np.array([0.0, 0.0, -0.7, -0.7, -0.7, -0.7, 1.0])

@@ -25,6 +25,18 @@ SUITES = {"cart_pole": cart_pole, "earth_mars": earth_mars, "bryson_denham": bry
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Render the animations named on the command line.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None, default None
+        Command-line arguments (default: the process's).
+
+    Returns
+    -------
+    int
+        The process's exit code.
+    """
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("name", choices=list(SUITES))

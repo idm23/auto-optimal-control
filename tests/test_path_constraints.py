@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import sympy as sp
 
-from auto_optimal_control.kernel_types import FreePropagationFailure, PropagationFailureReason, expect_success
+from auto_optimal_control.kernels.kernel_types import FreePropagationFailure, PropagationFailureReason, expect_success
 from auto_optimal_control.pontryagin import constraint_derivatives, derive
 from auto_optimal_control.problem import OptimalControlProblem, PathConstraint
 from auto_optimal_control.shooting import ShootingError, SingleShooting, SolveOptions, parameter_continuation
@@ -43,6 +43,7 @@ def touch_cost(ell: float) -> float:
 
 @pytest.fixture(scope="module")
 def bd(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> "Kernels":
+    """Kernels of Bryson and Denham's problem."""
     return compiled["bryson_denham"][2]
 
 
@@ -55,6 +56,7 @@ def bd_start(bd: "Kernels") -> "ShootingSolution":
 # --- order ---------------------------------------------------------------------------------------
 
 def jerk_chain(*constraints: Callable[[sp.Symbol, sp.Symbol, sp.Symbol], sp.Expr]) -> OptimalControlProblem:
+    """A jerk-controlled move with the given constraints on position, velocity and acceleration."""
     t, p, v, a, j = sp.symbols("t p v a j", real=True)
     exprs = [c(p, v, a) for c in constraints]
     return OptimalControlProblem(
@@ -65,6 +67,7 @@ def jerk_chain(*constraints: Callable[[sp.Symbol, sp.Symbol, sp.Symbol], sp.Expr
 
 
 def test_order_is_the_number_of_derivatives_until_a_control_appears() -> None:
+    """A constraint's order is how often it is differentiated before a control appears."""
     prob = jerk_chain(lambda p, v, a: a - 1, lambda p, v, a: v - 2, lambda p, v, a: p - 3)
     orders = [len(constraint_derivatives(prob, c.expr)) - 1 for c in prob.path_constraints]
     assert orders == [1, 2, 3]
@@ -76,6 +79,7 @@ def test_order_is_the_number_of_derivatives_until_a_control_appears() -> None:
 
 
 def test_planet_avoidance_is_order_two() -> None:
+    """Keeping away from a planet is a constraint of order 2."""
     t, x, y, vx, vy, ux, uy = sp.symbols("t x y vx vy ux uy", real=True)
     radius = sp.Symbol("R", positive=True)
     prob = OptimalControlProblem(
@@ -90,11 +94,13 @@ def test_planet_avoidance_is_order_two() -> None:
 
 
 def test_bryson_denham_is_order_two(compiled: "Mapping[str, tuple[PontryaginSystem, NumericSystem, Kernels]]") -> None:
+    """Bryson and Denham's limit is of order 2."""
     c = compiled["bryson_denham"][0].path_constraints[0]
     assert (c.name, c.order) == ("x_max", 2)
 
 
 def test_constraint_no_control_can_reach_raises() -> None:
+    """A constraint no control can influence is refused."""
     t, x, y, u = sp.symbols("t x y u", real=True)
     prob = OptimalControlProblem(
         name="drift", time=t, states=[x, y], controls=[u], dynamics=[1, u],
@@ -104,6 +110,7 @@ def test_constraint_no_control_can_reach_raises() -> None:
 
 
 def test_validation() -> None:
+    """Badly stated constraints are refused with a reason."""
     t, x, u = sp.symbols("t x u", real=True)
     k = sp.Symbol("k", positive=True)
     base = {"name": "v", "time": t, "states": [x], "controls": [u], "dynamics": [u], "running_cost": u ** 2,
@@ -154,6 +161,7 @@ def test_every_run_sees_the_same_crossings(bd: "Kernels") -> None:
 
 
 def test_stm_matches_finite_differences_across_crossings(bd: "Kernels") -> None:
+    """The sensitivities match finite differences across the limit's crossings."""
     r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P, stm=True))
     h = 1e-7
     fd = np.empty((4, 4))
@@ -208,6 +216,7 @@ def test_boundary_arc_continuation_approaches_closed_form(bd: "Kernels") -> None
 
 
 def test_trajectory_reports_g_and_crossings(bd: "Kernels") -> None:
+    """The trajectory carries the constraints' values and crossing times."""
     tr = bd.trajectory(0, TOUCH_Z0, 1.0, TOUCH_P, n_points=2001)
     r = expect_success(bd.propagate(0, TOUCH_Z0, 1.0, TOUCH_P))
     np.testing.assert_allclose(tr.constraint_times, r.constraint_times, rtol=1e-9)
@@ -219,6 +228,7 @@ def test_trajectory_reports_g_and_crossings(bd: "Kernels") -> None:
 # --- termination -------------------------------------------------------------------------------
 
 def test_terminate_stops_at_the_first_violation(bd: "Kernels", bd_start: "ShootingSolution") -> None:
+    """With ``terminate`` the propagation stops where a limit is first broken."""
     z0 = bd_start.z0
     p = [0.2, 1.0]
     full = expect_success(bd.propagate(0, z0, 1.0, p))
@@ -238,6 +248,7 @@ def test_terminate_stops_at_the_first_violation(bd: "Kernels", bd_start: "Shooti
 
 
 def test_terminate_on_an_already_violated_start(bd: "Kernels") -> None:
+    """A start that breaks a limit stops at once."""
     z0 = np.array([0.3, 1.0, 0.0, 0.0])          # x = 0.3 > l = 0.2
     r = bd.propagate(0, z0, 1.0, [0.2, 1.0], terminate=True)
     assert isinstance(r, FreePropagationFailure) and r.reason is PropagationFailureReason.CONSTRAINT_VIOLATED
@@ -246,6 +257,7 @@ def test_terminate_on_an_already_violated_start(bd: "Kernels") -> None:
 
 
 def test_shooting_with_terminate_rejects_violating_guesses(bd: "Kernels", bd_start: "ShootingSolution") -> None:
+    """Shooting with ``terminate`` fails for guesses that break a limit."""
     shoot = SingleShooting(bd, [0.2, 1.0], terminate=True)
     with pytest.raises(ShootingError):
         shoot.residual(bd_start.v)
