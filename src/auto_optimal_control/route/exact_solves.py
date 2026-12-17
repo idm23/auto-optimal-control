@@ -312,7 +312,7 @@ def entries(shoot: MultiArcShooting | SingleShooting) -> "tuple[NamedEntry, ...]
 
 
 def success(
-    hit: Solved, steps: list[Step], tries: int, how: str = "",
+    hit: Solved, steps: list["Step"], tries: int, how: str = "",
 ) -> HomotopySuccess:
     """The success that reports an accepted exact solution, found by the route ``how``.
 
